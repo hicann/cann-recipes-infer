@@ -94,6 +94,7 @@ speculative_config:
   设置为 0 或负数时不限制该目标；正数时，每个 Prefill DP 副本使用 `ceil_div(max_mm_encode_tokens, cp_prefill_dp_size)` 作为本地目标。
   调度器按 FIFO 累计 `Request.mm_token_count`，整请求入批；队头请求可单独超过目标，因此该参数不是单请求长度限制或严格的内存上限。
 - `batch_size_per_dp_rank`: **不支持配置**。每个 Rank 的 Batch Size。推导方式：`batch_size // attn_dp_size`。
+- `rand_prompt_rate`: 离线批量 prompt 随机化请求占 batch 的比例，默认 `0`，范围为 `[0, 1]`。配置为 `0` 时不随机化，大于 `0` 时抽取对应数量的请求，并将被抽中的 prompt 随机截断为前缀。
 - `mem_fraction_static`: 静态内存分配比例（默认 0.85），用于控制推理阶段可用于静态占用的设备内存比例。
 - `block_size`: 单个 KV Cache block 可容纳的 token 数（默认 128），用于控制 Paged Attention 的 block 粒度。
 - `cp_mini_batch`: CP prefill 场景下单次调度的请求数上限（默认 -1，表示不额外限制）。当 `parallel_config.cp_size > 1` 时可用于将 prefill 请求拆成更小的 mini-batch；DeepSeek-V4 当前 CP 路径要求设置为 1。

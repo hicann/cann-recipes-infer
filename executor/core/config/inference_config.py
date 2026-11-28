@@ -535,6 +535,12 @@ class SchedulerConfig:
     num_reserved_decode_tokens: int = 64
     cp_mini_batch: int = -1
     max_mm_encode_tokens: int = 0
+    rand_prompt_rate: float = 0.0
+
+    def __post_init__(self):
+        self.rand_prompt_rate = float(self.rand_prompt_rate)
+        if not 0 <= self.rand_prompt_rate <= 1:
+            raise ValueError("rand_prompt_rate must be in [0, 1]")
 
     @classmethod
     def from_dict(cls, scheduler_config_dict: dict) -> "SchedulerConfig":
@@ -550,6 +556,9 @@ class SchedulerConfig:
                 "num_reserved_decode_tokens", 64
             ),
             cp_mini_batch=scheduler_config_dict.get("cp_mini_batch", -1),
+            rand_prompt_rate=scheduler_config_dict.get(
+                "rand_prompt_rate", 0.0
+            ),
         )
 
 

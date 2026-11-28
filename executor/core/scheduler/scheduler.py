@@ -16,6 +16,8 @@
 """Core scheduler implementation for request lifecycle management."""
 
 import logging
+import math
+import random
 from typing import List, Dict, Optional, Union
 from collections import deque
 import torch
@@ -26,6 +28,7 @@ from ..forward_data_info import Request, Batch, MMEncodeBatch, SamplingParams
 from ..engine import ExecutionEngine
 
 logger = logging.getLogger(__name__)
+PROMPT_RANDOMIZATION_SEED = 42
 
 
 class Scheduler:
@@ -191,14 +194,40 @@ class Scheduler:
             Request IDs for the created batch requests.
         """
         shared_input_ids = self.tokenize_request(prompt, self.input_truncated_len)
+        batch_input_ids = self._randomize_batch_input_ids(shared_input_ids, batch_size)
 
         request_ids = [
             self.add_request(
-                prompt=prompt, sampling_params=sampling_params, input_ids=shared_input_ids,
+                prompt=prompt, sampling_params=sampling_params,
+                input_ids=batch_input_ids[index],
             )
-            for _ in range(batch_size)
+            for index in range(batch_size)
         ]
         return request_ids
+
+    def _randomize_batch_input_ids(
+        self,
+        shared_input_ids: torch.Tensor,
+        batch_size: int,
+    ) -> List[torch.Tensor]:
+        """Randomly truncate a configured subset of shared batch input IDs."""
+        randomization_rate = self.config.rand_prompt_rate
+        if randomization_rate == 0 or batch_size == 1:
+            return [shared_input_ids] * batch_size
+        prompt_len = len(shared_input_ids)
+        rng = random.Random(PROMPT_RANDOMIZATION_SEED)
+        randomize_count = max(1, math.ceil(batch_size * randomization_rate))
+        randomize_indices = set(rng.sample(range(batch_size), randomize_count))
+
+        batch_input_ids = []
+        for index in range(batch_size):
+            if index not in randomize_indices or prompt_len <= 1:
+                batch_input_ids.append(shared_input_ids)
+                continue
+            length = rng.randint(1, prompt_len - 1)
+            batch_input_ids.append(shared_input_ids[:length].clone())
+
+        return batch_input_ids
 
     def _enqueue_admitted_request(self, request: Request) -> None:
         if self.mm_waiting_queue is not None:
