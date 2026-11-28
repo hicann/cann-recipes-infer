@@ -72,7 +72,7 @@ from module.quantization.utils.quant_utils import (_ensure_custom_swiglu_registe
                                         reshape_mx_scale)
 from module.quantization import QuantizeMethodBase
 from module.quantization.fp8 import Fp8PerTileMoEGMMMethod
-from module.quantization.mxfp4 import W4A8MxFp4MoEGMMMethod
+from module.quantization.mxfp4 import W4A4MxFp4MoEGMMMethod, W4A8MxFp4MoEGMMMethod
 from .configuration_deepseek import DeepseekV41Config
 from .modules import (get_window_topk_idxs, get_compress_topk_idxs,
                       one_hot, yarn_get_mscale,
@@ -668,7 +668,10 @@ class DeepseekV41MoE(nn.Module):
 
     def forward_expert(self, gathered_tokens, tokens_per_expert_group, gathered_pertoken_scale):
         # reroute
-        if "mx" in self.gmm_quant_mode:
+        # npu_moe_re_routing returns a dummy 1-D scale without a real input
+        # scale; only a real input scale produces a meaningful output scale.
+        has_input_scale = gathered_pertoken_scale is not None
+        if gathered_pertoken_scale is not None and "mx" in self.gmm_quant_mode:
             gathered_pertoken_scale = gathered_pertoken_scale.flatten(1)
         hidden_states_ordered_by_experts, gathered_pertoken_scale, gathered_ids_unsort, tokens_per_local_expert = \
                 torch_npu.npu_moe_re_routing(gathered_tokens, tokens_per_expert_group.view(self.moe_ep_size, -1),
@@ -681,7 +684,7 @@ class DeepseekV41MoE(nn.Module):
             "group_list_type": 1,
         }
 
-        if "a16" not in self.gmm_quant_mode:
+        if has_input_scale and gathered_pertoken_scale is not None and "a16" not in self.gmm_quant_mode:
             if "mxfloat" in self.gmm_quant_mode:
                 # match GMM operator requirement (dim0, dim1)->(dim0, dim1//2, 2)
                 gathered_pertoken_scale = reshape_mx_scale(gathered_pertoken_scale)
@@ -710,13 +713,12 @@ class DeepseekV41MoE(nn.Module):
         combine_tokens_cpu = combine_tokens.cpu().tolist()
         input_splits = combine_tokens_cpu[1]
         output_splits = combine_tokens_cpu[0]
-        if "a4mxfloat4" in self.gmm_quant_mode:
-            expanded_x = expanded_x.view(torch.float8_e4m3fn)
         gathered_tokens = expanded_x.new_empty(all_tokens.item(), expanded_x.shape[1])
         dist.all_to_all_single(gathered_tokens, expanded_x, output_splits, input_splits, group=moe_ep_group)
 
+        need_scale_comm = pertoken_scale is not None and "a8" in self.gmm_quant_mode
         gathered_pertoken_scale = None
-        if pertoken_scale is not None:
+        if need_scale_comm:
             if self.gmm_quant_mode == "w8a8float8":
                 gathered_pertoken_scale = pertoken_scale.new_empty(gathered_tokens.shape[0], pertoken_scale.shape[1])
             elif "mxfloat" in self.gmm_quant_mode:
@@ -724,10 +726,10 @@ class DeepseekV41MoE(nn.Module):
                 gathered_pertoken_scale = pertoken_scale.new_empty(gathered_tokens.shape[0], *pertoken_scale.shape[1:])
             else:
                 gathered_pertoken_scale = pertoken_scale.new_empty(gathered_tokens.shape[0])
-        if "a16" not in self.gmm_quant_mode:
+        if need_scale_comm:
             dist.all_to_all_single(gathered_pertoken_scale, \
                                    pertoken_scale, output_splits, input_splits, group=moe_ep_group)
-        if "mxfloat" in self.gmm_quant_mode:
+        if need_scale_comm and "mxfloat" in self.gmm_quant_mode:
             gathered_pertoken_scale = gathered_pertoken_scale.view(torch.float8_e8m0fnu)
         return tokens_per_expert_group, gathered_tokens, gathered_pertoken_scale, input_splits, output_splits
 
@@ -749,12 +751,9 @@ class DeepseekV41MoE(nn.Module):
                 "drop_pad_mode": 0,
             })
         elif "a4mxfloat4" in self.gmm_quant_mode:
+            # quant_mode 6 route-quant has an unsupported scale layout here;
+            # route bf16 (quant_mode -1) and let the GMM quantize internally.
             moe_init_routing = torch_npu.npu_moe_init_routing_v2
-            routing_args.update({
-                "quant_mode": 6,
-                "row_idx_type": 0,
-                "drop_pad_mode": 0,
-            })
         elif "a8mxfloat" in self.gmm_quant_mode:
             moe_init_routing = torch_npu.npu_moe_init_routing_v2
             routing_args.update({
@@ -2747,6 +2746,14 @@ class DeepseekV41ForCausalLM(DeepseekV41PreTrainedModel):
         elif parallel_config.attn_tp_size > 1:
             raise ValueError(f"{parallel_config.attn_tp_size=} is not supported yet! "
                              "Set low_latency_tp=True to enable the low-latency TP path.")
+        elif parallel_config.moe_ep_size == 1 and parallel_config.world_size > 1:
+            # Prefill runs moe_infer_double_routing, a pure-EP strategy whose
+            # moe_ep group is None when moe_ep_size==1; use EP for DP attention.
+            raise ValueError(
+                f"{parallel_config.moe_ep_size=} is not supported with low_latency_tp=False "
+                f"and {parallel_config.world_size=}: prefill MoE double routing is a pure-EP "
+                "strategy. Use moe_tp_size=1 (moe_ep_size=world_size) for DP attention."
+            )
 
         megamoe_mode = get_megamoe_mode(infer_config)
         modes = ("native", "ascendc", "prefill_ascendc", "decode_ascendc", "deepgemm")
@@ -2908,11 +2915,18 @@ class DeepseekV41ForCausalLM(DeepseekV41PreTrainedModel):
 
             is_transpose = is_transpose and not is_indexer_prolog_qw_weight
             if isinstance(quant_method, QuantizeMethodBase):
+                extra_kwargs = {}
+                if isinstance(quant_method, W4A4MxFp4MoEGMMMethod):
+                    extra_kwargs = {
+                        "enable_dynamic_graph": self.infer_config.model_config.enable_dynamic_graph,
+                        "exe_mode": self.infer_config.model_config.exe_mode,
+                    }
                 quant_method.process_weights_after_loading(
                     module,
                     is_nz=is_weight_nz,
                     is_transpose=is_transpose,
                     scales_dtype=scales_dtype,
+                    **extra_kwargs
                 )
 
             moe_quant_methods = (

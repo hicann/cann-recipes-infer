@@ -246,9 +246,14 @@ class W4A4MxFp4MoEGMMMethod(W4A8MxFp4MoEGMMMethod):
             x, pertoken_scale = torch_npu.npu_dynamic_mx_quant(
                 x.bfloat16(), dst_type=torch_npu.float4_e2m1fn_x2)
 
+        weight_nz = getattr(layer, "a4w4_weight_nz", False)
+        w13_weight = layer.w13_weight.transpose(1, 2) if weight_nz else layer.w13_weight
+        w13_scale = layer.w13_weight_scale.transpose(1, 2) if weight_nz else layer.w13_weight_scale
+        w2_weight = layer.w2_weight.transpose(1, 2) if weight_nz else layer.w2_weight
+        w2_scale = layer.w2_weight_scale.transpose(1, 2) if weight_nz else layer.w2_weight_scale
         mm1_mm3 = torch_npu.npu_grouped_matmul(
-            [x], [layer.w13_weight],
-            scale=[layer.w13_weight_scale],
+            [x], [w13_weight],
+            scale=[w13_scale],
             per_token_scale=[pertoken_scale],
             group_list=expert_tokens,
             split_item=3,
@@ -296,8 +301,8 @@ class W4A4MxFp4MoEGMMMethod(W4A8MxFp4MoEGMMMethod):
                 **swiglu_kwargs)
 
         return torch_npu.npu_grouped_matmul(
-            [intermediate_h], [layer.w2_weight],
-            scale=[layer.w2_weight_scale],
+            [intermediate_h], [w2_weight],
+            scale=[w2_scale],
             per_token_scale=[pertoken_scale],
             group_list=expert_tokens,
             split_item=3,
@@ -318,6 +323,23 @@ class W4A4MxFp4MoEGMMMethod(W4A8MxFp4MoEGMMMethod):
         is_nz: bool = True,
         **kwargs,
     ) -> None:
+        layer.a4w4_weight_nz = kwargs.get("use_weight_nz", True) and is_nz
+        if layer.a4w4_weight_nz:
+            # Keep output-major FP4 storage; GMM consumes transposed NZ views.
+            exe_mode = kwargs.get("exe_mode", "")
+            if kwargs.get("enable_dynamic_graph", False) and exe_mode in ("npugraph_ex", "ge_graph"):
+                raise ValueError(
+                    "a4w4 NZ weights require static graphs: MXFP4 WeightNZ in "
+                    "npu_grouped_matmul is static-graph only in current torch_npu; "
+                    "set model_config.enable_dynamic_graph=False.")
+            for weight_name in ("w13_weight", "w2_weight"):
+                weight = getattr(layer, weight_name)
+                weight = torch_npu.npu_format_cast(weight.data.contiguous(), 29)
+                setattr(layer, weight_name, Parameter(weight, requires_grad=False))
+            layer.w13_weight_scale.data = reshape_mx_scale(layer.w13_weight_scale.data)
+            layer.w2_weight_scale.data = reshape_mx_scale(layer.w2_weight_scale.data)
+            return
+
         w13_weight = transpose_packed_fp4(
             layer.w13_weight.data.contiguous())
         w2_weight = transpose_packed_fp4(
