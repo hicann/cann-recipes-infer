@@ -29,7 +29,7 @@ from ..registry import register_op_impl
 
 
 @register_op_impl(op_type="gate_topk")
-def gate_topk_ascendc(module, logits, input_ids):
+def gate_topk_ascendc(module, logits, input_ids, image_mask=None, is_prefill=False):
     # select top-k experts
     if module.topk_method == "greedy":
         if module.scoring_func == "sigmoid":
@@ -85,7 +85,7 @@ def gate_topk_ascendc(module, logits, input_ids):
 
 
 @register_op_impl(op_type="gate_topk")
-def gate_topk_native(module, logits, input_ids):
+def gate_topk_native(module, logits, input_ids, image_mask=None, is_prefill=False):
     token_num = logits.shape[0]
     hash_idx = None
     if module.hash:

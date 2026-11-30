@@ -129,7 +129,7 @@ class UnquantizedLinearMethod(LinearMethodBase):
     def process_weights_after_loading(self, layer, is_transpose=True, is_nz=True, **kwargs):
         weight = layer.weight
         if is_transpose:
-            weight.data = weight.data.transpose(-2, -1)
+            weight.data = weight.data.transpose(-2, -1).contiguous()
         if is_nz and layer.weight.dtype != torch.float32:
             weight.data = torch_npu.npu_format_cast(weight.data.contiguous(), 29)  # 29: format nz
         layer.weight = Parameter(weight, requires_grad=False)

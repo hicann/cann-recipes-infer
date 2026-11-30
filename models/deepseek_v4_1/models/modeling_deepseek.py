@@ -23,24 +23,15 @@
 
 """ PyTorch DeepSeek model."""
 import os
-import math
-import json
-from typing import List, Optional, Tuple, Union, Dict, Iterable, Set, Literal
-from dataclasses import dataclass
+from typing import Optional, Tuple, Dict, Iterable, Set
 from enum import Enum, auto
-from pathlib import Path
 import torch
 import torch.nn.functional as F
-import torch.utils.checkpoint
 
 from torch import nn
 import torch.distributed as dist
 
 import torch_npu
-import torchair as tng
-import cann_ops_transformer
-import cann_ops_nn
-from transformers.cache_utils import Cache
 from transformers.utils import (
     add_start_docstrings,
     add_start_docstrings_to_model_forward,
@@ -48,13 +39,11 @@ from transformers.utils import (
 )
 
 from executor.utils import (
-    override, get_init_attn_mask, calc_moe_hccl_buffer_size,
-    get_decode_mask)
+    calc_moe_hccl_buffer_size)
 
 from executor.model_loader.weight_utils import default_weight_loader
 from executor.utils import (
-    superkernel_scope, weight_dequant,
-    limit_core_num)
+    weight_dequant)
 from executor.utils.stream_utils import npu_stream_switch, record_event, wait_event, record_stream, create_stream, create_event
 from executor.core.config import InferenceConfig, CommManager, PlatformVersion
 from executor.core.kv_cache.cache_info import CacheEntry, LayerCacheInfo, ModelCacheInfo
@@ -62,23 +51,19 @@ from executor.utils.forward_metadata import ForwardMetaData
 from module.linear import (
     ColumnParallelLinear,
     ReplicatedLinear,
-    MergedColumnParallelLinear,
     RowParallelLinear,
     VocabParallelEmbedding
     )
 from module.fuse_moe_gmm import FusedMoEGMM
-from module.utils import get_moe_num_chunks, split_moe_tensors
-from module.quantization.utils.quant_utils import (_ensure_custom_swiglu_registered,
-                                        reshape_mx_scale)
+from module.moe import MoE
+from module.utils import get_moe_num_chunks
+from module.quantization.utils.quant_utils import (reshape_mx_scale)
 from module.quantization import QuantizeMethodBase
 from module.quantization.fp8 import Fp8PerTileMoEGMMMethod
-from module.quantization.mxfp4 import W4A4MxFp4MoEGMMMethod, W4A8MxFp4MoEGMMMethod
+from module.quantization.mxfp4 import W4A4MxFp4MoEGMMMethod
 from .configuration_deepseek import DeepseekV41Config
-from .modules import (get_window_topk_idxs, get_compress_topk_idxs,
-                      one_hot, yarn_get_mscale,
-                      DeepseekV41RMSNorm, _init_rope, DEEPSEEKV41_START_DOCSTRING,
-                      DEEPSEEKV41_INPUTS_DOCSTRING, DeepseekV41PreTrainedModel, apply_rotary_emb,
-                      AttnMetaData, PACKED_KV_STORAGE_DTYPE,
+from .modules import (DeepseekV41RMSNorm, _init_rope, DEEPSEEKV41_START_DOCSTRING,
+                      DEEPSEEKV41_INPUTS_DOCSTRING, DeepseekV41PreTrainedModel, AttnMetaData, PACKED_KV_STORAGE_DTYPE,
                       PACKED_KV_COMPUTE_DTYPE, gather_cp_segments, get_cmp_block_table, get_cp_tmp_cache,
                       get_kv_cache_dim, has_cp_decode_requests, pick_request_tail,
                       scatter_cache_rows, select_cp_segments
@@ -184,697 +169,6 @@ def get_megamoe_mode(infer_config: InferenceConfig) -> str:
     parallel = infer_config.parallel_config
     default = "ascendc" if parallel.moe_ep_size > 1 and parallel.moe_tp_size == 1 else "native"
     return infer_config.model_config.custom_params.get("kernel_config", {}).get("megamoe", default)
-
-
-class DeepseekV41SharedExpert(nn.Module):
-    def __init__(
-        self,
-        config,
-        infer_config: InferenceConfig,
-        comm_manager: CommManager = None,
-        is_moe_layer=False,
-        prefix="",
-        **kwargs,
-    ):
-        super().__init__()
-        self.infer_config = infer_config
-        self.comm_manager = comm_manager
-        self.mm_quant_mode = (
-            config.quant_config.mm_quant_mode
-            if config.quant_config is not None
-            else "w16a16")
-        self.swiglu_limit = config.swiglu_limit if hasattr(config, "swiglu_limit") else None
-        self.moe_tp_size = self.infer_config.parallel_config.moe_tp_size
-        self.moe_ep_size = self.infer_config.parallel_config.moe_ep_size
-        self.low_latency_tp = bool(
-            self.infer_config.model_config.custom_params.get("low_latency_tp", False)
-        )
-        # SwiGLU via the repo custom op when its package is deployed in the
-        # image; falls back to the mainline op otherwise.
-        kernel_config = self.infer_config.model_config.custom_params.get("kernel_config", {})
-        self.enable_custom_swiglu = kernel_config.get("swiglu", "cann_ops_nn") == "custom"
-        self.config = config
-        self.hidden_size = config.hidden_size
-        self.is_moe_layer = is_moe_layer
-        self.tp_rank = self.comm_manager.get_rank("moe_tp_group") if self.moe_tp_size > 1 else 0
-        from module.fuse_moe_gmm import FusedMoEGMM
-        self.intermediate_size = config.moe_intermediate_size * config.n_shared_experts
-        self.enable_nonuniform_tp_split = (
-            self.moe_tp_size > 1
-            and "mxfloat" in self.mm_quant_mode
-            and self.intermediate_size % FusedMoEGMM.TP_INTERMEDIATE_ALIGN == 0
-            and (self.intermediate_size // self.moe_tp_size) % FusedMoEGMM.TP_INTERMEDIATE_ALIGN != 0)
-        if self.enable_nonuniform_tp_split:
-            split_sizes = FusedMoEGMM.split_intermediate_aligned(
-                self.intermediate_size, self.moe_tp_size, FusedMoEGMM.TP_INTERMEDIATE_ALIGN)
-            self.intermediate_size_per_partition = split_sizes[self.tp_rank]
-            self.intermediate_offset = sum(split_sizes[:self.tp_rank])
-        else:
-            self.intermediate_size_per_partition = self.intermediate_size // self.moe_tp_size
-            self.intermediate_offset = (self.intermediate_size // self.moe_tp_size) * self.tp_rank
-        if self.enable_nonuniform_tp_split:
-            gu_tp_size, gu_tp_rank = 1, 0
-            dp_tp_size, dp_tp_rank = 1, 0
-            gu_output_sizes = [self.intermediate_size_per_partition] * 2
-            dp_input_size = self.intermediate_size_per_partition
-            shard_kwargs = dict(
-                shard_full_size=self.intermediate_size,
-                shard_offset=self.intermediate_offset)
-        else:
-            # Uniform: original behavior, let the generic Linear shard itself.
-            gu_tp_size, gu_tp_rank = self.moe_tp_size, self.tp_rank
-            dp_tp_size, dp_tp_rank = self.moe_tp_size, self.tp_rank
-            gu_output_sizes = [self.intermediate_size] * 2
-            dp_input_size = self.intermediate_size
-            shard_kwargs = {}
-        self.gate_up_proj = MergedColumnParallelLinear(
-            input_size=self.hidden_size,
-            output_sizes=gu_output_sizes,
-            bias=False,
-            tp_size=gu_tp_size,
-            tp_rank=gu_tp_rank,
-            quant_config=config.quant_config,
-            prefix=f"{prefix}.gate_up_proj",
-            **shard_kwargs,
-            )
-        self.down_proj = RowParallelLinear(
-            dp_input_size,
-            config.hidden_size,
-            bias=False,
-            tp_size=dp_tp_size,
-            tp_rank=dp_tp_rank,
-            quant_config=config.quant_config,
-            prefix=f"{prefix}.down_proj",
-            **shard_kwargs,
-            )
-        if "float8" in self.mm_quant_mode and "a8" in self.mm_quant_mode:
-            self.forward = self.forward_a8float8
-        else:
-            self.forward = self.forward_normal
-
-    def forward_normal(self, x, enable_decode_stream=False, shared_expert_event=None):
-        merged_x = self.gate_up_proj(x)
-        intermediate_hidden_states = torch_npu.npu_swiglu(merged_x)
-        wait_event(enable_decode_stream, shared_expert_event, 0)
-        return self.down_proj(intermediate_hidden_states)
-
-    def swiglu_a8float8(self, merged_x):
-        swiglu_limit_args = {}
-        if self.swiglu_limit is not None:
-            swiglu_limit_args["clamp_limit"] = self.swiglu_limit
-        d_limit = 64 if "mx" in self.mm_quant_mode or "hif" in self.mm_quant_mode else 256
-        if self.enable_custom_swiglu and merged_x.shape[-1] % d_limit == 0:
-            _ensure_custom_swiglu_registered()
-            intermediate_hidden_states, pergroup_scale, _ = torch.ops.custom.npu_swiglu_group_quant(
-                merged_x,
-                dst_type=torch.float8_e4m3fn,
-                round_scale=True if "mx" in self.mm_quant_mode or "hif" in self.mm_quant_mode else False,
-                quant_mode=1 if "mx" in self.mm_quant_mode or "hif" in self.mm_quant_mode else 0,
-                clamp_limit=self.swiglu_limit,
-                )
-            return intermediate_hidden_states, pergroup_scale
-        if merged_x.shape[-1] % 256 == 0:
-            intermediate_hidden_states, pergroup_scale, _ = torch.ops.cann_ops_nn.swiglu_group_quant(
-                merged_x,
-                dst_type=torch.float8_e4m3fn,
-                round_scale=True if "mx" in self.mm_quant_mode or "hif" in self.mm_quant_mode else False,
-                quant_mode=1 if "mx" in self.mm_quant_mode or "hif" in self.mm_quant_mode else 0,
-                **swiglu_limit_args,
-                )
-            return intermediate_hidden_states, pergroup_scale
-        # Fused kernels reject this width: clamp before silu, matching the
-        # fused kernel's A=Min(A,limit), B=Clamp(B,+-limit) semantics.
-        gate, up = merged_x.chunk(2, dim=-1)
-        if self.swiglu_limit is not None:
-            gate = gate.clamp(max=self.swiglu_limit)
-            up = up.clamp(min=-self.swiglu_limit, max=self.swiglu_limit)
-        intermediate_hidden_states = F.silu(gate) * up
-        return intermediate_hidden_states, None
-
-    def forward_a8float8(self, x, enable_decode_stream=False, shared_expert_event=None):
-        merged_x = self.gate_up_proj(x)
-        intermediate_hidden_states, pergroup_scale = self.swiglu_a8float8(merged_x)
-        wait_event(enable_decode_stream, shared_expert_event, 0)
-        if pergroup_scale is None:
-            return self.down_proj(intermediate_hidden_states)
-        return self.down_proj(intermediate_hidden_states, pergroup_scale)
-
-
-class DeepseekV41MoE(nn.Module):
-    """
-    A mixed expert module containing shared experts.
-    """
-
-    def __init__(
-        self,
-        config,
-        infer_config: InferenceConfig,
-        comm_manager: CommManager = None,
-        prefix="",
-        is_mtp: bool = False,
-        **kwargs,
-    ):
-        super().__init__()
-        self.config = config
-        self.layer_idx = kwargs.get("layer_idx")
-        self.is_mtp = is_mtp
-        self.infer_config = infer_config
-        self.comm_manager = comm_manager
-        self.gmm_quant_mode = config.quant_config.gmm_quant_mode
-        self.swiglu_limit = config.swiglu_limit if hasattr(config, "swiglu_limit") else None
-        self.hidden_dim = config.hidden_size
-        self.intermediate_size = config.moe_intermediate_size
-        self.moe_tp_size = self.infer_config.parallel_config.moe_tp_size
-        self.moe_ep_size = self.infer_config.parallel_config.moe_ep_size
-        self.low_latency_tp = bool(
-            self.infer_config.model_config.custom_params.get("low_latency_tp", False)
-        )
-        self.platform_version = self.infer_config.model_config.platform_version
-        self.exe_mode = self.infer_config.model_config.exe_mode
-        self.enable_multi_streams = self.infer_config.model_config.custom_params.get("enable_multi_streams", False)
-        self.megamoe_backend = kwargs.get("megamoe_backend")
-        self.enable_prefill_megamoe = kwargs.get("enable_prefill_megamoe", False)
-        self.enable_decode_megamoe = kwargs.get("enable_decode_megamoe", False)
-        self.force_eplb = self.infer_config.model_config.force_eplb
-        self.n_routed_experts, self.num_experts_per_tok = self.get_moe_config(self.layer_idx)
-        # Total expert counts are layer-specific: DSpark/MTP layers may use a
-        # smaller routed-expert pool and a different top-k than the backbone.
-        self.num_experts = self.n_routed_experts
-        self.top_k = self.num_experts_per_tok
-        self.is_a4w4_mxfp4 = self.gmm_quant_mode == "w4a4mxfloat4"
-        self.is_a8w4_mxfp4 = self.gmm_quant_mode == "w4a8mxfloat4"
-        self.enable_sparse_grouplist = self.infer_config.model_config.custom_params.get("enable_sparse_grouplist", False)
-
-        self.intermediate_size_per_rank = self.intermediate_size // self.moe_tp_size
-        self.shared_expert_rank_num = 0 # route and share on same card
-        self.n_shared_experts = config.n_shared_experts
-        self.experts_per_rank = self.n_routed_experts // self.moe_ep_size
-        kernel_config = self.infer_config.model_config.custom_params.get("kernel_config", {})
-        self.enable_custom_swiglu = kernel_config.get("swiglu", "cann_ops_nn") == "custom"
-        self.experts = FusedMoEGMM(
-            num_experts=self.n_routed_experts,
-            hidden_size=self.hidden_dim,
-            intermediate_size=self.intermediate_size,
-            bias=False,
-            quant_config=config.quant_config,
-            tp_size=self.moe_tp_size,
-            tp_rank=self.comm_manager.get_rank("moe_tp_group") if self.moe_tp_size > 1 else 0,
-            ep_size=self.moe_ep_size,
-            ep_rank=self.comm_manager.get_rank("moe_ep_group") if self.moe_ep_size > 1 else 0,
-            prefix=f"{prefix}.experts",
-            swiglu_limit=self.swiglu_limit,
-            enable_custom_swiglu=self.enable_custom_swiglu,
-        )
-        self.moe_ffn = self.experts
-        self._init_gate(prefix)
-        if config.n_shared_experts is not None:
-            self.shared_experts = DeepseekV41SharedExpert(
-                config,
-                self.infer_config,
-                self.comm_manager,
-                is_moe_layer=True,
-                prefix=f"{prefix}.shared_experts",
-                **kwargs,
-            )
-        shared = getattr(self, "shared_experts", None)
-        self.enable_shared_pipeline = (
-            self.low_latency_tp and self.enable_multi_streams and shared is not None
-            and "float8" in shared.mm_quant_mode and "a8" in shared.mm_quant_mode
-            and isinstance(self.experts.quant_method, W4A8MxFp4MoEGMMMethod)
-        )
-        self.dispatch_quant_mode = {
-            "w16a16": 0,
-            "w8a8float8": 3,
-            "w8a8mxfloat8": 4,
-            "w4a8mxfloat4": 4,
-            "w4a4mxfloat4": 4,
-        }
-
-        self.dispatch_kwargs = None
-        self.combine_kwargs = None
-
-    def get_moe_config(self, layer_id: int) -> tuple[int, int]:
-        """Return routed and activated expert counts for a model layer.
-
-        The target backbone uses the regular MoE configuration. Proposal
-        layers appended after ``num_hidden_layers`` use the optional DSpark
-        configuration and fall back to the backbone values when it is unset.
-        """
-        main_routed = int(self.config.n_routed_experts)
-        main_top_k = int(self.config.num_experts_per_tok)
-        if layer_id < self.config.num_hidden_layers:
-            return main_routed, main_top_k
-
-        dspark_routed = int(getattr(self.config, "dspark_n_routed_experts", 0) or 0)
-        dspark_top_k = int(getattr(self.config, "dspark_n_activated_experts", 0) or 0)
-        return dspark_routed or main_routed, dspark_top_k or main_top_k
-
-    def _init_gate(self, prefix):
-        self.routed_scaling_factor = self.config.routed_scaling_factor
-        self.scoring_func = self.config.scoring_func
-        self.topk_method = self.config.topk_method
-        self.n_group = self.config.n_group
-        self.topk_group = self.config.topk_group
-        # topk selection algorithm
-        self.norm_topk_prob = self.config.norm_topk_prob
-        self.gate = ReplicatedLinear(self.config.hidden_size,
-                                     self.n_routed_experts,
-                                     bias=False,
-                                     quant_config=None,
-                                     params_dtype=torch.bfloat16,
-                                     prefix=f"{prefix}.gate",
-                                     )
-        self._reset_parameters()
-        enable_vision = (
-            getattr(self.config, "vision_n_layers", 0) > 0
-            and self.infer_config.disagg_config.disaggregation_mode != "DECODE"
-        )
-        self.gate.bias_vl = (
-            nn.Parameter(torch.empty(self.n_routed_experts, dtype=torch.float32))
-            if enable_vision else None
-        )
-        self.gate.e_score_correction_bias = nn.Parameter(
-            torch.empty(self.n_routed_experts, dtype=torch.float32)
-        )
-
-    def _reset_parameters(self) -> None:
-        pass
-
-    def set_mc2_kwargs(self):
-        global_rank = dist.get_rank()
-        mc2_group_name = "dspark_moe_ep_group_mc2" if self.is_mtp else "moe_ep_group_mc2"
-        moe_ep_group_name = self.comm_manager.get_group_name(mc2_group_name)
-        if self.gmm_quant_mode not in self.dispatch_quant_mode:
-            quant_mode = self.dispatch_quant_mode["w16a16"]
-        else:
-            quant_mode = self.dispatch_quant_mode[self.gmm_quant_mode]
-        enable_smooth_scale = False
-        self.dispatch_kwargs = {
-                "x_active_mask": None,
-                "expert_shard_type": 0,
-                "shared_expert_rank_num": self.shared_expert_rank_num,
-                "moe_expert_num": self.n_routed_experts,
-                "global_bs": 0,
-                "scales": self.experts.smooth_scale_1 if enable_smooth_scale else None,
-                "quant_mode": quant_mode,
-                "group_ep": moe_ep_group_name,
-                "ep_world_size": self.moe_ep_size,
-                "ep_rank_id": global_rank // self.moe_tp_size,
-                "group_tp": moe_ep_group_name,
-                "tp_world_size": self.moe_tp_size,
-                "tp_rank_id": global_rank % self.moe_tp_size,
-            }
-        if self.gmm_quant_mode == "w4a4mxfloat4":
-            self.dispatch_kwargs['y_dtype'] = torch_npu.float4_e2m1fn_x2
-        elif quant_mode in (self.dispatch_quant_mode["w8a8float8"], self.dispatch_quant_mode["w8a8mxfloat8"]):
-            self.dispatch_kwargs['y_dtype'] = torch.float8_e4m3fn
-        self.combine_kwargs = {
-                "x_active_mask": None,
-                "expert_shard_type": 0,
-                "shared_expert_rank_num": self.shared_expert_rank_num,
-                "moe_expert_num": self.n_routed_experts,
-                "global_bs": 0,
-                "group_ep": moe_ep_group_name,
-                "ep_world_size": self.moe_ep_size,
-                "ep_rank_id": global_rank // self.moe_tp_size,
-                "group_tp": moe_ep_group_name,
-                "tp_world_size": self.moe_tp_size,
-                "tp_rank_id": global_rank % self.moe_tp_size
-            }
-        if self.platform_version != PlatformVersion.ASCEND_950:
-            self.dispatch_kwargs["comm_alg"] = "fullmesh_v2"
-
-    def forward(self, hidden_states, is_prefill=False, cur_topk_list=None, input_ids=None, image_mask=None,
-                shared_expert_stream=None, prefill_moe_global_chunks=None, engram_resource_events=None,
-                moe_events=None):
-        moe_events = moe_events or {}
-        shared_expert_events = moe_events.get("shared_expert", [])
-        _, h = hidden_states.shape
-        shared_merged_x = None
-        use_megamoe = self.enable_prefill_megamoe if is_prefill else self.enable_decode_megamoe
-        if self.low_latency_tp:
-            hidden_states_share = None
-            if self.n_shared_experts > 0:
-                if self.enable_shared_pipeline and not is_prefill:
-                    shared_merged_x = self.shared_expert_gate_up(
-                        hidden_states, shared_expert_stream, shared_expert_events)
-                else:
-                    hidden_states_share = self.forward_shared_expert(
-                        hidden_states, shared_expert_stream, shared_expert_events)
-        elif is_prefill:
-            # With MegaMoE the shared experts run inside the operator, so the
-            # model-side computation must be skipped to avoid double counting.
-            if self.n_shared_experts > 0 and not use_megamoe:
-                hidden_states_share = self.forward_shared_expert(
-                    hidden_states, shared_expert_stream, shared_expert_events)
-            else:
-                hidden_states_share = None
-        elif not use_megamoe:
-            record_stream(self.enable_multi_streams, hidden_states, shared_expert_stream)
-            record_event(self.enable_multi_streams, shared_expert_events, 0)
-
-        # compute gating score
-        if self.platform_version == PlatformVersion.ASCEND_950:
-            logits = torch_npu.npu_fused_matmul(hidden_states.view(-1, h), self.gate.weight, fused_op_type="16cast32")
-        else:
-            logits = self.gate(hidden_states.view(-1, h).to(torch.float32))
-        topk_idx, topk_weight, _ = OpKernel.gate_topk(
-            self, logits, input_ids, image_mask, is_prefill=is_prefill
-        )
-        if self.force_eplb:
-            topk_idx = cur_topk_list
-        topk_idx = topk_idx.to(torch.int32)
-
-        if self.low_latency_tp:
-            return self.moe_infer_tp(
-                hidden_states, topk_idx, topk_weight, hidden_states_share,
-                moe_events, engram_resource_events, shared_expert_stream, shared_merged_x)
-
-        # MOE EP
-        if use_megamoe:
-            output = self.megamoe_backend.forward_megamoe(self, hidden_states, topk_idx, topk_weight)
-            if engram_resource_events is not None:
-                record_event(True, engram_resource_events, 5, self.exe_mode)
-            return output
-        if is_prefill:
-            return self.moe_infer_double_routing(
-                hidden_states, topk_idx, topk_weight, hidden_states_share,
-                shared_expert_events, prefill_moe_global_chunks)
-        else:
-            return self.moe_infer_dispatch_combine(
-                hidden_states, topk_idx, topk_weight, shared_expert_stream,
-                moe_events, engram_resource_events=engram_resource_events)
-
-    def _build_moe_tp_routing_args(self, x, topk_ids):
-        routing_quantizes_input = self.gmm_quant_mode in ("w8a8mxfloat8", "w4a8mxfloat4")
-        routing_args = {
-            "expert_idx": topk_ids,
-            "active_num": x.shape[0] * self.top_k,
-            "expert_num": self.num_experts,
-            # type=2: routing emits the sparse [E, 2] (expert_id, count)
-            # directly in expert order; type=1 keeps the count list.
-            "expert_tokens_num_type": 2 if self.enable_sparse_grouplist else 1,
-            "expert_tokens_num_flag": True,
-            "active_expert_range": [0, self.num_experts],
-            "quant_mode": 3 if routing_quantizes_input else -1,
-        }
-        return routing_args, routing_quantizes_input
-
-    def _build_moe_tp_gmm_args(self, expanded_x, tokens_per_expert, pertoken_scale, routing_quantizes_input):
-        group_list_type = 1
-        gmm_group_list = tokens_per_expert
-        swiglu_group_list = None
-        if self.enable_sparse_grouplist:
-            # Requires a CANN package with the KEY_VALUE empty-expert fix
-            # (ops-transformer#11372); the routing op outputs [E, 2]
-            # (expert_id, count) pairs directly in expert order.
-            # The GMM walks the pairs in order; they must keep expert order.
-            group_list_type = 2
-            gmm_group_list = tokens_per_expert
-            swiglu_group_list = gmm_group_list
-        gmm_args = {
-            "x": expanded_x,
-            "expert_tokens": gmm_group_list,
-            "group_list_type": group_list_type,
-            "swiglu_expert_tokens": swiglu_group_list,
-        }
-        if routing_quantizes_input:
-            gmm_args["pertoken_scale"] = reshape_mx_scale(pertoken_scale)
-        return gmm_args
-
-    def moe_infer_tp(self, x, topk_ids, topk_weight, hidden_states_share, moe_events,
-                     engram_resource_events=None, shared_expert_stream=None,
-                     shared_merged_x=None):
-        """Local routing over all experts; sum the TP-sharded FFN outputs."""
-        shared_expert_events = moe_events.get("shared_expert", [])
-        if not self.low_latency_tp:
-            wait_event(self.enable_multi_streams and hidden_states_share is not None, shared_expert_events, 1)
-        routing_args, routing_quantizes_input = self._build_moe_tp_routing_args(x, topk_ids)
-        if engram_resource_events is not None:
-            record_event(True, engram_resource_events, 4, self.exe_mode)
-        expanded_x, row_idx, expert_tokens, pertoken_scale = torch_npu.npu_moe_init_routing_v2(
-            x, **routing_args)
-        if engram_resource_events is not None:
-            record_event(True, engram_resource_events, 5, self.exe_mode)
-        shared_h, shared_scale = None, None
-        if shared_merged_x is not None:
-            record_event(True, moe_events["shared_pipeline"], 0)
-            with npu_stream_switch(True, shared_expert_stream):
-                wait_event(True, moe_events["shared_pipeline"], 0)
-                shared_h, shared_scale = self.shared_experts.swiglu_a8float8(shared_merged_x)
-        gmm_args = self._build_moe_tp_gmm_args(
-            expanded_x, expert_tokens, pertoken_scale, routing_quantizes_input)
-        self.experts.gmm1_events = moe_events["moe_gmm1"] if shared_merged_x is not None else None
-        expert_output = self.moe_ffn(**gmm_args)
-        if shared_merged_x is not None:
-            main_stream = torch.npu.current_stream()
-            with npu_stream_switch(True, shared_expert_stream):
-                wait_event(True, moe_events["moe_gmm1"], 0)
-                hidden_states_share = self.shared_experts.down_proj(shared_h, shared_scale)
-                record_stream(True, hidden_states_share, main_stream)
-                record_event(True, shared_expert_events, 1)
-        if self.low_latency_tp:
-            # Only Finalize consumes the shared branch; routing and GMM are independent.
-            wait_event(self.enable_multi_streams and hidden_states_share is not None, shared_expert_events, 1)
-        output = torch_npu.npu_moe_finalize_routing(
-            expert_output, skip1=hidden_states_share, skip2=None, bias=None,
-            scales=topk_weight.to(expert_output.dtype),
-            expanded_src_to_dst_row=row_idx,
-            export_for_source_row=None, drop_pad_mode=2)
-        # Shared experts are intermediate-dim sharded too: one reduce for
-        # routed + shared partial outputs.
-        dist.all_reduce(output, group=self.comm_manager.get_group("moe_tp_group"))
-        return output
-
-    def shared_expert_gate_up(self, hidden_states, shared_expert_stream, shared_expert_events):
-        """Start the shared gate/up projection while the main stream computes routing."""
-        record_stream(True, hidden_states, shared_expert_stream)
-        record_event(True, shared_expert_events, 0)
-        with npu_stream_switch(True, shared_expert_stream):
-            wait_event(True, shared_expert_events, 0)
-            return self.shared_experts.gate_up_proj(hidden_states.view(-1, hidden_states.shape[-1]))
-
-    def forward_shared_expert(self, hidden_states, shared_expert_stream, shared_expert_events):
-        main_stream = torch.npu.current_stream() if self.enable_multi_streams else None
-        record_stream(self.enable_multi_streams, hidden_states, shared_expert_stream)
-        record_event(self.enable_multi_streams, shared_expert_events, 0)
-        with npu_stream_switch(self.enable_multi_streams, shared_expert_stream):
-            wait_event(self.enable_multi_streams, shared_expert_events, 0)
-            # shared_expert use multi streams
-            hidden_states_share = self.shared_experts(hidden_states.view(-1, hidden_states.shape[-1]))
-            record_event(self.enable_multi_streams, shared_expert_events, 1)
-            record_stream(self.enable_multi_streams, hidden_states_share, main_stream)
-        return hidden_states_share
-
-    def forward_expert(self, gathered_tokens, tokens_per_expert_group, gathered_pertoken_scale):
-        # reroute
-        # npu_moe_re_routing returns a dummy 1-D scale without a real input
-        # scale; only a real input scale produces a meaningful output scale.
-        has_input_scale = gathered_pertoken_scale is not None
-        if gathered_pertoken_scale is not None and "mx" in self.gmm_quant_mode:
-            gathered_pertoken_scale = gathered_pertoken_scale.flatten(1)
-        hidden_states_ordered_by_experts, gathered_pertoken_scale, gathered_ids_unsort, tokens_per_local_expert = \
-                torch_npu.npu_moe_re_routing(gathered_tokens, tokens_per_expert_group.view(self.moe_ep_size, -1),
-                per_token_scales=gathered_pertoken_scale)
-
-        # compute experts
-        gmm_args = {
-            "x": hidden_states_ordered_by_experts,
-            "expert_tokens": tokens_per_local_expert,
-            "group_list_type": 1,
-        }
-
-        if has_input_scale and gathered_pertoken_scale is not None and "a16" not in self.gmm_quant_mode:
-            if "mxfloat" in self.gmm_quant_mode:
-                # match GMM operator requirement (dim0, dim1)->(dim0, dim1//2, 2)
-                gathered_pertoken_scale = reshape_mx_scale(gathered_pertoken_scale)
-            gmm_args.update({"pertoken_scale": gathered_pertoken_scale})
-        hidden_states_ordered_by_experts = self.moe_ffn(**gmm_args)
-        # finalize-rerouting
-        new_x = torch.index_select(hidden_states_ordered_by_experts, 0, gathered_ids_unsort.float().argsort().int())
-        return new_x
-
-    def combine_double_routing(self, new_x, expanded_x, input_splits, output_splits):
-        moe_ep_group = self.comm_manager.get_group("moe_ep_group")
-        gathered_tokens = new_x.new_empty(expanded_x.shape[0], new_x.shape[1])
-        dist.all_to_all_single(gathered_tokens, new_x, input_splits, output_splits, group=moe_ep_group)
-        return gathered_tokens
-
-    def dispatch_double_routing(self, tokens_per_expert, expanded_x, pertoken_scale):
-        moe_ep_group = self.comm_manager.get_group("moe_ep_group")
-        tokens_per_expert_group = tokens_per_expert.new_empty(tokens_per_expert.shape[0])
-        # (total_experts,)->(total_ranks*n_routed_experts_per_rank)
-        dist.all_to_all_single(tokens_per_expert_group, tokens_per_expert, group=moe_ep_group)
-        # combine tensors, do reduceSum and D2H together
-        combine_tokens = torch.stack([tokens_per_expert_group, tokens_per_expert], dim=0)
-        # view: EP, E // EP
-        combine_tokens = combine_tokens.view(2, self.moe_ep_size, -1).sum(2)
-        all_tokens = combine_tokens[0].sum()
-        combine_tokens_cpu = combine_tokens.cpu().tolist()
-        input_splits = combine_tokens_cpu[1]
-        output_splits = combine_tokens_cpu[0]
-        gathered_tokens = expanded_x.new_empty(all_tokens.item(), expanded_x.shape[1])
-        dist.all_to_all_single(gathered_tokens, expanded_x, output_splits, input_splits, group=moe_ep_group)
-
-        need_scale_comm = pertoken_scale is not None and "a8" in self.gmm_quant_mode
-        gathered_pertoken_scale = None
-        if need_scale_comm:
-            if self.gmm_quant_mode == "w8a8float8":
-                gathered_pertoken_scale = pertoken_scale.new_empty(gathered_tokens.shape[0], pertoken_scale.shape[1])
-            elif "mxfloat" in self.gmm_quant_mode:
-                pertoken_scale = pertoken_scale.view(torch.int8)
-                gathered_pertoken_scale = pertoken_scale.new_empty(gathered_tokens.shape[0], *pertoken_scale.shape[1:])
-            else:
-                gathered_pertoken_scale = pertoken_scale.new_empty(gathered_tokens.shape[0])
-        if need_scale_comm:
-            dist.all_to_all_single(gathered_pertoken_scale, \
-                                   pertoken_scale, output_splits, input_splits, group=moe_ep_group)
-        if need_scale_comm and "mxfloat" in self.gmm_quant_mode:
-            gathered_pertoken_scale = gathered_pertoken_scale.view(torch.float8_e8m0fnu)
-        return tokens_per_expert_group, gathered_tokens, gathered_pertoken_scale, input_splits, output_splits
-
-    def moe_infer_double_routing(self, x, topk_ids, topk_weight, hidden_states_share,
-                                 shared_expert_events, prefill_moe_global_chunks=None):
-        """
-        pure ep strategy, for prefill stage mainly, only support eager mode
-        """
-        num_tokens, h = x.shape
-
-        # -1: non-quant; 1: dynamic quant; 0: static quant(not supported now)
-        # 2: MXFP8 E5M2; 3: MXFP8 E4M3; 4: FP8 E5M2; 5: FP8 E4M3; 6: A4 MXFP4
-        routing_args = {"quant_mode": -1}
-        if self.gmm_quant_mode == "w8a8float8":
-            moe_init_routing = torch_npu.npu_moe_init_routing_v2
-            routing_args.update({
-                "quant_mode": 5,
-                "row_idx_type": 0,
-                "drop_pad_mode": 0,
-            })
-        elif "a4mxfloat4" in self.gmm_quant_mode:
-            # quant_mode 6 route-quant has an unsupported scale layout here;
-            # route bf16 (quant_mode -1) and let the GMM quantize internally.
-            moe_init_routing = torch_npu.npu_moe_init_routing_v2
-        elif "a8mxfloat" in self.gmm_quant_mode:
-            moe_init_routing = torch_npu.npu_moe_init_routing_v2
-            routing_args.update({
-                "quant_mode": 3,
-                "row_idx_type": 0,
-                "drop_pad_mode": 0,
-            })
-        else:
-            moe_init_routing = torch_npu.npu_moe_init_routing_v2
-
-        hidden_states_list = []
-        # EP-aligned chunk count, pre-computed once at the forward entry to avoid per-layer sync.
-        global_num_chunks = prefill_moe_global_chunks
-        for hidden_states, topk_ids, topk_weight, hidden_states_share in zip(
-                *split_moe_tensors(x, topk_ids, topk_weight, hidden_states_share, num_chunks=global_num_chunks)):
-            expanded_x, expanded_row_idx, tokens_per_expert, pertoken_scale = moe_init_routing(
-                hidden_states,
-                expert_idx=topk_ids,
-                active_num=topk_ids.shape[0] * topk_ids.shape[1],
-                scale=None,
-                expert_num=self.num_experts,
-                expert_tokens_num_type=1,  # 0: cumsum mode(not supported now); 1: count mode
-                expert_tokens_num_flag=True, active_expert_range=[0, self.num_experts],
-                **routing_args
-            )
-
-            tokens_per_expert_group, gathered_tokens, gathered_pertoken_scale, input_splits, output_splits =\
-                self.dispatch_double_routing(tokens_per_expert, expanded_x, pertoken_scale)
-
-            new_x = self.forward_expert(gathered_tokens, tokens_per_expert_group, gathered_pertoken_scale)
-
-            gathered_tokens = self.combine_double_routing(new_x, expanded_x, input_splits, output_splits)
-
-            wait_event(self.enable_multi_streams, shared_expert_events, 1)
-
-            # finalize-routing
-            hidden_states = torch_npu.npu_moe_finalize_routing(
-                gathered_tokens, skip1=hidden_states_share, skip2=None, bias=None,
-                scales=topk_weight.to(gathered_tokens.dtype),
-                expanded_src_to_dst_row=expanded_row_idx,
-                export_for_source_row=None, drop_pad_mode=2
-            )
-            if hidden_states.shape[0] > 0:
-                hidden_states_list.append(hidden_states)
-
-        if len(hidden_states_list) == 0:
-            return x.new_empty(0, h)
-        hidden_states = torch.cat(hidden_states_list, dim=0) if len(hidden_states_list) > 1 else hidden_states_list[0]
-
-        return hidden_states.view(num_tokens, h)
-
-    def moe_infer_dispatch_combine(self, x, topk_ids, topk_weight, shared_expert_stream, moe_events,
-                                   engram_resource_events=None):
-        """
-        tp+ep mix strategy, for decode stage
-        """
-        num_tokens, h = x.shape
-        hidden_states = x
-        self.set_mc2_kwargs()
-
-        # moe dispatch
-        expert_ids = topk_ids
-        dispatch_args = {
-            "x": hidden_states,
-            "expert_ids": expert_ids, # [n*topk]
-            **self.dispatch_kwargs
-        }
-        # Resource boundary 4: dispatch is MIX_AIV (Vector window for wkv).
-        if engram_resource_events is not None:
-            record_event(True, engram_resource_events, 4,
-                         self.infer_config.model_config.exe_mode)
-        output = torch_npu.npu_moe_distribute_dispatch_v2(**dispatch_args)
-        expand_x, dynamic_scale, expand_idx, expert_token_num, ep_recv_counts, tp_recv_counts = output[:6]
-
-        # compute experts
-        gmm_args = {
-            "x": expand_x,
-            "expert_tokens": expert_token_num,
-            "group_list_type": 1,
-        }
-
-        if "a16" not in self.gmm_quant_mode:
-            if "mxfloat" in self.gmm_quant_mode:
-                # match GMM operator requirement (dim0, dim1)->(dim0, dim1//2, 2)
-                dynamic_scale = reshape_mx_scale(dynamic_scale)
-            gmm_args.update({"pertoken_scale": dynamic_scale})
-
-        # Resource boundary 5: GroupedMM is Cube-heavy, releases Vector window.
-        if engram_resource_events is not None:
-            record_event(True, engram_resource_events, 5,
-                         self.infer_config.model_config.exe_mode)
-        hidden_states_ordered_by_experts = self.moe_ffn(**gmm_args)
-
-        shared_expert_events = moe_events.get("shared_expert", [])
-        shared_expert_internal_events = moe_events.get("shared_expert_internal", [])
-        record_event(self.enable_multi_streams, shared_expert_internal_events, 0)
-        main_stream = torch.npu.current_stream() if self.enable_multi_streams else None
-        with npu_stream_switch(self.enable_multi_streams, shared_expert_stream):
-            wait_event(self.enable_multi_streams, shared_expert_events, 0)
-            # shared_expert use multi streams
-            hidden_states_share = self.shared_experts(hidden_states.view(-1, hidden_states.shape[-1]), \
-                enable_decode_stream=self.enable_multi_streams,
-                shared_expert_event=shared_expert_internal_events)
-            record_event(self.enable_multi_streams, shared_expert_events, 1)
-            record_stream(self.enable_multi_streams, hidden_states_share, main_stream)
-
-        # moe combine
-        combine_args = {
-            "expand_x": hidden_states_ordered_by_experts,
-            "expert_ids": topk_ids,
-            "assist_info_for_combine": expand_idx,
-            "expert_scales": topk_weight.to(torch.float32), # [n*topk]
-            "ep_send_counts": ep_recv_counts,
-            "tp_send_counts": tp_recv_counts,
-            **self.combine_kwargs
-        }
-        hidden_states = torch_npu.npu_moe_distribute_combine_v2(**combine_args)
-        wait_event(self.enable_multi_streams, shared_expert_events, 1)
-        hidden_states = hidden_states + hidden_states_share
-        hidden_states = hidden_states.view(num_tokens, self.hidden_dim)
-        return hidden_states
 
 
 class Attention(nn.Module):
@@ -1571,16 +865,23 @@ class DeepseekV41DecoderLayer(nn.Module):
                 prefix=f"{prefix}.attn",
                 **kwargs)
 
-        self.ffn = (
-            DeepseekV41MoE(
-                config,
-                self.infer_config,
-                self.comm_manager,
-                layer_idx=layer_idx,
-                prefix=f"{prefix}.mlp",
-                is_mtp=is_mtp,
-                **kwargs,
-            )
+        n_routed_experts = int(config.n_routed_experts)
+        num_experts_per_tok = int(config.num_experts_per_tok)
+        if layer_idx >= config.num_hidden_layers:
+            n_routed_experts = int(getattr(config, "dspark_n_routed_experts", 0) or 0) or n_routed_experts
+            num_experts_per_tok = int(getattr(config, "dspark_n_activated_experts", 0) or 0) or num_experts_per_tok
+
+        self.ffn = MoE(
+            config,
+            self.infer_config,
+            self.comm_manager,
+            layer_idx=layer_idx,
+            prefix=f"{prefix}.mlp",
+            mc2_group_name="dspark_moe_ep_group_mc2" if is_mtp else "moe_ep_group_mc2",
+            n_routed_experts=n_routed_experts,
+            num_experts_per_tok=num_experts_per_tok,
+            gate_kwargs={"params_dtype": torch.bfloat16},
+            **kwargs,
         )
 
         # mhc parameters
@@ -1656,12 +957,13 @@ class DeepseekV41DecoderLayer(nn.Module):
                                                     self.norm_eps, self.hc_eps)
 
         hidden_states = self.ffn_norm(hidden_states)
+        self.ffn.shared_expert_stream = attn_metadata.get('shared_expert_stream')
         hidden_states = self.ffn(hidden_states,
             is_prefill=is_prefill,
             cur_topk_list=cur_topk_list,
+            gate_topk_fn=OpKernel.gate_topk,
             input_ids=input_ids,
             image_mask=image_mask,
-            shared_expert_stream=attn_metadata.get('shared_expert_stream', None),
             prefill_moe_global_chunks=prefill_moe_global_chunks,
             engram_resource_events=engram_resource_events,
             moe_events=attn_metadata.get("moe_events"),
@@ -2961,7 +2263,7 @@ class DeepseekV41ForCausalLM(DeepseekV41PreTrainedModel):
                 else None
             )
             for module in self.modules():
-                if isinstance(module, DeepseekV41MoE):
+                if isinstance(module, MoE):
                     self.megamoe_backend.prepare_layer(module)
                     if release_layer is not None:
                         release_layer(module)

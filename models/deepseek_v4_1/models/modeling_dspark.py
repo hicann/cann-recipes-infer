@@ -467,12 +467,13 @@ class DeepseekV41DSparkProposalLayer(DeepseekV41DecoderLayer):
                                                     self.norm_eps, self.hc_eps)
 
         hidden_states = self.ffn_norm(hidden_states)
+        self.ffn.shared_expert_stream = attn_metadata.get('shared_expert_stream')
         hidden_states = self.ffn(hidden_states,
             is_prefill=False,
             cur_topk_list=cur_topk_list,
+            gate_topk_fn=OpKernel.gate_topk,
             input_ids=input_ids,
             image_mask=image_mask,
-            shared_expert_stream=attn_metadata.get('shared_expert_stream', None),
             prefill_moe_global_chunks=prefill_moe_global_chunks,
             moe_events=attn_metadata.get("moe_events"),
         )
