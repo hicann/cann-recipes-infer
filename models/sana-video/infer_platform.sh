@@ -1,3 +1,4 @@
+#!/bin/bash
 # coding=utf-8
 # Copyright (c) 2026 Huawei Technologies Co., Ltd.
 # This program is free software, you can redistribute it and/or modify it under the terms and conditions of
@@ -7,7 +8,6 @@
 # INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
 # See LICENSE in the root of the software repository for the full text of the License.
 
-#!/bin/bash
 # infer_platform.sh — end-to-end one-stop-platform quickstart for SANA-Video.
 # Activates CANN, installs torch/torch_npu, merges upstream Sana source,
 # installs project deps + NPU mmcv, downloads weights via hf-mirror, patches
