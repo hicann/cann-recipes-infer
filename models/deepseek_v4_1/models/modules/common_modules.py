@@ -147,6 +147,19 @@ def get_kv_cache_dim(head_dim: int, *, is_compressed: bool = False) -> int:
     return align_up(data_bytes + 2 * (head_dim // quant_group_size), 32)
 
 
+def initialize_packed_null_block(cache, head_dim, *, compressed=False):
+    group_size = 16 if compressed else 32
+    data_bytes = head_dim // 2 if compressed else head_dim
+    scale_bytes = 2 * (head_dim // group_size)
+    row_bytes = get_kv_cache_dim(head_dim, is_compressed=compressed)
+    if cache.ndim != 4 or cache.element_size() != 1 or cache.shape[-1] != row_bytes:
+        raise ValueError(f"Unexpected packed KV cache shape/dtype: {cache.shape}, {cache.dtype}")
+    raw = cache[0].view(torch.uint8)
+    scales = raw[..., data_bytes:data_bytes + scale_bytes].view(torch.bfloat16)
+    raw.zero_()
+    scales.fill_(1.0)
+
+
 def apply_rotary_emb(x: torch.Tensor, freqs_cis: torch.Tensor, inverse: bool = False) -> torch.Tensor:
     y = x
     x = torch.view_as_complex(x.float().unflatten(-1, (-1, 2)))

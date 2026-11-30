@@ -656,6 +656,7 @@ class InferenceConfig:
             scheduler_config=SchedulerConfig.from_dict(yaml_dict.get("scheduler_config", {})),
             disagg_config=disagg_config or DisaggConfig(),
         )
+        infer_config._validate_attn_projection_config()
 
         windows = infer_config.model_config.profiler_config
         scheduler = infer_config.scheduler_config
@@ -711,6 +712,21 @@ class InferenceConfig:
                 infer_config.data_config.input_truncated_len * prefill_batch_size
 
         return infer_config
+
+    def _validate_attn_projection_config(self):
+        """Validate attn_prologue and attn_epilogue YAML options before model loading."""
+        model_config = self.model_config
+        kernels = model_config.custom_params.get("kernel_config", {})
+        prologue = kernels.get("attn_prologue", "native")
+        epilogue = kernels.get("attn_epilogue", "native")
+        if prologue not in ("native", "ascendc") or epilogue not in ("native", "ascendc"):
+            raise ValueError("attn_prologue and attn_epilogue must be native or ascendc")
+        if (prologue, epilogue) == ("native", "native"):
+            return
+        is_supported_platform = model_config.platform_version == PlatformVersion.ASCEND_950
+        is_supported_exe_mode = model_config.exe_mode in ("eager", "npugraph_ex")
+        if not is_supported_platform or not is_supported_exe_mode:
+            raise ValueError("Fused attention projections require Ascend 950 in eager or npugraph_ex mode")
 
     def _update_afd_parallel_config(self):
         parallel_config = self.parallel_config

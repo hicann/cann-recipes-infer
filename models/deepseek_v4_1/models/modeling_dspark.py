@@ -58,6 +58,7 @@ from .modeling_deepseek import (
 )
 from .modules import DeepseekV41RMSNorm, _init_rope
 from .modules import PACKED_KV_COMPUTE_DTYPE, get_kv_cache_dim
+from .modules.common_modules import initialize_packed_null_block
 from .modules.registry import OpKernel
 from .modules.op_impls.mhc import make_identity_pre_mix, hc_pre_mix
 from executor.utils import weight_dequant, calc_moe_hccl_buffer_size
@@ -220,12 +221,15 @@ class DSparkAttention(Attention):
         draft_cos, draft_sin = rope_slices["draft"]
 
         main_kv = self._project_dspark_kv(main_x, main_cos, main_sin)
-        q = self._project_dspark_q(x, draft_cos, draft_sin)
-        draft_kv = self._project_dspark_kv(x, draft_cos, draft_sin)
-
         pa_inputs = attn_metadata["dspark_pa_inputs"]
         self.update_win_kv(main_kv, pa_inputs["main_slot_mapping"], kv_cache.win_kv)
-        self.update_win_kv(draft_kv, pa_inputs["draft_slot_mapping"], kv_cache.win_kv)
+        if self.attn_prologue_backend is None:
+            q = self._project_dspark_q(x, draft_cos, draft_sin)
+            draft_kv = self._project_dspark_kv(x, draft_cos, draft_sin)
+            self.update_win_kv(draft_kv, pa_inputs["draft_slot_mapping"], kv_cache.win_kv)
+        else:
+            _, q = self.attn_prologue_backend.run(
+                x, draft_cos, draft_sin, pa_inputs["draft_slot_mapping"], kv_cache.win_kv)
 
         attn_output = self.sparse_attn(q, kv_cache.win_kv, None, None, attn_metadata, False)
 
@@ -510,6 +514,9 @@ class DeepseekV41DSparkModel(DeepseekV41Model):
         nn.Module.__init__(self)
         self.config = config
         self.infer_config = infer_config
+        kernels = infer_config.model_config.custom_params.get("kernel_config", {})
+        self.use_attn_prologue = kernels.get("attn_prologue") == "ascendc"
+        self.use_attn_epilogue = kernels.get("attn_epilogue") == "ascendc"
         self.comm_manager = kwargs.get("comm_manager")
         self.global_rank = kwargs.get("global_rank", 0)
         self.embed_tp_size = infer_config.parallel_config.embed_tp_size
@@ -560,14 +567,21 @@ class DeepseekV41DSparkModel(DeepseekV41Model):
                     needs_block=True,
                     block_size=self.block_size,
                     manager_key="win_kv",
-                    tensor_setter=lambda tensor, cache=kv_cache: setattr(
-                        cache, "win_kv", tensor),
+                    tensor_setter=self._make_win_kv_setter(kv_cache),
                     sliding_window=self.window_size,
                 )
             ]
             # Keep ownership and registration together on each stage cache.
             kv_cache.cache_entries = cache_entries
             self.cache_entries_by_layer[stage_idx] = cache_entries
+
+    def _make_win_kv_setter(self, cache):
+        def _set_win_kv(tensor):
+            if self.use_attn_prologue:
+                initialize_packed_null_block(tensor, self.config.head_dim)
+            cache.win_kv = tensor
+
+        return _set_win_kv
 
     @property
     def mtp(self):
@@ -626,6 +640,9 @@ class DeepseekV41DSparkModel(DeepseekV41Model):
             "draft": (draft_cos, draft_sin),
             "draft_neg_sin": draft_neg_sin,
         }
+        if self.use_attn_epilogue:
+            attn_metadata["dspark_epilogue_rope"] = tuple(
+                value.reshape(-1, 64).float().contiguous() for value in (draft_cos, draft_sin))
         # mhc init one-hot pre_mix
         # MHC, attention, and MoE consume packed [T, H] rows.
         main_x = main_x.reshape(-1, main_x.shape[-1])
@@ -1319,6 +1336,15 @@ class DeepseekV41DSparkProposalModel(DeepseekV41ForCausalLM):
         is_prefill = model_inputs.get("is_prefill", False)
         if not is_prefill and self.compiled_forward_spec_decode is not None:
             is_warm_up = getattr(get_forward_metadata(), "is_warm_up", False)
+            # Prologue warmup short-circuits for cached (tokens, cache) keys and compiles on new draft shapes.
+            if self.model.use_attn_prologue or (is_warm_up and self.model.use_attn_epilogue):
+                tokens = model_inputs["input_ids"].numel()
+                for stage, layer in enumerate(self.model.layers):
+                    attention = layer.attn
+                    if attention.attn_prologue_backend is not None:
+                        attention.attn_prologue_backend.warmup(tokens, self.model.kv_cache[stage].win_kv)
+                    if is_warm_up and self.enable_npugraph_ex and attention.attn_epilogue_backend is not None:
+                        attention.attn_epilogue_backend.warmup(tokens)
             compile_context = (
                 torch.compiler.set_stance(skip_guard_eval_unsafe=True)
                 if self.enable_npugraph_ex and self.enable_cache_compile and not is_warm_up

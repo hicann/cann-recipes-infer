@@ -70,6 +70,8 @@ from .modules import (DeepseekV41RMSNorm, _init_rope, DEEPSEEKV41_START_DOCSTRIN
                     )
 from .modules import Compressor, Engram, EngramLayout, NgramHashState
 from .modules.indexer import Indexer, MXFP4_VALUES_PER_BYTE, MXFP4_SCALE_GROUP_SIZE
+from .modules.common_modules import initialize_packed_null_block
+from .modules.fused_runtime import prepare_decode_metadata, register_decode_backend, warmup_decode
 from .modules.compressor import write_compressed_kv
 from .modules.registry import OpKernel, auto_import_modules
 from .modeling_deepseek_vision import DeepseekV41VisionModel
@@ -336,6 +338,9 @@ class Attention(nn.Module):
         self.sparse_attn_ops = torch.ops.cann_ops_transformer.ds41.mixed_quant_sparse_flash_mla
         self.global_rank = kwargs.get("global_rank")
 
+        self.attn_prologue_backend = None
+        self.attn_epilogue_backend = None
+
     def apply_rope(self, x, attn_metadata, inverse=False):
         """Apply interleaved RoPE to the tail of a packed [T, N, D] tensor."""
         rope_key = "win" if self.attention_type == "win" else "comp"
@@ -352,6 +357,11 @@ class Attention(nn.Module):
 
     def compute_win_cache(self, x: torch.Tensor, kv_cache: KVCache, attn_metadata):
         is_ced_prefill_tail = attn_metadata.get("is_ced_prefill_tail", False)
+        if not attn_metadata["is_prefill"] and self.attn_prologue_backend is not None:
+            backend = self.attn_prologue_backend
+            cos, sin = attn_metadata["cos_sin"][backend.rope_key]
+            qr, q = backend.run(x, cos, sin, attn_metadata["cache_slot_mapping"]["win_kv"], kv_cache.win_kv)
+            return kv_cache.win_kv, qr, q
         if attn_metadata["is_prefill"] and self.cp_size > 1 and not is_ced_prefill_tail:
             return self.compute_win_cache_cp(x, kv_cache, attn_metadata)
         # The recipe Linear modules handle their own weight/activation quantization.
@@ -584,6 +594,13 @@ class Attention(nn.Module):
         transpose to make the split dim to be the primary
         split o_a on group dim (batch); split o_b on group dim (reduce)
         '''
+        if self.attn_epilogue_backend is not None and (is_dspark or not attn_metadata["is_prefill"]):
+            rope = attn_metadata["dspark_epilogue_rope"] if is_dspark else None
+            x = self.attn_epilogue_backend.run(o, attn_metadata, rope=rope)
+            if self.low_latency_tp and self.attn_group_name == "attn_tp_group":
+                dist.all_reduce(x, group=self.comm_manager.get_group("oproj_tp_group"))
+            return x
+
         num_tokens = o.shape[0]
         if is_dspark:
             rope_slices = attn_metadata["dspark_rope_slices"]
@@ -1107,6 +1124,8 @@ class DeepseekV41Model(DeepseekV41PreTrainedModel):
             if not name.startswith(field):
                 continue
             key = layer_idx if scope is _Scope.PER_LAYER else self.layer_to_source.get(layer_idx, layer_idx)
+            if getattr(self, "decode_backend_warmups", None) and field in ("win_kv", "cmp_cache"):
+                initialize_packed_null_block(tensor, self.head_dim, compressed=(field == "cmp_cache"))
             store[key] = tensor
             targets = self.source_to_layers.get(key, [key]) if scope is _Scope.SHARED else [key]
             for target in targets:
@@ -1743,6 +1762,8 @@ class DeepseekV41Model(DeepseekV41PreTrainedModel):
         else:
             cos_sin = self.generate_cos_sin(attn_metadata, hidden_states)
             attn_metadata.update({'cos_sin': cos_sin})
+        if not is_prefill and getattr(self, "decode_backend_warmups", None):
+            prepare_decode_metadata(self, attn_metadata)
 
         residual = None
         prefill_moe_global_chunks = self.get_prefill_moe_global_chunks(hidden_states, is_prefill)
@@ -2246,6 +2267,8 @@ class DeepseekV41ForCausalLM(DeepseekV41PreTrainedModel):
                 )
                 module.smooth_scale_1.data = all_experts_smooth_scale
 
+        self._initialize_attention_projections()
+
         # Fixed inference weights: gather once, before warm-up and graph capture.
         for module in self.modules():
             if (isinstance(module, Attention) and module.low_latency_tp and module.compress_ratio > 0
@@ -2639,7 +2662,10 @@ class DeepseekV41ForCausalLM(DeepseekV41PreTrainedModel):
         attn_metadata.update({"metadata_event": self.metadata_event})
         model_inputs["attn_metadata"] = attn_metadata
         model_inputs.pop("batch", None)
-
+        if (not is_prefill and not self.is_mtp and getattr(self.model, "decode_backend_warmups", None)
+                and self.infer_config.model_config.exe_mode == "npugraph_ex"
+                and model_inputs["forward_metadata"].is_warm_up):
+            warmup_decode(self, model_inputs)
         return model_inputs
 
     def forward(
@@ -2905,6 +2931,48 @@ class DeepseekV41ForCausalLM(DeepseekV41PreTrainedModel):
                     "Following weights were not initialized from "
                     f"checkpoint: {weights_not_loaded}")
         return loaded_params
+
+    def _initialize_attention_projections(self):
+        kernels = self.infer_config.model_config.custom_params.get("kernel_config", {})
+        prologue = kernels.get("attn_prologue", "native")
+        epilogue = kernels.get("attn_epilogue", "native")
+        use_prologue = prologue == "ascendc"
+        use_epilogue = epilogue == "ascendc"
+        if not use_prologue and not use_epilogue:
+            return
+        if use_prologue:
+            from .modules.attn_prologue import AttnPrologueBackend
+        if use_epilogue:
+            from .modules.attn_epilogue import AttnEpilogueBackend
+        role = "draft" if self.is_mtp else "target"
+
+        for layer in self.model.layers:
+            attention = layer.attn
+            if not attention.is_mla_rank:
+                continue
+            # Standalone prologue applies to layers not handled by fused mega_mla:
+            # non-low-latency TP, uncompressed layers, or separate-MLA source layers.
+            is_standalone_prologue_layer = (
+                not attention.low_latency_tp
+                or not attention.compress_ratio
+                or attention.attn_group_name == "separate_mla_tp"
+            )
+            # Fused epilogue requires full local o_proj (low_latency_tp or oproj_tp_size == 1).
+            supports_fused_epilogue = attention.low_latency_tp or attention.oproj_tp_size == 1
+            if use_prologue and is_standalone_prologue_layer:
+                attention.attn_prologue_backend = AttnPrologueBackend(attention, role)
+            if use_epilogue and supports_fused_epilogue:
+                attention.attn_epilogue_backend = AttnEpilogueBackend(attention)
+        register_decode_backend(self, f"prologue_{prologue}_epilogue_{epilogue}",
+                                self._warmup_attention_projections, needs_metadata=False)
+
+    @staticmethod
+    def _warmup_attention_projections(attention, cache, x, metadata):
+        """Trigger eager JIT compile and runtime buffer init before npugraph_ex capture."""
+        if attention.attn_prologue_backend is not None:
+            attention.attn_prologue_backend.warmup(x.shape[0], cache.win_kv)
+        if attention.attn_epilogue_backend is not None:
+            attention.attn_epilogue_backend.warmup(x.shape[0])
 
     def offload_weights(self):
         if not self.enable_engram_offload:
