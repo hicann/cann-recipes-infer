@@ -707,8 +707,12 @@ class DeepseekV3MoE(nn.Module):
         """
         num_tokens, h = x.shape
 
-        # -1: non-quant; 1: dynamic quant; 0: static quant(not supported now)
-        # 2: MXFP8 E5M2; 3: MXFP8 E4M3; 4: FP8 E5M2; 5: FP8 E4M3; 6: A4 MXFP4
+        # -1: non-quant; 0: static quant to INT8; 1: dynamic quant to INT8; 2: MXFP8 FLOAT8_E5M2
+        # 3: MXFP8 FLOAT8_E4M3FN; 4: FP8 PerGroup FLOAT8_E5M2; 5: FP8 PerGroup FLOAT8_E4M3FN
+        # 6: HIFLOAT8 cast; 7: HIFLOAT8 per-tensor; 8: HIFLOAT8 per-token; 9: MXFP4 FLOAT4_E2M1
+        # 11: FP8 PerBlock to FLOAT8_E5M2; 12: FP8 PerBlock to FLOAT8_E4M3FN; 13: dynamic INT4;
+        # 14: FP8 PerGroup to FLOAT8_E5M2 with Amax floor; 15: FP8 PerGroup to FLOAT8_E4M3FN with Amax floor;
+        # 16: MXFP8 RoundScale+Amax to FLOAT8_E5M2; 17: MXFP8 RoundScale+Amax to FLOAT8_E4M3FN.
         routing_args = {"quant_mode": -1}
         if self.gmm_quant_mode == "w8a8float8":
             moe_init_routing = torch_npu.npu_moe_init_routing_v2
@@ -720,7 +724,7 @@ class DeepseekV3MoE(nn.Module):
         elif "a4mxfloat4" in self.gmm_quant_mode:
             moe_init_routing = torch_npu.npu_moe_init_routing_v2
             routing_args.update({
-                "quant_mode": -1,
+                "quant_mode": 9,
                 "row_idx_type": 0,
                 "drop_pad_mode": 0,
             })
@@ -754,10 +758,6 @@ class DeepseekV3MoE(nn.Module):
                 expert_tokens_num_flag=True, active_expert_range=[0, self.num_experts],
                 **routing_args
             )
-
-            if self.is_a4w4_mxfp4:
-                expanded_x, pertoken_scale = torch_npu.npu_dynamic_mx_quant(
-                    expanded_x, dst_type=torch_npu.float4_e2m1fn_x2)
 
             tokens_per_expert_group, gathered_tokens, gathered_pertoken_scale, input_splits, output_splits =\
                 self.dispatch_double_routing(tokens_per_expert, expanded_x, pertoken_scale)
