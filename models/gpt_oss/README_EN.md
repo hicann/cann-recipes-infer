@@ -136,4 +136,3 @@ Developers can choose based on their model tasks and download the original weigh
    > - Currently only supports a batch size of 1 for the prompt.
    > - Uses `eager` single-operator mode for inference by default.
    > - For the 20B model, single-device inference is supported; for the 120B model, 8-card inference (only TP splitting) is supported.
-   > - The YAML file sets `enable_online_split_weight: True` by default. The model weights will be [split online](../../docs/common/online_split_weight_guide.md) to each device during loading, so offline splitting is not required.

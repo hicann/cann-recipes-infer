@@ -146,4 +146,3 @@
    > - 目前仅支持prompt的batch_size为1。
    > - 默认使用`eager`单算子模式推理。
    > - 对于20b模型提供单device推理，对于120b模型提供8卡推理（仅支持tp切分）。
-   > - YAML文件中默认设置`enable_online_split_weight: True`，模型权重会在加载过程中[在线切分](../../docs/common/online_split_weight_guide.md)到各个设备上，无需离线切分。
