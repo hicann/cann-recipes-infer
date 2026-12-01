@@ -180,6 +180,8 @@ Atlas A3 执行如下命令编译所有自定义算子：
   ```
 如果遇到版本校验拦截，可执行`bash build.sh --disable-check-compatible`命令跳过拦截，当前生成的自定义算子包：`CANN-custom_ops-linux.<arch>.run`
 
+版本检查遇到不兼容版本、缺失 `version.info` 或缺失 `Version=` 时返回非零退出码，CMake 会终止配置。兼容版本仍输出版本前缀。
+
 编译成功后在 `output` 目录生成自定义算子包：`CANN-custom_ops-<cann_version>-linux.<arch>.run`。其中，\<cann_version>表示软件版本号，\<arch>表示操作系统架构。
 
 ### 自定义融合算子安装

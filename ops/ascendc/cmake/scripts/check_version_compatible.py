@@ -93,7 +93,10 @@ class VersionChecker:
 if __name__ == "__main__":
     logging.basicConfig(format='%(filename)s:%(lineno)d [%(levelname)s] %(message)s', level=logging.INFO)
     try:
-        print(VersionChecker.main())
+        version = VersionChecker.main()
+        if version is None:
+            exit(1)
+        print(version)
     except Exception as e:
         logging.error(e)
         exit(1)
