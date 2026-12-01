@@ -713,20 +713,38 @@ class InferenceConfig:
 
         return infer_config
 
+    # Mega MLA compressed-KV decode strategy options (indexed / predecode / auto) and page constraints.
+    MEGA_MLA_CMP_DECODE_STRATEGIES = ("auto", "predecode", "indexed")
+    DEFAULT_MEGA_MLA_CMP_DECODE_STRATEGY = "indexed"
+    MEGA_MLA_BLOCK_SIZE = 128
+
     def _validate_attn_projection_config(self):
-        """Validate attn_prologue and attn_epilogue YAML options before model loading."""
+        """Validate attn_prologue, attn_epilogue, and mega_mla YAML options before model loading."""
         model_config = self.model_config
-        kernels = model_config.custom_params.get("kernel_config", {})
-        prologue = kernels.get("attn_prologue", "native")
-        epilogue = kernels.get("attn_epilogue", "native")
-        if prologue not in ("native", "ascendc") or epilogue not in ("native", "ascendc"):
-            raise ValueError("attn_prologue and attn_epilogue must be native or ascendc")
-        if (prologue, epilogue) == ("native", "native"):
+        custom_params = model_config.custom_params
+        kernels = custom_params.get("kernel_config", {})
+        backends = {name: kernels.get(name, "native") for name in ("attn_prologue", "attn_epilogue", "mega_mla")}
+        for name, backend in backends.items():
+            if backend not in ("native", "ascendc"):
+                raise ValueError(f"kernel_config.{name} must be native or ascendc, got {backend!r}")
+        if "ascendc" not in backends.values():
             return
         is_supported_platform = model_config.platform_version == PlatformVersion.ASCEND_950
         is_supported_exe_mode = model_config.exe_mode in ("eager", "npugraph_ex")
         if not is_supported_platform or not is_supported_exe_mode:
-            raise ValueError("Fused attention projections require Ascend 950 in eager or npugraph_ex mode")
+            raise ValueError("Fused attention kernels require Ascend 950 in eager or npugraph_ex mode")
+        if backends["mega_mla"] != "ascendc":
+            return
+        if self.scheduler_config.block_size != self.MEGA_MLA_BLOCK_SIZE or self.parallel_config.cp_size != 1:
+            raise ValueError(f"Paged Mega attention requires block_size={self.MEGA_MLA_BLOCK_SIZE} and cp_size=1")
+        cmp_decode_strategy = custom_params.get(
+            "mega_cmp_decode_strategy", self.DEFAULT_MEGA_MLA_CMP_DECODE_STRATEGY
+        )
+        if cmp_decode_strategy not in self.MEGA_MLA_CMP_DECODE_STRATEGIES:
+            raise ValueError(
+                f"mega_cmp_decode_strategy must be one of {self.MEGA_MLA_CMP_DECODE_STRATEGIES}, "
+                f"got {cmp_decode_strategy!r}"
+            )
 
     def _update_afd_parallel_config(self):
         parallel_config = self.parallel_config

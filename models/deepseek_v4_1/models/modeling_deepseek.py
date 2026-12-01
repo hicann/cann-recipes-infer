@@ -74,6 +74,7 @@ from .modules.common_modules import initialize_packed_null_block
 from .modules.fused_runtime import prepare_decode_metadata, register_decode_backend, warmup_decode
 from .modules.compressor import write_compressed_kv
 from .modules.registry import OpKernel, auto_import_modules
+from .modules.mega_config import use_mega_kernel
 from .modeling_deepseek_vision import DeepseekV41VisionModel
 from .modules.op_impls.mhc import make_identity_pre_mix, hc_pre_mix
 logger = logging.get_logger(__name__)
@@ -211,10 +212,26 @@ class Attention(nn.Module):
         self.compress_ratio = config.compress_ratios[layer_idx]
         self.attention_type = config.attention_types[layer_idx]
         self.global_rank = kwargs["global_rank"]
-        self.is_mla_rank = not self.low_latency_tp or self.compress_ratio == 0 or self.global_rank % 2 == 0
+        self.is_kv_source = layer_idx in config.kv_source_layers
+        self.is_index_source = layer_idx in config.index_source_layers
+        self.use_mega_mla = use_mega_kernel(infer_config, "mega_mla")
+        self.use_mega_mla_decode = (
+            self.use_mega_mla
+            and self.compress_ratio > 0
+            and not self.is_kv_source
+            and not self.is_index_source
+        )
+        self.mega_mla_backend = None
+        self.use_separate_mla = (
+            self.low_latency_tp
+            and self.compress_ratio > 0
+            and not self.use_mega_mla_decode
+        )
+        self.local_q_heads = self.low_latency_tp and not self.use_separate_mla
+        self.is_mla_rank = not self.use_separate_mla or self.global_rank % 2 == 0
         self.attn_group_name = "attn_tp_group"
         self.attn_tp_rank = self.comm_manager.get_rank(self.attn_group_name) if self.attn_tp_size > 1 else 0
-        if self.low_latency_tp and self.compress_ratio > 0:
+        if self.use_separate_mla:
             self.separate_mla_peer_rank = self.global_rank ^ 1
             self.separate_mla_stream = kwargs["separate_mla_stream"]
             self.attn_group_name = "separate_mla_tp"
@@ -230,7 +247,6 @@ class Attention(nn.Module):
         self.n_heads = config.num_attention_heads
 
         self.num_heads_per_rank = self.n_heads // self.attn_tp_size
-        # Low-latency TP computes full-head Q on each MLA rank.
         self.q_num_heads = self.n_heads if self.low_latency_tp else self.num_heads_per_rank
         self.q_lora_rank = config.q_lora_rank
         self.o_lora_rank = config.o_lora_rank
@@ -245,8 +261,6 @@ class Attention(nn.Module):
         self.window_size = config.sliding_window
         self.eps = config.rms_norm_eps
 
-        self.is_kv_source = layer_idx in config.kv_source_layers
-        self.is_index_source = layer_idx in config.index_source_layers
         self.ced_boundary = config.kv_source_layers[-1] if config.kv_source_layers else -1
         if self.low_latency_tp and self.compress_ratio > 0 and not self.is_mla_rank and self.is_kv_source:
             self.compressor_stream = kwargs["separate_mla_compressor_stream"]
@@ -254,7 +268,7 @@ class Attention(nn.Module):
         runs_indexer = not self.low_latency_tp or self.compress_ratio == 0 or not self.is_mla_rank
 
         if runs_mla:
-            sink_heads = self.n_heads if self.low_latency_tp and self.compress_ratio == 0 else self.num_heads_per_rank
+            sink_heads = self.q_num_heads if self.local_q_heads else self.num_heads_per_rank
             self.attn_sink = nn.Parameter(torch.empty(sink_heads, dtype=torch.float32))
             self.attn_sink.weight_loader = self.load_attn_sink
             self.register_buffer("full_attn_sink", None, persistent=False)
@@ -569,7 +583,7 @@ class Attention(nn.Module):
         return self.select_local_attn_heads(self.sparse_attn_ops(**fa_kwargs)[0])
 
     def select_local_attn_heads(self, output):
-        if self.low_latency_tp and self.compress_ratio == 0:
+        if self.local_q_heads:
             start = self.attn_tp_rank * self.num_heads_per_rank
             return output[:, start:start + self.num_heads_per_rank].contiguous()
         return output
@@ -657,7 +671,7 @@ class Attention(nn.Module):
         x = self.wo_b(o)
 
         if self.low_latency_tp:
-            if self.compress_ratio == 0:
+            if not self.use_separate_mla:
                 dist.all_reduce(x, group=self.comm_manager.get_group("oproj_tp_group"))
         elif self.oproj_tp_size > 1:
             # [oproj_tp_size, num_tokens, dim] --> [oproj_tp_size * num_tokens, dim]
@@ -673,7 +687,7 @@ class Attention(nn.Module):
         return x
 
     def load_attn_sink(self, param, loaded_weight):
-        if self.low_latency_tp and self.compress_ratio == 0:
+        if self.local_q_heads:
             shard = loaded_weight
         else:
             rank = self.attn_tp_rank if self.low_latency_tp else 0
@@ -735,7 +749,9 @@ class Attention(nn.Module):
             indices = self.indexer(x, qr, attn_metadata, latent, kv_cache)
         else:
             indices = self.decode_indexer(x, attn_metadata, kv_cache)
-        self.separate_mla_send(indices.contiguous(), attn_metadata, is_prefill, SEPARATE_MLA_INDICES)
+        if self.use_mega_mla:
+            kv_cache.shared_idx = indices
+        self.separate_mla_send(indices, attn_metadata, is_prefill, SEPARATE_MLA_INDICES)
         wait_event(True, attn_metadata["attention_events"]["separate_mla"], SEPARATE_MLA_DONE)
 
     def decode_indexer(self, x, attn_metadata, kv_cache):
@@ -774,6 +790,9 @@ class Attention(nn.Module):
         kv, latent = self.compressor.compressor_prolog(x, attn_metadata, kv_cache)
         if kv.numel():
             self.separate_mla_send(kv.contiguous(), attn_metadata, is_prefill, SEPARATE_MLA_KV)
+            if self.use_mega_mla:
+                slots = attn_metadata['slot_mapping'][f'c{self.compress_ratio}a_cmp_kv']
+                write_compressed_kv(kv, slots, kv_cache.cmp_cache)
         return latent
 
     def forward_separate_mla(self, x, attn_metadata, is_prefill, kv_cache):
@@ -837,8 +856,11 @@ class Attention(nn.Module):
     ):
         if kv_cache is not None and kv_cache.layer_idx != self.layer_idx:
             raise RuntimeError("KVCache layer does not match Attention layer")
-        if self.low_latency_tp and self.compress_ratio > 0:
+        if self.use_separate_mla:
             return self.forward_separate_mla(x, attn_metadata, is_prefill, kv_cache)
+        if self.mega_mla_backend is not None and not is_prefill:
+            attn_output = self.mega_mla_backend.run(self, x, attn_metadata, kv_cache)
+            return self.attn_post(attn_output, attn_metadata)
         win_kv, qr, q = self.compute_win_cache(x, kv_cache, attn_metadata)
         is_ced_prefill_tail = attn_metadata.get("is_ced_prefill_tail", False)
         if is_ced_prefill_tail:
@@ -1969,12 +1991,44 @@ class DeepseekV41ForCausalLM(DeepseekV41PreTrainedModel):
         self.quant_lightning_indexer_metadata_ops = quant_lightning_indexer_metadata
         self.quant_sparse_lightning_indexer_metadata_ops = quant_sparse_lightning_indexer_metadata
 
+    def _initialize_mega_mla(self):
+        from .modules.mega_mla import MegaMlaBackend
+
+        config = self.config
+        if not set(config.kv_source_layers).issubset(config.index_source_layers):
+            raise ValueError("Mega MLA needs Indexer outputs from every source of compressed KV")
+        strategy = self.infer_config.model_config.custom_params.get(
+            "mega_cmp_decode_strategy", self.infer_config.DEFAULT_MEGA_MLA_CMP_DECODE_STRATEGY
+        )
+        rope_specs = set()
+        sparse_ratios = set()
+        for layer in self.model.layers:
+            attention = layer.attn
+            if not attention.is_mla_rank:
+                continue
+            if attention.use_mega_mla_decode:
+                attention.mega_mla_backend = MegaMlaBackend(attention, strategy=strategy)
+                rope_specs.add(("win" if attention.attention_type == "win" else "comp", True))
+            else:
+                sparse_ratios.add(attention.compress_ratio)
+        self.decode_sparse_metadata_ratios = tuple(ratio for ratio in (0, 2, 1) if ratio in sparse_ratios)
+        register_decode_backend(self, f"mega_mla_{strategy}", MegaMlaBackend.warmup,
+                                rope_specs=rope_specs, prepare=MegaMlaBackend.prepare_metadata)
+
     @staticmethod
     def check_model_config_before_loading(config, infer_config):
         model_config = infer_config.model_config
         custom_params = model_config.custom_params
         parallel_config = infer_config.parallel_config
         scheduler_config = infer_config.scheduler_config
+
+        if use_mega_kernel(infer_config, "mega_mla"):
+            if (config.hidden_size, config.q_lora_rank, config.head_dim, config.qk_rope_head_dim) != (
+                5120, 1280, 512, 64
+            ):
+                raise ValueError("The Mega kernels require hidden/rank/head/rope=5120/1280/512/64")
+            if config.rms_norm_eps != 1e-20 or config.quant_config.mm_quant_mode != "w8a8mxfloat8":
+                raise ValueError("The Mega kernels require MXFP8 weights and rms_norm_eps=1e-20")
 
         kv_cache_quant_mode = config.quant_config.kv_cache_quant_mode
         if kv_cache_quant_mode != "float8":
@@ -2271,13 +2325,22 @@ class DeepseekV41ForCausalLM(DeepseekV41PreTrainedModel):
 
         # Fixed inference weights: gather once, before warm-up and graph capture.
         for module in self.modules():
-            if (isinstance(module, Attention) and module.low_latency_tp and module.compress_ratio > 0
-                    and module.is_mla_rank and module.attn_tp_size > 1):
+            needs_full_attn_sink = (
+                isinstance(module, Attention)
+                and module.use_separate_mla
+                and module.is_mla_rank
+                and module.attn_tp_size > 1
+            )
+            if needs_full_attn_sink:
                 module.full_attn_sink = module.attn_sink.new_empty(module.n_heads)
                 dist.all_gather_into_tensor(
                     module.full_attn_sink, module.attn_sink.detach().contiguous(),
                     group=self.comm_manager.get_group(module.attn_group_name),
                 )
+
+        # Skip draft model instances (e.g. DSpark passes is_mtp=True and has no shared compressed layers).
+        if not self.is_mtp and use_mega_kernel(self.infer_config, "mega_mla"):
+            self._initialize_mega_mla()
 
         if self.megamoe_backend is not None:
             release_layer = (
@@ -2537,7 +2600,9 @@ class DeepseekV41ForCausalLM(DeepseekV41PreTrainedModel):
             device = attn_metadata["position_ids"].device
             for cur_metadata in target_metadata:
                 win_topk_length = cur_metadata["win_topk_length"]
-                for ratio in (0, 2, 1):
+                ratios = ((0, 2, 1) if attn_metadata["is_prefill"] else
+                          getattr(self, "decode_sparse_metadata_ratios", (0, 2, 1)))
+                for ratio in ratios:
                     attention_type = "win" if ratio == 0 else f"c{ratio}a"
                     cmp_topk_length = cur_metadata["cmp_topk_length_by_ratio"][str(ratio)]
 
