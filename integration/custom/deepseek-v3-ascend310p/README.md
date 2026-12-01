@@ -11,7 +11,7 @@ deepseek_v3_ascend310p专注于在Ascend 310P平台上实现DeepSeekV3模型（r
 ### 1.2. 项目结构
 
 ```text
-mlguider_llm_ascend/
+src/
 ├── cpp/                               # C++核心推理引擎源码
 |   ├── 3rdparty/          		       # 第三方库
 │   └── mlguider_llm_ascend/           # 第三方库
@@ -154,29 +154,30 @@ bash path_to_hccl/hccl/CANN-hccl_alg-7.7.t13.0.b055-linux.x86_64.run
       ```
 
 
-3. 下载第三方库（json库&cpp-httplib）
+3. 在仓库根目录下载第三方库（json库和cpp-httplib），解压后复制到C++源码目录：
 ```Bash
    wget https://download-public.tos-cn-beijing.volces.com/3rdparty.zip
    unzip 3rdparty.zip
-   cp -r 3rdparty contrib/ascend310PDSV3/src/cpp/
+   cp -r 3rdparty integration/custom/deepseek-v3-ascend310p/src/cpp/
 ```
 
-4. 安装python依赖库
+4. 在仓库根目录安装Python依赖库：
 
 ```Bash
-pip install -r requirements.txt -i https://pypi.tuna.tsinghua.edu.cn/simple some-package
+python -m pip install -r integration/custom/deepseek-v3-ascend310p/src/requirements.txt
 ```
 
 ## 3. 安装/部署
 
-1. 运行该编译安装脚本
+在 `cann-recipes-infer` 仓库根目录运行编译脚本：
 
 ```Bash
-cd cpp
-./buils.sh
+(cd integration/custom/deepseek-v3-ascend310p/src/cpp && bash build.sh)
 ```
 
 ## 4. 快速开始
+
+以下命令均从仓库根目录执行。请将模型权重的输入和输出路径设为绝对路径。
 
 ### 4.1. 模型权重转换
 
@@ -187,10 +188,10 @@ cd cpp
 1. **模型量化（FP8->Int8）**
 
 ```Bash
-cd example/deepseek-v3-quant
-python fp8_cast_int8_quantize_RTN.py \
---input-fp8-hf-path $INPUT_FP8_MODEL_PATH \
---output-int8-hf-path $OUTPUT_INT8_MODEL_PATH
+(cd integration/custom/deepseek-v3-ascend310p/src/example/deepseek-v3-quant && \
+  python fp8_cast_int8_quantize_RTN.py \
+    --input-fp8-hf-path "$INPUT_FP8_MODEL_PATH" \
+    --output-int8-hf-path "$OUTPUT_INT8_MODEL_PATH")
 ```
 
 将下列四个文件从`$INPUT_FP8_MODEL_PATH`拷贝至`$OUTPUT_INT8_MODEL_PATH`目录中。
@@ -203,12 +204,13 @@ python fp8_cast_int8_quantize_RTN.py \
 2. **模型转化**
 
 ```Bash
-python convert_checkpoint_rtn.py \
---model_name_or_path $OUTPUT_INT8_MODEL_PATH \
---save_path $OUTPUT_MODEL_PATH \
---world_size 32 \
---tp_size 8 \
---ep_size 32
+(cd integration/custom/deepseek-v3-ascend310p/src/example/deepseek-v3-quant && \
+  python convert_checkpoint_rtn.py \
+    --model_name_or_path "$OUTPUT_INT8_MODEL_PATH" \
+    --save_path "$OUTPUT_MODEL_PATH" \
+    --world_size 32 \
+    --tp_size 8 \
+    --ep_size 32)
 
 # NOTE:
 # tp_size for MLA
@@ -222,7 +224,8 @@ python convert_checkpoint_rtn.py \
 1. 运行推理脚本：
 
 ```Bash
-bash example/deepseek-v3-quant/inferencetp8ep32dp1_example.sh
+(cd integration/custom/deepseek-v3-ascend310p/src && \
+  bash example/deepseek-v3-quant/inferencetp8ep32dp1_example.sh)
 ```
 
 推理脚本解释：
@@ -237,8 +240,8 @@ rm -rf $SCRIPT_DIR/../../outputIds.txt
 # 构建 launch.py 的完整路径
 LAUNCH_PY="$SCRIPT_DIR/../../launch_inference.py"
 # 启动推理，单次推理2-Batch
-python "$LAUNCH_PY"
---config "$SCRIPT_DIR/inference_run_config_tp8_ep32_dp1.yaml"
+python "$LAUNCH_PY" \
+--config "$SCRIPT_DIR/inference_run_config_tp8_ep32_dp1.yaml" \
 --input-text \
 "Hello" \
 "我希望昨天是明天，那么今天就是星期五。今天是星期几？"
