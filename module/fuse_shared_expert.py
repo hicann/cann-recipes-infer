@@ -27,21 +27,8 @@ from module.quantization.utils.quant_utils import _ensure_custom_swiglu_register
 
 
 class FusedSharedExpert(nn.Module):
-    """
-    Shared expert FFN selecting its activation path from mm_quant_mode.
-    """
     def __init__(self, config, infer_config: InferenceConfig, comm_manager: CommManager,
                  is_moe_layer=False, prefix=""):
-        """
-        Initialize shared expert projections and activation dispatch.
-
-        Args:
-            config (object): Model dimensions and quantization configuration.
-            infer_config (InferenceConfig): Parallel, execution, and kernel settings.
-            comm_manager (CommManager): Communication manager used to query the TP rank.
-            is_moe_layer (bool): Layer marker retained for caller compatibility.
-            prefix (str): Shared expert weight prefix.
-        """
         super().__init__()
 
         self.config = config
@@ -88,9 +75,6 @@ class FusedSharedExpert(nn.Module):
             self._forward_impl, self._activation_impl = normal_methods
 
     def _init_projections(self, quant_config, prefix):
-        """
-        Create gate/up and down projections for the local TP partition.
-        """
         align = FusedMoEGMM.TP_INTERMEDIATE_ALIGN
         self.enable_nonuniform_tp_split = (
             self.tp_size > 1
@@ -140,9 +124,6 @@ class FusedSharedExpert(nn.Module):
         )
 
     def _swiglu_a8float8(self, merged_x, activation_scale=None):
-        """
-        Apply clipped SwiGLU with group quantization or floating-point fallback.
-        """
         if self.mm_quant_mode == "w8a8hifloat8" or self._use_linear_activation_quant:
             # HiFloat8 Linear casts BF16 itself; an E4M3 payload/MX scale is incompatible.
             return self._swiglu_with_limit(merged_x), None
@@ -203,49 +184,34 @@ class FusedSharedExpert(nn.Module):
         return F.silu(gate) * up
 
     def forward(self, x, enable_decode_stream=False, shared_expert_event=None):
-        """
-        Run the configured shared expert activation path.
-        """
         return self._forward_impl(x, enable_decode_stream, shared_expert_event)
 
     def forward_normal(self, x, enable_decode_stream=False, shared_expert_event=None):
-        """
-        Run the shared FFN with SwiGLU and optional clipping.
-        """
         merged_x = self.gate_up_proj(x)
         intermediate, _ = self._swiglu_normal(merged_x)
         self._wait_before_down(enable_decode_stream, shared_expert_event)
         return self.forward_down(intermediate)
 
     def forward_w8a8int8(self, x, enable_decode_stream=False, shared_expert_event=None):
-        """
-        Run the shared FFN with fused INT8 activation quantization.
-        """
         merged_x, scale = self.gate_up_proj(x, out_dtype=torch.int32)
         intermediate, scale = self._swiglu_w8a8int8(merged_x, scale)
         self._wait_before_down(enable_decode_stream, shared_expert_event)
         return self.forward_down(intermediate, scale)
 
     def forward_a8float8(self, x, enable_decode_stream=False, shared_expert_event=None):
-        """
-        Run FP8/MXFP8 group quantization or HiFloat8 Linear input conversion.
-        """
         intermediate, scale = self._swiglu_a8float8(self.gate_up_proj(x))
         self._wait_before_down(enable_decode_stream, shared_expert_event)
         return self.forward_down(intermediate, scale)
 
     def forward_gate_up(self, x):
-        """Return gate/up output and optional INT8 input scale for staged execution."""
         if self._use_int8_activation_quant:
             return self.gate_up_proj(x, out_dtype=torch.int32)
         return self.gate_up_proj(x), None
 
     def forward_activation(self, merged_x, activation_scale=None):
-        """Apply the same activation and quantization used by the complete forward."""
         return self._activation_impl(merged_x, activation_scale)
 
     def forward_down(self, intermediate, scale=None):
-        """Run down with a scale only when activation quantization produced one."""
         if scale is None:
             return self.down_proj(intermediate)
         return self.down_proj(intermediate, scale)

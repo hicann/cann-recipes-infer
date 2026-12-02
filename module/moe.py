@@ -36,13 +36,6 @@ from module.quantization.utils.quant_utils import reshape_mx_scale
 from module.utils import split_moe_tensors
 
 
-def one_hot(tensor, num_classes):
-    index = torch.arange(0, num_classes, dtype=tensor.dtype, device=tensor.device)
-    return (
-        tensor.view([*tensor.shape, 1]) == index.view([1] * tensor.ndim + [num_classes])
-    ).to(torch.float32)
-
-
 class MoE(nn.Module):
     """
     Common mixture-of-experts layer for DeepSeek and GLM models.
@@ -62,24 +55,6 @@ class MoE(nn.Module):
         mc2_group_name="moe_ep_group_mc2",
         **kwargs,
     ):
-        """
-        Initialize routed experts, shared experts, and gating.
-
-        Args:
-            config (object): Model structure, routing, and quantization configuration.
-            infer_config (InferenceConfig): Parallel, platform, and execution settings.
-            comm_manager (CommManager): Manager for TP/EP ranks and communication groups.
-            layer_idx (int, optional): Current layer index used by layer-specific routing.
-            prefix (str): Weight prefix for the gate and experts.
-            enable_multi_streams (bool, optional): Multi-stream override; None reads custom_params.
-                Enables staged shared expert execution during decode.
-            shared_expert_stream (object, optional): Externally managed shared expert stream.
-            n_routed_experts (int, optional): Routed expert count override; None reads config.
-            num_experts_per_tok (int, optional): Top-k override; None reads config.
-            mc2_group_name (str): Logical MC2 group registered with comm_manager.
-                Defaults to "moe_ep_group_mc2"; the caller selects any model-specific group.
-            **kwargs (dict): Gate options and an optional MegaMoE backend.
-        """
         super().__init__()
 
         # Configuration inputs and layer identifiers.
@@ -147,9 +122,6 @@ class MoE(nn.Module):
         self.shared_expert_stream = shared_expert_stream
 
         self.enable_gegraph = self.exe_mode == "ge_graph"
-        self.enable_npugraph_ex = self.exe_mode == "npugraph_ex"
-        self.enable_gegraph_and_multistream = self.enable_multi_streams and self.enable_gegraph
-        self.enable_npugraphex_and_multistream = self.enable_multi_streams and self.enable_npugraph_ex
         self.npu_events = tuple(
             create_event(self.exe_mode, self.enable_multi_streams) for _ in range(2))
         self.shared_expert_internal_event = (create_event(self.exe_mode, self.enable_multi_streams),)
@@ -189,6 +161,7 @@ class MoE(nn.Module):
                 is_moe_layer=True,
                 prefix=f"{prefix}.shared_experts",
             )
+        self.has_shared_experts = self.shared_experts is not None and self.n_shared_experts > 0
 
         # Gate options.
         self.gate_init_kwargs = dict(kwargs.get("gate_kwargs") or {})
@@ -208,11 +181,16 @@ class MoE(nn.Module):
         self.combine_kwargs = None
 
     def _init_gate(self, prefix):
-        """
-        Create the gate projection, correction bias, and optional hash mapping.
-        """
         options = self.gate_init_kwargs
         params_dtype = options.get("params_dtype", torch.float32)
+        # Only the 950 fused matmul consumes FP16/BF16 gate weights directly.
+        # Create FP32 weights for the fallback path to avoid a cast during forward.
+        self.use_fused_gate_matmul = (
+            self.platform_version == PlatformVersion.ASCEND_950
+            and params_dtype in (torch.float16, torch.bfloat16)
+        )
+        if not self.use_fused_gate_matmul:
+            params_dtype = torch.float32
         self.hash = options.get("use_hash_routing", False) and (self.layer_idx < self.config.num_hash_layers)
 
         # Gate settings reuse the effective expert count and top-k resolved by the common constructor.
@@ -262,7 +240,6 @@ class MoE(nn.Module):
             self.gate.e_score_correction_bias = None
 
     def _build_mc2_common_kwargs(self):
-        """Build common MC2 dispatch and combine arguments."""
         global_rank = dist.get_rank()
         moe_ep_group_name = self.comm_manager.get_group_name(self.mc2_group_name)
         return {
@@ -280,9 +257,6 @@ class MoE(nn.Module):
         }
 
     def _set_mc2_kwargs(self):
-        """
-        Configure MC2 dispatch and combine arguments.
-        """
         common_kwargs = self._build_mc2_common_kwargs()
         if self.gmm_quant_mode not in self.dispatch_quant_mode:
             quant_mode = self.dispatch_quant_mode["w16a16"]
@@ -303,9 +277,6 @@ class MoE(nn.Module):
             self.dispatch_kwargs["comm_alg"] = "fullmesh_v2"
 
     def _get_shared_expert_gate_up_proj(self, hidden_states, topk_idx, shared_expert_events):
-        """
-        Run the shared gate/up projection on the shared stream for decode overlap.
-        """
         shared_merged_x = None
         pertoken_scale = None
 
@@ -330,9 +301,6 @@ class MoE(nn.Module):
 
     def _get_shared_expert_swiglu(self, shared_merged_x, pertoken_scale,
                                   expanded_x, moe_events):
-        """
-        Activate and optionally quantize shared gate/up output after routed input preparation.
-        """
         shared_pipeline_events = moe_events.get("shared_pipeline", self.shared_pipeline_events)
         if not self.enable_gegraph:
             record_event(self.enable_multi_streams, shared_pipeline_events, 0, exe_mode=self.exe_mode)
@@ -349,9 +317,6 @@ class MoE(nn.Module):
 
     def _get_shared_expert_down_proj(self, intermediate_hidden_states, expert_output,
                                      pertoken_scale, moe_events, *, wait_for_gmm1=False, wait_for_output=True):
-        """
-        Run the shared down projection after its routed expert dependency.
-        """
         shared_expert_events = moe_events.get("shared_expert", self.npu_events)
         if not self.enable_gegraph:
             main_stream = torch.npu.current_stream()
@@ -376,14 +341,10 @@ class MoE(nn.Module):
                 record_event(self.enable_multi_streams, shared_expert_events, 1, exe_mode=self.exe_mode)
 
         if wait_for_output:
-            wait_event(self.enable_multi_streams and hidden_states_share is not None,
-                       shared_expert_events, 1, exe_mode=self.exe_mode)
+            wait_event(self.enable_multi_streams, shared_expert_events, 1, exe_mode=self.exe_mode)
         return hidden_states_share
 
     def _prepare_hidden_states_share(self, hidden_states, shared_expert_events):
-        """
-        Compute the complete shared FFN outside the staged decode path.
-        """
         if self.shared_experts is None or self.n_shared_experts <= 0:
             return None
 
@@ -392,18 +353,14 @@ class MoE(nn.Module):
 
     def _compute_forward_gate(self, hidden_states, input_ids=None, image_mask=None, *, is_prefill=False,
                               gate_topk_fn=None):
-        """Select experts with the default gate or a supplied callback."""
         if gate_topk_fn is None:
             return self._forward_gate(hidden_states)
 
         hidden_states = hidden_states.view(-1, hidden_states.shape[-1])
-        if (self.platform_version == PlatformVersion.ASCEND_950
-                and self.gate.weight.dtype in (torch.float16, torch.bfloat16)):
+        if self.use_fused_gate_matmul:
             logits = torch_npu.npu_fused_matmul(
                 hidden_states, self.gate.weight, fused_op_type="16cast32"
             )
-        elif self.gate.weight.dtype != torch.float32:
-            logits = torch.matmul(hidden_states.float(), self.gate.weight.float())
         else:
             logits = self.gate(hidden_states.float())
         return gate_topk_fn(
@@ -411,7 +368,6 @@ class MoE(nn.Module):
         )
 
     def _build_moe_tp_routing_args(self, topk_ids):
-        """Build initial routing arguments for the TP path."""
         quant_mode = self._get_routing_quant_mode()
         routing_args = {
             "expert_idx": topk_ids,
@@ -432,7 +388,6 @@ class MoE(nn.Module):
         return routing_args, routing_quantizes_input
 
     def _build_moe_tp_gmm_args(self, expanded_x, tokens_per_expert, pertoken_scale, routing_quantizes_input):
-        """Build grouped matmul arguments for routed TP tokens."""
         quant_mode = self._get_routing_quant_mode()
         gmm_args = {
             "x": expanded_x,
@@ -455,7 +410,6 @@ class MoE(nn.Module):
         return gmm_args
 
     def _get_routing_quant_mode(self) -> int:
-        """Select the initial-routing quantization mode."""
         if "w8a8float8" in self.gmm_quant_mode:
             return 5  # FLOAT8_E4M3FN
         elif "a4mxfloat4" in self.gmm_quant_mode:
@@ -468,7 +422,6 @@ class MoE(nn.Module):
             return -1
 
     def _build_moe_ep_routing_args(self):
-        """Build initial routing arguments for EP dispatch."""
         quant_mode = self._get_routing_quant_mode()
         scale = self.experts.smooth_scale_1 if quant_mode == 1 else None
         routing_args = {
@@ -481,7 +434,6 @@ class MoE(nn.Module):
 
     def _moe_infer_double_routing(self, x, topk_ids, topk_weight, hidden_states_share,
                                   shared_expert_events, prefill_moe_global_chunks=None):
-        """Run EP experts with all-to-all dispatch and combine."""
         num_tokens, h = x.shape
         routing_args = self._build_moe_ep_routing_args()
 
@@ -525,12 +477,8 @@ class MoE(nn.Module):
 
     def _moe_infer_dispatch_combine(self, x, topk_ids, topk_weight, hidden_states_share, moe_events,
                                    shared_merged_x=None, pertoken_scale=None, engram_resource_events=None):
-        """
-        Run decode experts with MC2 dispatch and combine.
-        """
         num_tokens, _ = x.shape
         hidden_states = x
-        use_shared_pipeline = self.enable_multi_streams and shared_merged_x is not None
         self._set_mc2_kwargs()
 
         # moe dispatch
@@ -547,7 +495,7 @@ class MoE(nn.Module):
         output = torch_npu.npu_moe_distribute_dispatch_v2(**dispatch_args)
         expand_x, dynamic_scale, expand_idx, expert_token_num, ep_recv_counts, tp_recv_counts = output[:6]
 
-        if use_shared_pipeline:
+        if self.enable_multi_streams and self.has_shared_experts:
             intermediate_hidden_states, pertoken_scale = self._get_shared_expert_swiglu(
                 shared_merged_x, pertoken_scale, expand_x, moe_events)
 
@@ -573,7 +521,7 @@ class MoE(nn.Module):
         hidden_states_ordered_by_experts = self.moe_ffn(**gmm_args)
 
         shared_expert_events = moe_events.get("shared_expert", self.npu_events)
-        if use_shared_pipeline:
+        if self.enable_multi_streams and self.has_shared_experts:
             hidden_states_share = self._get_shared_expert_down_proj(
                 intermediate_hidden_states, hidden_states_ordered_by_experts, pertoken_scale, moe_events,
                 wait_for_output=False)
@@ -601,12 +549,7 @@ class MoE(nn.Module):
 
     def _moe_infer_tp(self, x, topk_ids, topk_weight, hidden_states_share, moe_events, is_prefill,
                       shared_merged_x=None, pertoken_scale=None, engram_resource_events=None):
-        """
-        Run routed TP experts and reduce the combined output.
-        """
-        enable_npugraphex_and_multistream = self.enable_npugraphex_and_multistream and not is_prefill
-        use_shared_pipeline = self.enable_multi_streams and not is_prefill and shared_merged_x is not None
-
+        enable_multistream = self.enable_multi_streams and not is_prefill
         routing_args, routing_quantizes_input = self._build_moe_tp_routing_args(topk_ids)
         if engram_resource_events is not None:
             record_event(True, engram_resource_events, 4, self.exe_mode)
@@ -614,28 +557,25 @@ class MoE(nn.Module):
         if engram_resource_events is not None:
             record_event(True, engram_resource_events, 5, self.exe_mode)
 
-        if use_shared_pipeline:
+        if enable_multistream and self.has_shared_experts:
             intermediate_hidden_states, pertoken_scale = self._get_shared_expert_swiglu(shared_merged_x, pertoken_scale,
                                                                                         expanded_x, moe_events)
 
         gmm_args = self._build_moe_tp_gmm_args(expanded_x, tokens_per_expert, dynamic_scale, routing_quantizes_input)
-        if (enable_npugraphex_and_multistream
-            and use_shared_pipeline
-            and self.is_mxfp4_gmm):
-            self.experts.gmm1_events = moe_events.get("moe_gmm1", self.moe_gmm1_events)
+        gmm1_events = moe_events.get("moe_gmm1", self.moe_gmm1_events)
+        if self.is_mxfp4_gmm and gmm1_events and gmm1_events[0] is not None:
+            self.experts.gmm1_events = gmm1_events
         else:
             self.experts.gmm1_events = None
         expert_output = self.moe_ffn(**gmm_args)
 
-        if use_shared_pipeline:
+        if enable_multistream and self.has_shared_experts:
             hidden_states_share = self._get_shared_expert_down_proj(intermediate_hidden_states, expert_output,
                                                                     pertoken_scale, moe_events,
                                                                     wait_for_gmm1=self.experts.gmm1_events is not None)
-        else:
+        elif hidden_states_share is not None:
             shared_expert_events = moe_events.get("shared_expert", self.npu_events)
-            wait_event(
-                self.enable_multi_streams and hidden_states_share is not None, shared_expert_events, 1, self.exe_mode
-            )
+            wait_event(self.enable_multi_streams, shared_expert_events, 1, self.exe_mode)
 
         output = torch_npu.npu_moe_finalize_routing(
             expert_output, skip1=hidden_states_share, skip2=None, bias=None,
@@ -654,9 +594,6 @@ class MoE(nn.Module):
         final_output_dtype: torch.dtype = torch.bfloat16,
         **kwargs,
     ):
-        """
-        Run W4A8 INT4 expert matmuls with fused SwiGLU quantization.
-        """
         hidden_size = x.size(-1)
 
         if pertoken_scale is None:
@@ -707,9 +644,6 @@ class MoE(nn.Module):
         return out_hidden
 
     def forward(self, hidden_states, is_prefill=False, cur_topk_list=None, *, gate_topk_fn=None, **kwargs):
-        """
-        Route tokens through experts and merge the shared branch.
-        """
         # 1. gate
         input_ids = kwargs.get("input_ids")
         image_mask = kwargs.get("image_mask")
@@ -761,10 +695,8 @@ class MoE(nn.Module):
 
     def forward_shared_expert(self, hidden_states, shared_expert_stream=None, shared_expert_events=None,
                               *, input_prepared=False, **kwargs):
-        """
-        Run the full shared FFN on its assigned stream.
-        """
         main_stream = torch.npu.current_stream() if self.enable_multi_streams else None
+        # Track input lifetime and signal readiness unless the caller has already done so.
         if not input_prepared:
             record_stream(self.enable_multi_streams, hidden_states, shared_expert_stream, exe_mode=self.exe_mode)
             record_event(self.enable_multi_streams, shared_expert_events, 0, exe_mode=self.exe_mode)
@@ -776,9 +708,6 @@ class MoE(nn.Module):
         return hidden_states_share
 
     def forward_expert(self, gathered_tokens, tokens_per_expert_group, gathered_pertoken_scale):
-        """
-        Regroup received tokens, run local experts, and restore receive order.
-        """
         # reroute
         if "mx" in self.gmm_quant_mode:
             gathered_pertoken_scale = gathered_pertoken_scale.flatten(1)
@@ -816,9 +745,6 @@ class MoE(nn.Module):
         return new_x
 
     def forward_combine_double_routing(self, new_x, expanded_x, input_splits, output_splits):
-        """
-        Return expert outputs to their source EP ranks.
-        """
         moe_ep_group = self.comm_manager.get_group("moe_ep_group")
         gathered_tokens = new_x.new_empty(
             (expanded_x.shape[0], new_x.shape[1])
@@ -884,9 +810,6 @@ class MoE(nn.Module):
         return gathered_pertoken_scale
 
     def _forward_gate(self, hidden_states):
-        """
-        Compute routing scores and select weighted top-k experts.
-        """
         # compute gating score
         hidden_states = hidden_states.view(-1, hidden_states.shape[-1])
         token_num = hidden_states.shape[0]

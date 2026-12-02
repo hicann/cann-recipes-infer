@@ -32,6 +32,8 @@ from torch import nn
 import torch.distributed as dist
 
 import torch_npu
+import cann_ops_transformer
+import cann_ops_nn
 from transformers.utils import (
     add_start_docstrings,
     add_start_docstrings_to_model_forward,
