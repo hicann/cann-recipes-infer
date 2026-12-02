@@ -22,6 +22,7 @@
 # limitations under the License.
 
 """ PyTorch Index model."""
+from copy import copy
 from typing import Optional, Dict
 
 import torch
@@ -31,7 +32,9 @@ from torch import nn
 
 import torch_npu
 from executor.core.config import InferenceConfig, CommManager
+from executor.utils.stream_utils import record_event
 from module.linear import ReplicatedLinear
+from .mega_config import use_mega_kernel
 from .common_modules import (DeepseekV41RMSNorm, gather_cp_segments, get_cp_tmp_cache,
                              has_cp_decode_requests, scatter_cache_rows)
 
@@ -47,6 +50,73 @@ def write_compressed_kv(kv, slot_mapping, cache):
         round_scale=True,
         x_scale=1.0,
     )
+
+
+# Cache of compiled Mega Compressor programs keyed by shape/layout; weights are packed once per layer.
+_COMPRESSOR_KERNELS = {}
+
+
+@torch.library.custom_op("dsv41::mega_compressor", mutates_args=("state_cache",))
+def mega_compressor(
+    x: torch.Tensor, packed_weights: torch.Tensor, gamma: torch.Tensor, state_cache: torch.Tensor,
+    state_block_table: torch.Tensor, cu_seqlens: torch.Tensor, seqused: torch.Tensor,
+    start_pos: torch.Tensor, norm_eps: float, cmp_ratio: int, layer_idx: int,
+) -> torch.Tensor:
+    from ops.mega_compressor import DecodePlan, THDecodeHost, compile_args
+    total, batch, plan = x.shape[0], seqused.numel(), DecodePlan()
+    out = x.new_zeros((min(total, total // cmp_ratio + batch), gamma.shape[-1]))
+    workspace = torch.empty(plan.workspace_shape(total), device=x.device, dtype=torch.float32)
+    args = (x, packed_weights, gamma, state_cache.view(-1, 1024), start_pos,
+            state_block_table, workspace, out, cu_seqlens, seqused)
+    key = (x.device, layer_idx, total, batch, cmp_ratio, tuple(state_cache.shape), norm_eps)
+    program = _COMPRESSOR_KERNELS.get(key)
+    if program is None:
+        if torch.npu.is_current_stream_capturing():
+            raise RuntimeError("Fused compressor requires an uncaptured warmup for this shape")
+        host = THDecodeHost(batch, total, cmp_ratio, state_cache.shape[1], norm_eps, plan, device=x.device)
+        program = compile_args(host.run, args)
+        _COMPRESSOR_KERNELS[key] = program
+    program(*args)
+    return out
+
+
+@mega_compressor.register_fake
+def _mega_compressor_fake(x, packed_weights, gamma, state_cache, state_block_table, cu_seqlens,
+                          seqused, start_pos, norm_eps, cmp_ratio, layer_idx):
+    return x.new_empty((min(x.shape[0], x.shape[0] // cmp_ratio + seqused.numel()), gamma.shape[-1]))
+
+
+# mega_compressor supports batch=1 and batch>=4 directly; split batch=2/3 into per-request calls.
+_UNSUPPORTED_PREFILL_BATCH_SIZES = (2, 3)
+
+
+def mega_compressor_prefill(compressor, prefill_splits=None, **kwargs):
+    used = kwargs["seqused"]
+    if used.numel() not in _UNSUPPORTED_PREFILL_BATCH_SIZES:
+        return compressor(**kwargs)
+    x, ratio, cu, starts = kwargs["x"], kwargs["cmp_ratio"], kwargs["cu_seqlens"], kwargs["start_pos"]
+    if prefill_splits is not None:
+        offsets, counts = prefill_splits
+    else:
+        offsets = cu.tolist()
+        counts = ((starts + used) // ratio - starts // ratio).tolist()
+    output = x.new_zeros((min(x.shape[0], x.shape[0] // ratio + used.numel()), kwargs["wkv"].shape[0]))
+    cursor = 0
+    for req, count in enumerate(counts):
+        begin, end = offsets[req:req + 2]
+        if begin == end:
+            continue
+        inputs = {
+            **kwargs,
+            "x": x[begin:end],
+            "cu_seqlens": cu[req:req + 2] - begin,
+            "seqused": used[req:req + 1],
+            "start_pos": starts[req:req + 1],
+            "state_block_table": kwargs["state_block_table"][req:req + 1],
+        }
+        output[cursor:cursor + count].copy_(compressor(**inputs)[:count])
+        cursor += count
+    return output
 
 
 class Compressor(nn.Module):
@@ -66,7 +136,13 @@ class Compressor(nn.Module):
         self.cp_size = self.infer_config.parallel_config.cp_size
         self.comm_manager = comm_manager
 
-        from cann_ops_transformer.ops.ds41 import compressor
+        self.use_mega_compressor = use_mega_kernel(infer_config, "mega_compressor") and self.compress_ratio > 1
+        if self.use_mega_compressor:
+            if (config.hidden_size, head_dim) != (5120, 512):
+                raise ValueError("Mega Compressor requires hidden_size=5120 and head_dim=512")
+            from ops.mega_compressor import mega_compressor as compressor
+        else:
+            from cann_ops_transformer.ops.ds41 import compressor
         import custom_ops  # Registers the repository's KV quantization writer.
         self.compressor_ops = compressor
         self.mm_quant_mode = (
@@ -90,6 +166,23 @@ class Compressor(nn.Module):
             self.wgate = None
 
         self.norm = DeepseekV41RMSNorm(self.head_dim, config.rms_norm_eps)
+        self._mega_packed_weights = None
+        self._mega_gamma = None
+
+    def prepare_mega_weights(self):
+        """Pack wkv/wgate and convert norm weight once after model weights are loaded."""
+        if not self.use_mega_compressor or self._mega_packed_weights is not None:
+            return
+        from ops.mega_compressor import DecodePlan, pack_weights
+        self._mega_packed_weights = pack_weights(self.wkv.weight.detach(), self.wgate.weight.detach(), DecodePlan())
+        self._mega_gamma = self.norm.weight.detach().to(torch.bfloat16).contiguous().view(1, self.head_dim)
+
+    def warmup_mega(self, x: torch.Tensor, metadata: Dict, cache) -> None:
+        """Warm up this layer Mega Compressor against a private state_cache copy."""
+        private = copy(cache)
+        private.state_cache = cache.state_cache.clone()
+        self.compressor_prolog(x, metadata, private)
+        torch.npu.synchronize()
 
     def update_compress_cache(
         self,
@@ -117,6 +210,7 @@ class Compressor(nn.Module):
         attn_metadata: Dict,
         kv_cache,
         tmp_cache=None,
+        latent_ready_events=None,
     ):
         # tmp_cache is set only by the CP path, where attn_metadata is one zigzag segment's metadata.
         ratio_key = f"{self.compress_ratio}"
@@ -146,23 +240,53 @@ class Compressor(nn.Module):
                 state_block_table = attn_metadata["block_table"][f"c{ratio_key}a_cmp_state"]
             cmpr_input_kwargs = {
                 "x": x.view(-1, self.dim),
-                "wkv": self.wkv.weight,
-                "wgate": self.wgate.weight,
+                "wkv": self.wkv.weight.detach(),
+                "wgate": self.wgate.weight.detach(),
                 "seqused": seq_used_q,
                 "start_pos": start_pos,
                 "cmp_ratio": self.compress_ratio,
                 "cu_seqlens": cu_seqlens,
-                "state_cache": state_cache.flatten(-2),
+                "state_cache": state_cache.view(*state_cache.shape[:-2], -1),
                 "state_block_table": state_block_table[:, 0],
             }
-            kv = self.compressor_ops(**cmpr_input_kwargs)
+            if not self.use_mega_compressor:
+                kv = self.compressor_ops(**cmpr_input_kwargs)
+            else:
+                for name in ("seqused", "start_pos", "cu_seqlens", "state_block_table"):
+                    cmpr_input_kwargs[name] = cmpr_input_kwargs[name].to(torch.int32).contiguous()
+                if not attn_metadata["is_prefill"]:
+                    if self._mega_packed_weights is None:
+                        self.prepare_mega_weights()
+                    kv = torch.ops.dsv41.mega_compressor(
+                        x=cmpr_input_kwargs["x"], packed_weights=self._mega_packed_weights, gamma=self._mega_gamma,
+                        state_cache=cmpr_input_kwargs["state_cache"],
+                        state_block_table=cmpr_input_kwargs["state_block_table"],
+                        cu_seqlens=cmpr_input_kwargs["cu_seqlens"], seqused=cmpr_input_kwargs["seqused"],
+                        start_pos=cmpr_input_kwargs["start_pos"], norm_eps=self.norm.variance_epsilon,
+                        cmp_ratio=self.compress_ratio, layer_idx=self.layer_idx)
+                else:
+                    cmpr_input_kwargs.update(
+                        norm_weight=self.norm.weight.detach(), norm_eps=self.norm.variance_epsilon,
+                    )
+                    splits_by_ratio = attn_metadata.get("mega_compressor_prefill_splits")
+                    prefill_splits = (
+                        splits_by_ratio.get(self.compress_ratio) if splits_by_ratio is not None else None
+                    )
+                    kv = mega_compressor_prefill(
+                        self.compressor_ops, prefill_splits=prefill_splits, **cmpr_input_kwargs
+                    )
+                    groups = ((start_pos + seq_used_q) // self.compress_ratio
+                              - start_pos // self.compress_ratio).sum()
+                    valid = torch.arange(kv.shape[0], device=kv.device) < groups.to(kv.device)
+                    kv = kv.masked_fill(~valid[:, None], 0)
 
-        kv = torch_npu.npu_rms_norm(
-            kv,
-            self.norm.weight,
-            self.norm.variance_epsilon,
-        )[0]
+        if not self.use_mega_compressor:
+            kv = torch_npu.npu_rms_norm(
+                kv, self.norm.weight, self.norm.variance_epsilon,
+            )[0]
         latent = kv.clone()
+        if latent_ready_events is not None:
+            record_event(True, latent_ready_events, 1)
         kv_rope_view = kv.view(-1, 1, 1, self.head_dim)
         rope_cos = rope_cos.view(-1, 1, 1, self.rope_head_dim)
         rope_sin = rope_sin.view(-1, 1, 1, self.rope_head_dim)

@@ -22,7 +22,9 @@
 # limitations under the License.
 
 """ PyTorch Index model."""
+from copy import copy
 from typing import Callable, List, Optional, Tuple, Union, Dict
+import weakref
 
 import torch
 import torch.utils.checkpoint
@@ -41,10 +43,13 @@ from cann_ops_transformer.ops.ds41 import (
 )
 
 from executor.core.config import InferenceConfig, CommManager
-from executor.utils.stream_utils import wait_event
+from executor.utils.stream_utils import npu_stream_switch, record_stream, wait_event
 from module.linear import ReplicatedLinear
+
 from .common_modules import (DeepseekV41RMSNorm, apply_rotary_emb, gather_cp_segments, get_cmp_block_table,
                              get_cp_tmp_cache, has_cp_decode_requests, rotate_activation, scatter_cache_rows)
+from .fused_runtime import get_fused_rope, wait_fused_metadata
+from .mega_config import use_mega_kernel
 from .registry import OpKernel
 
 # MXFP4 layout used by the Indexer cache and QLI/QSLI operators.
@@ -70,6 +75,7 @@ class Indexer(nn.Module):
             infer_config.disagg_config.disaggregation_mode in ("PREFILL", "DECODE")
         )
         self.layer_idx = layer_idx
+        self.fused = None
         self.use_fused_prolog_qw = False
         self.indexer_prologue_k_op = indexer_prologue_k
         self.quant_lightning_indexer_ops = quant_lightning_indexer
@@ -231,6 +237,10 @@ class Indexer(nn.Module):
                 attn_metadata.get("metadata_event"),
                 2,
             )
+        if self.fused is not None and not attn_metadata["is_prefill"]:
+            if self.is_candidate_source:
+                return self.fused.run_full_index(x, qr, latent, attn_metadata, kv_cache)
+            return self.fused.run_reindex(x, attn_metadata, kv_cache)
         cos, sin = attn_metadata["cos_sin"]["comp"]
         # Fused scope: MXFP8 quantization of qr, MXFP8 Q projection with wq_b,
         # partial RoPE on Q, MXFP4 Q quantization, and weights_proj(x) with
@@ -451,3 +461,218 @@ class Indexer(nn.Module):
 
         sparse_indices, _ = result
         return sparse_indices.view(q.shape[0], self.index_topk)
+
+
+@torch.library.custom_op("dsv41::mega_full_index", mutates_args=("k_cache",))
+def mega_full_index(
+    x: torch.Tensor, qr: torch.Tensor, qr_scale: torch.Tensor, weights: List[torch.Tensor],
+    cos: torch.Tensor, sin: torch.Tensor, latent: torch.Tensor, k_cache: torch.Tensor,
+    slots: torch.Tensor, cu_seqlens: torch.Tensor, seqused_q: torch.Tensor,
+    seqused_k: torch.Tensor, table: torch.Tensor, metadata: torch.Tensor, eps: float,
+) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    from ops.mega_full_index import mega_full_index
+    wqb, ww, wqb_scale, wk, norm = weights
+    result = mega_full_index(
+        x, qr, wqb, ww, qr_scale, wqb_scale, sin, cos, latent, wk, norm, sin, cos,
+        k_cache, None, slots, cu_seqlens_q=cu_seqlens, seqused_q=seqused_q, seqused_k=seqused_k,
+        block_table=table, metadata=metadata, softmax_scale=1.0 / 64.0, norm_eps=eps, storage_mode=1)
+    # mega_full_index allocates fresh QLI output tensors on each call, so no .clone() is needed here.
+    return result[4].contiguous().view(x.shape[0], 512), result[6], result[7]
+
+
+@mega_full_index.register_fake
+def _mega_full_index_fake(x, qr, qr_scale, weights, cos, sin, latent, k_cache,
+                          slots, cu_seqlens, seqused_q, seqused_k, table, metadata, eps):
+    return (x.new_empty((x.shape[0], 512), dtype=torch.int32),
+            x.new_empty((x.shape[0], 1, 2048), dtype=torch.int32),
+            x.new_empty((x.shape[0], 1), dtype=torch.int32))
+
+
+# Ascend ACL tensor formats (ND/FRACTAL_NZ) and Mega Indexer page-rounded capacity bounds.
+ACL_FORMAT_ND, ACL_FORMAT_FRACTAL_NZ = 2, 29
+MEGA_INDEXER_MIN_CAPACITY, MEGA_INDEXER_MAX_CAPACITY = 512, 16384
+
+# Per-FusedIndexer workspace cache; single-instance decode runs serially on the decode stream.
+_REINDEX_WORKSPACES = {}
+
+
+@torch.library.custom_op("dsv41::mega_reindex", mutates_args=())
+def mega_reindex(
+    x: torch.Tensor, weights: List[torch.Tensor], rope: torch.Tensor, keys: torch.Tensor,
+    table: torch.Tensor, candidates: torch.Tensor, lengths: torch.Tensor, cu_q: torch.Tensor,
+    used_q: torch.Tensor, used_k: torch.Tensor, eps: float, layer_idx: int, instance_id: int,
+) -> torch.Tensor:
+    from ops.mega_reindex import FrontWorkspace, MegaReindexTailWorkspace, mega_reindex
+    batch = used_q.numel()
+    capacity = table.shape[1] * keys.shape[1] * 8
+    workspaces = _REINDEX_WORKSPACES.setdefault(instance_id, {})
+    signature = (x.device, layer_idx, x.shape[0], batch, capacity, eps)
+    if signature not in workspaces:
+        if torch.npu.is_current_stream_capturing():
+            raise RuntimeError("Mega Reindex requires an uncaptured warmup for this shape")
+        workspaces[signature] = (FrontWorkspace(x.shape[0], x.device),
+                                 MegaReindexTailWorkspace(x.shape[0], capacity, x.device, topk=512))
+    front, tail = workspaces[signature]
+    indices = mega_reindex(
+        x, *weights, rope, keys, layout_k="PA_BBND", block_table=table,
+        candidate_block_indices=candidates, candidate_block_length=lengths,
+        cu_seqlens_q=cu_q, seqused_q=used_q, seqused_k=used_k,
+        front_workspace=front, tail_workspace=tail, norm_eps=eps)
+    return indices.clone()
+
+
+@mega_reindex.register_fake
+def _mega_reindex_fake(x, weights, rope, keys, table, candidates, lengths,
+                       cu_q, used_q, used_k, eps, layer_idx, instance_id):
+    return x.new_empty((x.shape[0], 512), dtype=torch.int32)
+
+
+def indexer_page_count(infer_config):
+    scheduler = infer_config.scheduler_config
+    if infer_config.disagg_config.disaggregation_mode in ("PREFILL", "DECODE"):
+        tokens = scheduler.max_prefill_tokens + scheduler.max_new_tokens
+    else:
+        next_n = infer_config.model_config.next_n
+        tokens = infer_config.data_config.input_truncated_len + scheduler.max_new_tokens * (next_n + 1) + next_n
+    pages = (tokens + scheduler.block_size - 1) // scheduler.block_size
+    if not MEGA_INDEXER_MIN_CAPACITY <= pages * scheduler.block_size <= MEGA_INDEXER_MAX_CAPACITY:
+        raise ValueError(
+            f"Fused Indexer requires page-rounded capacity in "
+            f"[{MEGA_INDEXER_MIN_CAPACITY}, {MEGA_INDEXER_MAX_CAPACITY}] tokens")
+    return pages
+
+
+class FusedIndexer:
+
+    def __init__(self, attention):
+        from cannbotdsl import get_platform_info
+        if get_platform_info().cube_core_num != 32:
+            raise ValueError("The fused Indexers require 32 AIC")
+        cfg = attention.config
+        if (cfg.index_n_heads, cfg.index_head_dim, cfg.index_topk, cfg.candidate_topk_blocks,
+                cfg.candidate_block_size, cfg.q_lora_rank, cfg.hidden_size) != (32, 128, 512, 2048, 8, 1280, 5120):
+            raise ValueError("Unsupported DeepSeek V4.1 Mega Indexer geometry")
+        if (attention.block_size != 128 or attention.cp_size != 1
+                or cfg.qk_rope_head_dim != 64 or cfg.head_dim != 512):
+            raise ValueError("Mega Indexer requires 128-token pages, CP1 and head/rope dimensions 512/64")
+        if cfg.quant_config.mm_quant_mode != "w8a8mxfloat8" or cfg.rms_norm_eps != 1e-20:
+            raise ValueError("Mega Indexer requires MXFP8 weights and rms_norm_eps=1e-20")
+        self.pages = indexer_page_count(attention.infer_config)
+        self.indexer = attention.indexer
+        index_q_dim = cfg.index_n_heads * cfg.index_head_dim
+        self.q_lora_scale_pairs = cfg.q_lora_rank // MXFP4_SCALE_PAIR_SIZE
+        wqb = self._to_out_major_nz_weight(self.indexer.wq_b, index_q_dim, cfg.q_lora_rank)
+        ww = self._to_out_major_nz_weight(self.indexer.weights_proj, cfg.index_n_heads, cfg.hidden_size)
+        scale = self.indexer.wq_b.weight_scale.detach().view(torch.uint8)
+        expected_scale = (index_q_dim, self.q_lora_scale_pairs, MXFP4_SCALE_PAIR_GROUPS)
+        if tuple(scale.shape) == (self.q_lora_scale_pairs, index_q_dim, MXFP4_SCALE_PAIR_GROUPS):
+            scale = scale.transpose(0, 1)
+        if tuple(scale.shape) != expected_scale:
+            raise ValueError(f"Unexpected Indexer WQB scale shape: {scale.shape}, expected {expected_scale}")
+        wqb_scale = scale.contiguous()
+        if self.indexer.is_candidate_source:
+            wk = self._to_out_major_nz_weight(self.indexer.wk, cfg.index_head_dim, cfg.head_dim)
+            self.weights = [wqb, ww, wqb_scale, wk, self.indexer.k_norm.weight.detach().float().contiguous()]
+        else:
+            wqa = torch_npu.npu_format_cast(attention.wq_a.weight.detach(), ACL_FORMAT_FRACTAL_NZ)
+            wqa_scale = attention.wq_a.weight_scale.detach().view(torch.uint8).contiguous()
+            norm = attention.q_norm.weight.detach().to(torch.bfloat16).contiguous()
+            self.weights = [wqa, wqa_scale, ww, norm, wqb, wqb_scale]
+            weakref.finalize(self, _REINDEX_WORKSPACES.pop, id(self), None)
+
+    @staticmethod
+    def _to_out_major_nz_weight(layer, out_features, in_features):
+        """Convert a Linear weight to (out_features, in_features) FRACTAL_NZ without mutating prefill weights."""
+        weight = torch_npu.npu_format_cast(layer.weight.detach(), ACL_FORMAT_ND)
+        if tuple(weight.shape) == (in_features, out_features):
+            weight = weight.transpose(0, 1).contiguous()
+        if tuple(weight.shape) != (out_features, in_features):
+            raise ValueError(f"Expected weight {(out_features, in_features)}, got {weight.shape}")
+        return torch_npu.npu_format_cast(weight, ACL_FORMAT_FRACTAL_NZ)
+
+    def run_full_index(self, x, qr, latent, metadata, cache, latent_ready_events=None):
+        """Run mega_full_index on candidate-source layers and publish shared candidates."""
+        qr, qr_scale = torch_npu.npu_dynamic_mx_quant(qr, dst_type=torch.float8_e4m3fn)
+        cos, sin = get_fused_rope(metadata, "comp")
+        keys, table = self.combined_inputs(metadata, cache)
+        if latent_ready_events is not None:
+            wait_event(True, latent_ready_events, 1)
+        qr_scale_pairs = qr_scale.view(torch.uint8).contiguous().view(
+            -1, self.q_lora_scale_pairs, MXFP4_SCALE_PAIR_GROUPS
+        )
+        indices, candidates, lengths = torch.ops.dsv41.mega_full_index(
+            x.contiguous(), qr, qr_scale_pairs, self.weights,
+            cos, sin, latent.contiguous(), keys, metadata["indexer_slot_mapping"]["c1a_qsli_combined_kv"],
+            metadata["cu_seq_lens_q"].to(torch.int32), metadata["seq_used_q"].to(torch.int32),
+            metadata["actual_seq_k"].to(torch.int32),
+            table, metadata["kernel_metadata"]["c1a_qli_candidate_metadata"], self.indexer.eps)
+        metadata["li_candidates"] = candidates
+        metadata["li_candidate_lengths"] = lengths
+        return indices.contiguous().view(x.shape[0], self.indexer.index_topk)
+
+    @staticmethod
+    def pad_queries(tensor, batch, seq, padded_seq):
+        tensor = tensor.contiguous().view((batch, seq, *tensor.shape[1:]))
+        if seq != padded_seq:
+            tensor = torch.cat((tensor, tensor.new_zeros((batch, padded_seq - seq, *tensor.shape[2:]))), dim=1)
+        return tensor.flatten(0, 1).contiguous()
+
+    @staticmethod
+    def prepare_consumer_metadata(metadata, enabled, stream, main_stream):
+        cos, sin = metadata["cos_sin"]["comp"]
+        record_stream(enabled, cos, stream)
+        record_stream(enabled, sin, stream)
+        batch = metadata["seq_used_q"].numel()
+        seq = (cos.numel() // 64) // batch
+        padded_seq = seq + seq % 2
+        # Consumer reindex layers expect interleaved half-dim [cos, sin] RoPE and padded cu_seqlens_q.
+        rope = torch.stack((cos.contiguous().view(-1, 64)[:, ::2], sin.contiguous().view(-1, 64)[:, ::2]), dim=-1)
+        metadata["reindex_rope"] = FusedIndexer.pad_queries(rope, batch, seq, padded_seq).float()
+        metadata["reindex_cu_seqlens_q"] = torch.arange(batch + 1, device=cos.device, dtype=torch.int32) * padded_seq
+        record_stream(enabled, metadata["reindex_rope"], main_stream)
+        record_stream(enabled, metadata["reindex_cu_seqlens_q"], main_stream)
+
+    def combined_inputs(self, metadata, cache):
+        combined = cache.indexer_qsli_cache
+        keys = combined.view(torch.uint8).view(combined.shape[0], 16, 544)
+        table = get_cmp_block_table(metadata, 1, suffix="qsli_combined_kv")
+        if table.shape[1] < self.pages:
+            raise ValueError("Indexer block table cannot cover the configured cache capacity")
+        return keys, table[:, :self.pages].to(torch.int32).contiguous()
+
+    def run_reindex(self, x, metadata, cache):
+        """Run mega_reindex on downstream layers reusing upstream candidate blocks."""
+        wait_fused_metadata(metadata)
+        batch = metadata["seq_used_q"].numel()
+        seq = x.shape[0] // batch
+        padded_seq = seq + seq % 2
+        keys, table = self.combined_inputs(metadata, cache)
+        indices = torch.ops.dsv41.mega_reindex(
+            self.pad_queries(x, batch, seq, padded_seq), self.weights, metadata["reindex_rope"], keys, table,
+            self.pad_queries(metadata["li_candidates"], batch, seq, padded_seq),
+            self.pad_queries(metadata["li_candidate_lengths"], batch, seq, padded_seq),
+            metadata["reindex_cu_seqlens_q"], metadata["seq_used_q"].to(torch.int32),
+            metadata["actual_seq_k"].to(torch.int32),
+            self.indexer.eps, self.indexer.layer_idx, id(self))
+        return indices.contiguous().view(batch, padded_seq, -1)[:, :seq].contiguous().view(x.shape[0], -1)
+
+    @staticmethod
+    def uses_combined_cache(infer_config):
+        return any(use_mega_kernel(infer_config, key) for key in ("mega_full_index", "mega_reindex"))
+
+    # Small non-zero fill for warmup activations to avoid degenerate zero-scale RMSNorm/MXFP8 paths.
+    _WARMUP_DUMMY_VALUE = 0.01
+
+    def warmup(self, x, metadata, cache, cfg):
+        """Warm up this layer Mega Full Index or Mega Reindex against a private cache."""
+        if self.indexer.is_candidate_source:
+            private = copy(cache)
+            private.indexer_qsli_cache = cache.indexer_qsli_cache.clone()
+            self.run_full_index(x, x.new_full((x.shape[0], cfg.q_lora_rank), self._WARMUP_DUMMY_VALUE),
+                                x.new_full((x.shape[0], cfg.head_dim), self._WARMUP_DUMMY_VALUE), metadata, private)
+        else:
+            if "li_candidates" not in metadata:
+                metadata["li_candidates"] = x.new_zeros((x.shape[0], 1, cfg.candidate_topk_blocks), dtype=torch.int32)
+                metadata["li_candidate_lengths"] = x.new_ones((x.shape[0], 1), dtype=torch.int32)
+            self.run_reindex(x, metadata, cache)
+        torch.npu.synchronize()

@@ -21,6 +21,7 @@ from torch import nn
 import torch.nn.functional as F
 import torch.distributed as dist
 from executor.core.config import InferenceConfig, PlatformVersion
+from .mega_config import use_mega_kernel
 from .common_modules import (PACKED_KV_STORAGE_DTYPE, PACKED_KV_COMPUTE_DTYPE, get_kv_cache_dim,
                              gather_cp_segments, has_cp_decode_requests)
 from .indexer import MXFP4_VALUES_PER_BYTE, MXFP4_SCALE_GROUP_SIZE
@@ -138,6 +139,9 @@ class AttnMetaData(nn.Module):
         self.low_latency_tp = bool(
             self.infer_config.model_config.custom_params.get("low_latency_tp", False)
         )
+        self.use_mega_compressor = use_mega_kernel(infer_config, "mega_compressor")
+        self.use_mega_full_index = use_mega_kernel(infer_config, "mega_full_index")
+        self.use_mega_reindex = use_mega_kernel(infer_config, "mega_reindex")
         self.metadata_stream = torch.npu.Stream() if self.enable_multi_streams else None
         self.shared_expert_stream = torch.npu.Stream() if self.enable_multi_streams else None
         self.moe_events = {}
@@ -154,7 +158,7 @@ class AttnMetaData(nn.Module):
             # reuse these event pools after its record/wait pairs complete.
             self.attention_events = {
                 "separate_mla": [torch.npu.Event() for _ in range(3)],
-                "compressor": [torch.npu.Event() for _ in range(2)],
+                "compressor": [torch.npu.Event() for _ in range(3)],
                 "indexer_weights": [torch.npu.Event() for _ in range(2)],
             }
         self.mm_quant_mode = (
@@ -628,6 +632,13 @@ class AttnMetaData(nn.Module):
             attn_metadata["block_table"].update({"full_kv": full_block_table})
             attn_metadata["slot_mapping"].update({"full_kv": full_slot_mapping})
             attn_metadata["full_kv_cache"] = full_kv_cache
+            if not is_cp_prefill and self.use_mega_compressor and actual_seq_lengths_q.numel() in (2, 3):
+                offsets = cu_seq_lens_q.tolist()
+                attn_metadata["mega_compressor_prefill_splits"] = {
+                    r: (offsets, ((start_pos + actual_seq_lengths_q) // r - start_pos // r).tolist())
+                    for r in self.cmp_ratios
+                    if r > 1
+                }
 
         if is_cp_prefill:
             attn_metadata = self.get_cp_metadata(
@@ -829,8 +840,25 @@ class AttnMetaData(nn.Module):
         # cache element.  Its cache manager therefore has a different block
         # size from the split QLI cache and needs slots based on compressed
         # positions rather than the ordinary token positions.
-        for key in attn_metadata["slot_mapping"]:
+        keys = attn_metadata["slot_mapping"].keys()
+        if self.use_mega_full_index or self.use_mega_reindex:
+            keys = dict.fromkeys((*keys, *attn_metadata["block_table"]))
+        for key in keys:
             if not (key.startswith("c") and key.endswith("a_qsli_combined_kv")):
+                continue
+            if (self.use_mega_full_index or self.use_mega_reindex) and key == "c1a_qsli_combined_kv":
+                # Shared token-level slots: prefill write_prologue_k(storage_mode=1) splits 8 tokens/record.
+                table = attn_metadata["block_table"][key]
+                positions = attn_metadata["position_ids"].contiguous().view(-1).to(torch.int64)
+                cu = attn_metadata["cu_seq_lens_q"].to(torch.int64)
+                rows = torch.arange(positions.numel(), device=positions.device, dtype=torch.int64)
+                requests = torch.bucketize(rows, cu[1:].contiguous(), right=True).clamp_max(table.shape[0] - 1)
+                raw_pages = positions.clamp_min(0) // self.block_size
+                pages = table[requests, raw_pages.clamp_max(table.shape[1] - 1)].to(torch.int64)
+                slots = pages * self.block_size + positions.remainder(self.block_size)
+                valid = ((indexer_slots["c1a_cmp_kv"] >= 0) & (rows < cu[-1]) & (positions >= 0)
+                         & (raw_pages < table.shape[1]) & (pages >= 0))
+                indexer_slots[key] = torch.where(valid, slots, self.slot_mapping_pad_value).to(torch.int64).contiguous()
                 continue
             try:
                 ratio = int(key[1:key.index("a_")])

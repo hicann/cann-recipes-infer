@@ -7,10 +7,14 @@ import torch
 from executor.utils.stream_utils import npu_stream_switch, record_event, record_stream, wait_event
 
 
-def get_fused_rope(metadata, key, half=False):
+def wait_fused_metadata(metadata):
     ready = metadata.pop("fused_rope_ready", None)
     if ready is not None:
         ready.wait()
+
+
+def get_fused_rope(metadata, key, half=False):
+    wait_fused_metadata(metadata)
     cache = metadata.setdefault("fused_rope", {})
     signature = (key, half)
     if signature not in cache:

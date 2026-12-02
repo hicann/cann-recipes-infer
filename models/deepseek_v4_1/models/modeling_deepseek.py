@@ -75,6 +75,7 @@ from .modules.indexer import Indexer, MXFP4_VALUES_PER_BYTE, MXFP4_SCALE_GROUP_S
 from .modules.common_modules import initialize_packed_null_block
 from .modules.fused_runtime import prepare_decode_metadata, register_decode_backend, warmup_decode
 from .modules.compressor import write_compressed_kv
+from .modules.indexer import FusedIndexer
 from .modules.registry import OpKernel, auto_import_modules
 from .modules.mega_config import use_mega_kernel
 from .modeling_deepseek_vision import DeepseekV41VisionModel
@@ -758,6 +759,25 @@ class Attention(nn.Module):
 
     def decode_indexer(self, x, attn_metadata, kv_cache):
         """Overlap Q/W preparation with compressed KV and Indexer K updates."""
+        fused_indexer = self.indexer.fused
+        if fused_indexer is not None:
+            wait_event(self.enable_multi_streams, attn_metadata["metadata_event"], 2)
+            if self.indexer.is_candidate_source:
+                events = attn_metadata["attention_events"]["compressor"]
+                main_stream = torch.npu.current_stream()
+                record_event(True, events, 0)
+                record_stream(True, x, self.compressor_stream)
+                with npu_stream_switch(True, self.compressor_stream):
+                    wait_event(True, events, 0)
+                    latent = self.compress_and_send_kv(x, attn_metadata, False, kv_cache, events)
+                    record_event(True, events, 2)
+                record_stream(True, latent, main_stream)
+                qr = self.q_norm(self.wq_a(x))
+                indices = fused_indexer.run_full_index(
+                    x, qr, latent, attn_metadata, kv_cache, latent_ready_events=events)
+                wait_event(True, events, 2)
+                return indices
+            return fused_indexer.run_reindex(x, attn_metadata, kv_cache)
         attention_events = attn_metadata["attention_events"]
         use_fused_prolog_qw = self.indexer.use_fused_prolog_qw
         if not use_fused_prolog_qw:
@@ -788,8 +808,10 @@ class Attention(nn.Module):
             wait_event(True, attention_events["compressor"], 1)
         return self.indexer.select_indices(q, q_scale, weights, attn_metadata, kv_cache)
 
-    def compress_and_send_kv(self, x, attn_metadata, is_prefill, kv_cache):
-        kv, latent = self.compressor.compressor_prolog(x, attn_metadata, kv_cache)
+    def compress_and_send_kv(self, x, attn_metadata, is_prefill, kv_cache, latent_ready_events=None):
+        kv, latent = self.compressor.compressor_prolog(
+            x, attn_metadata, kv_cache, latent_ready_events=latent_ready_events,
+        )
         if kv.numel():
             self.separate_mla_send(kv.contiguous(), attn_metadata, is_prefill, SEPARATE_MLA_KV)
             if self.use_mega_mla:
@@ -1159,6 +1181,7 @@ class DeepseekV41Model(DeepseekV41PreTrainedModel):
         raise KeyError(f"unknown cache entry name: {name}")
 
     def _init_model_cache_layout(self):
+        self.fused_index_cache = FusedIndexer.uses_combined_cache(self.infer_config)
         self.cache_entries_by_layer = {i: [] for i in range(len(self.layers))}
         compressed_sources = {
             source for source in self.kv_source_layers
@@ -1290,12 +1313,14 @@ class DeepseekV41Model(DeepseekV41PreTrainedModel):
                 for consumer in self.source_to_layers.get(layer_idx, [])
             )
             if has_qsli_consumer:
+                combined_direct = self.fused_index_cache and ratio == 1
                 qsli_common = dict(
                     attn_type="FullAttention",
                     needs_block=True,
-                    block_size=(self.block_size * ratio) // self.indexer_qsli_candidate_block_size,
+                    block_size=(self.block_size if combined_direct else
+                                (self.block_size * ratio) // self.indexer_qsli_candidate_block_size),
                     manager_key=f"c{ratio}a_qsli_combined_kv",
-                    compress_ratio=1,
+                    compress_ratio=self.indexer_qsli_candidate_block_size if combined_direct else 1,
                 )
                 add_entry(
                     qsli_common,
@@ -2356,6 +2381,9 @@ class DeepseekV41ForCausalLM(DeepseekV41PreTrainedModel):
                     if release_layer is not None:
                         release_layer(module)
 
+        if not self.is_mtp:
+            self._initialize_mega_modules()
+
     @staticmethod
     def _repeat_batch(tensor, repeat_num):
         if repeat_num == 1:
@@ -2689,6 +2717,9 @@ class DeepseekV41ForCausalLM(DeepseekV41PreTrainedModel):
         attn_metadata["kernel_metadata"]["c1a_qli_candidate_metadata"] = qli_candidate_metadata
         record_stream(enable_metadata_multi_streams, qli_candidate_metadata, main_stream)
 
+        if self.attention_data.use_mega_reindex and not self.is_mtp and not attn_metadata["is_prefill"]:
+            return
+
         candidate_lengths = torch.div(
             position_ids.reshape(-1) + qsli_ratio * candidate_size,
             qsli_ratio * candidate_size,
@@ -2716,6 +2747,35 @@ class DeepseekV41ForCausalLM(DeepseekV41PreTrainedModel):
         ).to(position_ids.device, non_blocking=True)
         attn_metadata["kernel_metadata"]["c1a_qsli_metadata"] = qsli_metadata
         record_stream(enable_metadata_multi_streams, qsli_metadata, main_stream)
+
+    def _initialize_mega_modules(self):
+        rope_specs, has_reindex, has_mega = set(), False, False
+        for layer in self.model.layers:
+            attn, indexer = layer.attn, layer.attn.indexer
+            if indexer is not None and indexer.compress_ratio == 1:
+                src = indexer.is_candidate_source
+                if ((src and self.attention_data.use_mega_full_index)
+                        or (indexer.uses_candidates and self.attention_data.use_mega_reindex)):
+                    indexer.fused = FusedIndexer(attn)
+                    has_mega = True
+                    if src:
+                        rope_specs.add(("comp", False))
+                    else:
+                        has_reindex = True
+            if attn.compressor is not None and attn.compressor.use_mega_compressor:
+                attn.compressor.prepare_mega_weights()
+                has_mega = True
+        if has_mega:
+            prepare = FusedIndexer.prepare_consumer_metadata if has_reindex else None
+            register_decode_backend(self, "mega_compressor_indexer", self._warmup_mega_layer,
+                                    rope_specs=rope_specs, prepare=prepare, needs_metadata=True)
+
+    @staticmethod
+    def _warmup_mega_layer(attention, cache, x, metadata):
+        if attention.compressor is not None and attention.compressor.use_mega_compressor:
+            attention.compressor.warmup_mega(x, metadata, cache)
+        if attention.indexer is not None and attention.indexer.fused is not None:
+            attention.indexer.fused.warmup(x, metadata, cache, attention.config)
 
     def preprocess_model_inputs(self, model_inputs: Dict, is_prefill=False, **kwargs):
         model_inputs = dict(model_inputs)

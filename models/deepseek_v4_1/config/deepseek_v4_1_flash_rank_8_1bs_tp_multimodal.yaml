@@ -20,6 +20,10 @@ model_config:
       indexer_prolog_qw: ascendc
       attn_prologue: ascendc
       attn_epilogue: ascendc
+      # Mega kernels (native/ascendc): Ascend 950 (32 AIC), CP=1, page=128, capacity 512-16384.
+      mega_compressor: ascendc
+      mega_full_index: ascendc
+      mega_reindex: ascendc
     enable_engram: True
     enable_multi_streams: True
     enable_engram_offload: True
