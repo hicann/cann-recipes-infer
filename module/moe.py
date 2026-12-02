@@ -68,8 +68,6 @@ class MoE(nn.Module):
         parallel_config = infer_config.parallel_config
         custom_params = model_config.custom_params
         self.swiglu_limit = config.swiglu_limit if hasattr(config, "swiglu_limit") else None
-        kernel_config = custom_params.get("kernel_config", {})
-        self.enable_custom_swiglu = kernel_config.get("swiglu", "cann_ops_nn") == "custom"
         self.megamoe_backend = kwargs.get("megamoe_backend")
         self.enable_prefill_megamoe = kwargs.get("enable_prefill_megamoe", False)
         self.enable_decode_megamoe = kwargs.get("enable_decode_megamoe", False)
@@ -146,7 +144,6 @@ class MoE(nn.Module):
             ep_rank=ep_rank,
             prefix=f"{prefix}.experts",
             swiglu_limit=self.swiglu_limit,
-            enable_custom_swiglu=self.enable_custom_swiglu
         )
         self.moe_ffn = self.experts_w4a8int4 if self.gmm_quant_mode == "w4a8int4" else self.experts
         # MXFP4 backends (including subclasses) record the GMM1 completion event.

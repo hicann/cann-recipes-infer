@@ -23,7 +23,6 @@ from executor.core.config.inference_config import InferenceConfig
 from executor.utils.stream_utils import wait_event
 from module.fuse_moe_gmm import FusedMoEGMM
 from module.linear import MergedColumnParallelLinear, RowParallelLinear, UnquantizedLinearMethod
-from module.quantization.utils.quant_utils import _ensure_custom_swiglu_registered
 
 
 class FusedSharedExpert(nn.Module):
@@ -48,8 +47,6 @@ class FusedSharedExpert(nn.Module):
         self.event_exe_mode = infer_config.model_config.exe_mode
         self.swiglu_limit = config.swiglu_limit if hasattr(config, "swiglu_limit") else None
 
-        kernel_config = infer_config.model_config.custom_params.get("kernel_config", {})
-        self.enable_custom_swiglu = kernel_config.get("swiglu", "cann_ops_nn") == "custom"
         self.group_quant_is_mx = "mx" in self.mm_quant_mode
 
         self._init_projections(config.quant_config, prefix)
@@ -133,15 +130,9 @@ class FusedSharedExpert(nn.Module):
             "quant_mode": 1 if self.group_quant_is_mx else 0,
         }
         width = merged_x.shape[-1]
-        d_limit = 64 if self.group_quant_is_mx else 256
-        if self.enable_custom_swiglu and width % d_limit == 0:
-            _ensure_custom_swiglu_registered()
-            intermediate, scale, _ = torch.ops.custom.npu_swiglu_group_quant(
-                merged_x, clamp_limit=self.swiglu_limit, **quant_kwargs,
-            )
-            return intermediate, scale
-        # The mainline kernel requires a 256-aligned input tail, including MXFP8.
-        if width % 256 == 0:
+        # MXFP8 accepts 64-aligned tails; Block FP8 requires 256 alignment.
+        input_align = 64 if self.group_quant_is_mx else 256
+        if width % input_align == 0:
             import cann_ops_nn
 
             limit_kwargs = {} if self.swiglu_limit is None else {"clamp_limit": self.swiglu_limit}

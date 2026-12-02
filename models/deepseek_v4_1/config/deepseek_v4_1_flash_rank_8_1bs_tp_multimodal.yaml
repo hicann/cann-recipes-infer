@@ -20,8 +20,6 @@ model_config:
       indexer_prolog_qw: ascendc
       attn_prologue: ascendc
       attn_epilogue: ascendc
-      # swiglu kernel: custom (repo op) or cann_ops_nn (mainline).
-      swiglu: custom
     enable_engram: True
     enable_multi_streams: True
     enable_engram_offload: True

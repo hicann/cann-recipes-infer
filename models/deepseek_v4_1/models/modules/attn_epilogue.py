@@ -14,12 +14,13 @@ ACL_FORMAT_FRACTAL_NZ = 29
 
 class AttnEpilogueBackend:
     def __init__(self, attention):
-        import ops.attn_epilogue  # noqa: F401
+        from ops.attn_epilogue import attn_epilogue
 
         groups = attention.num_groups_per_rank
         if (attention.mm_quant_mode != "w8a8mxfloat8" or groups not in (1, 2, 8)
                 or attention.head_dim != 512 or attention.o_lora_rank != 1024 or attention.dim != 5120):
             raise ValueError("Attention epilogue requires MXFP8, H8/H16/H64 and head/lora/hidden=512/1024/5120")
+        self._attn_epilogue = attn_epilogue
         self.heads = attention.num_heads_per_rank
         self.head_dim = attention.head_dim
         self.rope_head_dim = attention.rope_head_dim
@@ -43,7 +44,7 @@ class AttnEpilogueBackend:
     def run(self, output, metadata, *, rope=None):
         cos, sin = get_fused_rope(metadata, self.rope_key) if rope is None else rope
         # The DSL epilogue takes RoPE sine before cosine.
-        return torch.ops.cannbotdsl_attn_epilogue.attn_epilogue(
+        return self._attn_epilogue(
             output.to(torch.bfloat16).contiguous(), self.woa, self.wob, self.sa, self.sb, sin, cos)
 
     def warmup(self, tokens):

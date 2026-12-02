@@ -424,8 +424,7 @@ class Fp8PerTileMoEGMMMethod(QuantizeMethodBase):
         if enable_cann_ops_nn:
             intermediate_h, pertoken_scale, _ = swiglu_group_quant(
                 mm1_mm3, dst_type=torch.float8_e4m3fn, quant_mode=0,
-                clamp_limit=swiglu_limit, group_index=expert_tokens,
-                prefer_custom=getattr(layer, "enable_custom_swiglu", False))
+                clamp_limit=swiglu_limit, group_index=expert_tokens)
         else:
             mm1_mm3 = torch_npu.npu_swiglu(mm1_mm3)
             intermediate_h, pertoken_scale = torch_npu.npu_dynamic_block_quant(

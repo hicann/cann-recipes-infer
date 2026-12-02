@@ -66,8 +66,7 @@ from module.linear import (
     )
 from module.fuse_moe_gmm import FusedMoEGMM
 from module.utils import get_moe_num_chunks, split_moe_tensors
-from module.quantization.utils.quant_utils import (_ensure_custom_swiglu_registered,
-                                        reshape_mx_scale)
+from module.quantization.utils.quant_utils import reshape_mx_scale
 from module.quantization import QuantizeMethodBase
 from module.quantization.compressed_tensors.compressed_tensors import CompressedTensorsConfig
 from module.quantization.compressed_tensors.compressed_tensors_w8a8_hif8 import CompressedTensorsW8A8Hif8LinearMethod
@@ -181,10 +180,6 @@ class DeepseekV3SharedExpert(nn.Module):
         self.swiglu_limit = config.swiglu_limit if hasattr(config, "swiglu_limit") else None
         self.moe_tp_size = self.infer_config.parallel_config.moe_tp_size
         self.moe_ep_size = self.infer_config.parallel_config.moe_ep_size
-        # SwiGLU via the repo custom op when its package is deployed in the
-        # image; falls back to the mainline op otherwise.
-        kernel_config = self.infer_config.model_config.custom_params.get("kernel_config", {})
-        self.enable_custom_swiglu = kernel_config.get("swiglu", "cann_ops_nn") == "custom"
         self.config = config
         self.hidden_size = config.hidden_size
         self.is_moe_layer = is_moe_layer
@@ -247,25 +242,13 @@ class DeepseekV3SharedExpert(nn.Module):
         if self.swiglu_limit is not None:
             swiglu_limit_args["clamp_limit"] = self.swiglu_limit
         is_mx = "mx" in self.mm_quant_mode or "hif" in self.mm_quant_mode
-        d_limit = 64 if "mx" in self.mm_quant_mode else 256
-        if self.enable_custom_swiglu and merged_x.shape[-1] % d_limit == 0:
-            _ensure_custom_swiglu_registered()
-            intermediate_hidden_states, pergroup_scale, _ = torch.ops.custom.npu_swiglu_group_quant(
-                merged_x,
-                dst_type=torch.float8_e4m3fn,
-                round_scale=is_mx,
-                # 1: dynamic quantization; 0: static quantization.
-                quant_mode=1 if is_mx else 0,
-                clamp_limit=self.swiglu_limit,
-                )
-        else:
-            intermediate_hidden_states, pergroup_scale, _ = torch.ops.cann_ops_nn.swiglu_group_quant(
-                merged_x,
-                dst_type=torch.float8_e4m3fn,
-                round_scale=is_mx,
-                quant_mode=1 if is_mx else 0,
-                **swiglu_limit_args,
-                )
+        intermediate_hidden_states, pergroup_scale, _ = torch.ops.cann_ops_nn.swiglu_group_quant(
+            merged_x,
+            dst_type=torch.float8_e4m3fn,
+            round_scale=is_mx,
+            quant_mode=1 if is_mx else 0,
+            **swiglu_limit_args,
+        )
         wait_event(enable_decode_stream, shared_expert_event, 0)
         return self.down_proj(intermediate_hidden_states, pergroup_scale)
 
@@ -324,8 +307,6 @@ class DeepseekV3MoE(nn.Module):
         self.n_shared_experts = config.n_shared_experts
         self.n_routed_experts = config.n_routed_experts
         self.experts_per_rank = config.n_routed_experts // self.moe_ep_size
-        kernel_config = self.infer_config.model_config.custom_params.get("kernel_config", {})
-        self.enable_custom_swiglu = kernel_config.get("swiglu", "cann_ops_nn") == "custom"
         self.enable_sparse_grouplist = bool(
             self.infer_config.model_config.custom_params.get("enable_sparse_grouplist", False)
         )
@@ -342,7 +323,6 @@ class DeepseekV3MoE(nn.Module):
             ep_rank=self.comm_manager.get_rank("moe_ep_group") if self.moe_ep_size > 1 else 0,
             prefix=f"{prefix}.experts",
             swiglu_limit=self.swiglu_limit,
-            enable_custom_swiglu=self.enable_custom_swiglu,
         )
         self.gmm_int_quant = "a8" in self.gmm_quant_mode and "float" not in self.gmm_quant_mode
         self.moe_ffn = self.experts_w4a8int4 if self.gmm_quant_mode == "w4a8int4" else self.experts

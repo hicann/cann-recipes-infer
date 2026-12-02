@@ -171,13 +171,11 @@ class W4A8MxFp4MoEGMMMethod(QuantizeMethodBase):
         swiglu_expert_tokens = kwargs.get("swiglu_expert_tokens")
         glt = 2 if swiglu_expert_tokens is not None else 1
         swiglu_group_index = swiglu_expert_tokens if swiglu_expert_tokens is not None else expert_tokens
-        prefer_custom = getattr(layer, "enable_custom_swiglu", False)
         if layer.should_use_fused_swiglu_quant(glt):
             intermediate_h, pertoken_scale, _ = swiglu_group_quant(
                 mm1_mm3, dst_type=torch.float8_e4m3fn, round_scale=True,
                 quant_mode=1, clamp_limit=swiglu_limit,
-                group_index=swiglu_group_index, group_list_type=glt,
-                prefer_custom=prefer_custom)
+                group_index=swiglu_group_index, group_list_type=glt)
         else:
             intermediate_h, pertoken_scale = torch_npu.npu_swiglu_mx_quant(
                 mm1_mm3,
@@ -270,8 +268,7 @@ class W4A4MxFp4MoEGMMMethod(W4A8MxFp4MoEGMMMethod):
         record_event(layer.gmm1_events is not None, layer.gmm1_events, 0)
         swiglu_limit = kwargs.get("swiglu_limit")
         if group_list_type == 2:
-            # Type-2 sparse pairs: the repo custom op consumes the [E, 2]
-            # grouplist directly with an FP4 dst_type.
+            # Pass the [E, 2] sparse grouplist directly to cann_ops_nn.
             intermediate_h, pertoken_scale, _ = swiglu_group_quant(
                 mm1_mm3,
                 dst_type=torch.float4_e2m1fn_x2,
@@ -280,7 +277,6 @@ class W4A4MxFp4MoEGMMMethod(W4A8MxFp4MoEGMMMethod):
                 clamp_limit=swiglu_limit,
                 group_index=expert_tokens,
                 group_list_type=2,
-                prefer_custom=True,
             )
         else:
             swiglu_kwargs = {}
@@ -571,13 +567,11 @@ class UpGateW4A4DownW4A8MxFp4MoEGMMMethod(W4A8MxFp4MoEGMMMethod):
         swiglu_expert_tokens = kwargs.get("swiglu_expert_tokens")
         glt = 2 if swiglu_expert_tokens is not None else 1
         swiglu_group_index = swiglu_expert_tokens if swiglu_expert_tokens is not None else expert_tokens
-        prefer_custom = getattr(layer, "enable_custom_swiglu", False)
         if layer.should_use_fused_swiglu_quant(glt):
             intermediate_h, pertoken_scale, _ = swiglu_group_quant(
                 mm1_mm3, dst_type=torch.float8_e4m3fn, round_scale=True,
                 quant_mode=1, clamp_limit=swiglu_limit,
-                group_index=swiglu_group_index, group_list_type=glt,
-                prefer_custom=prefer_custom)
+                group_index=swiglu_group_index, group_list_type=glt)
         else:
             mm1_mm3 = torch_npu.npu_swiglu(mm1_mm3)
             intermediate_h, pertoken_scale = torch_npu.npu_dynamic_mx_quant(
