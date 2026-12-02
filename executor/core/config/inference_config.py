@@ -525,6 +525,8 @@ class SchedulerConfig:
             granting their input + reservation would push the pool below this
             margin.  Smaller value = higher throughput but more retraction
             churn under bursty load.
+        prefill_timing_rounds: Number of prefill executions used for average
+            latency measurement when the request is not split into minibatches.
     """
     batch_size: int = 1
     max_new_tokens: int = 32
@@ -535,6 +537,7 @@ class SchedulerConfig:
     num_reserved_decode_tokens: int = 64
     cp_mini_batch: int = -1
     max_mm_encode_tokens: int = 0
+    prefill_timing_rounds: int = 3
     rand_prompt_rate: float = 0.0
 
     def __post_init__(self):
@@ -556,6 +559,7 @@ class SchedulerConfig:
                 "num_reserved_decode_tokens", 64
             ),
             cp_mini_batch=scheduler_config_dict.get("cp_mini_batch", -1),
+            prefill_timing_rounds=max(1, scheduler_config_dict.get("prefill_timing_rounds", 3)),
             rand_prompt_rate=scheduler_config_dict.get(
                 "rand_prompt_rate", 0.0
             ),

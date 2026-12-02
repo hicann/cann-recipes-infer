@@ -95,8 +95,8 @@ class ExecutionEngine:
         self.global_rank = self.infer_config.parallel_config.global_rank
         self.world_size = self.infer_config.parallel_config.world_size
         custom_params = self.infer_config.model_config.custom_params
-        enable_afd = custom_params.get("enable_afd", False)
-        self.is_afd_ffn_rank = enable_afd and self.global_rank < self.world_size // 2
+        self.enable_afd = custom_params.get("enable_afd", False)
+        self.is_afd_ffn_rank = self.enable_afd and self.global_rank < self.world_size // 2
         self._init_device()
 
         # Initialize workers
@@ -916,7 +916,7 @@ class ExecutionEngine:
             self.profiler.step()
         return {"inference_time": inference_time}
 
-    def forward_batch(self, batch: Batch) -> Dict[str, Any]:
+    def forward_batch(self, batch: Batch, prefill_rounds: int = 1) -> Dict[str, Any]:
         """Execute forward pass for a batch of requests.
 
         This is the primary interface for Scheduler to execute both
@@ -924,11 +924,16 @@ class ExecutionEngine:
 
         Args:
             batch: Batch object containing requests, input_ids, position_ids, etc.
+            prefill_rounds: Number of executions for a complete offline prefill.
+                Only the final round contributes to request and draft state.
 
         Returns:
             Dict containing:
                 - "next_tokens": Dict mapping request_id to generated token IDs
                 - "logits": [batch_size, seq_len, vocab_size] model outputs
+                - "inference_time": This batch's single-forward latency in seconds.
+                  It is the mean over measurement repeats (``prefill_rounds``);
+                  those repeats are not real production cost, so they are not summed.
         """
         batch.build_tensors_from_requests()
         if self.is_afd_ffn_rank:
@@ -940,6 +945,11 @@ class ExecutionEngine:
         count_for_timing = self.profiler.timing_ready and not batch.is_prefill
         inputs_ids = batch.input_ids.to(self.device)
         seq_lens = batch.seq_lens.to(self.device) if batch.seq_lens is not None else None
+        rounds = (
+            prefill_rounds
+            if batch.is_prefill and not batch.is_dummy and prefill_rounds > 1 and not self.enable_prefill_skip
+            else 1
+        )
         model_inputs = self._build_model_inputs(
             inputs_ids,
             is_prefill=batch.is_prefill,
@@ -954,6 +964,8 @@ class ExecutionEngine:
             if visual_embeddings is not None:
                 model_inputs["visual_embeddings"] = visual_embeddings
 
+        main_infer_times: list[float] = []
+        output = None
         skip_prefill = self.enable_prefill_skip and batch.is_prefill
         if skip_prefill:
             vocab_size = self.hf_config.vocab_size
@@ -964,10 +976,12 @@ class ExecutionEngine:
             stub_logits[..., stub_token_id] = 1e4
             output = (stub_logits, None)
             infer_time_main = 0.0
+            main_infer_times.append(infer_time_main)
         else:
-            output, infer_time_main = self.main_worker.inference(
-                model_inputs, is_prefill=batch.is_prefill
-            )
+            for _ in range(rounds):
+                # Run inference
+                output, infer_time_main = self.main_worker.inference(model_inputs, is_prefill=batch.is_prefill)
+                main_infer_times.append(infer_time_main)
 
         # Handle different output formats: tuple (logits, prev_hidden_states) or tensor (logits)
         if isinstance(output, tuple):
@@ -1035,6 +1049,7 @@ class ExecutionEngine:
                     accepted_num=accepted_num,
                     model_inputs_main=model_inputs,
                     prev_hidden_states=prev_hidden_states,
+                    num_repeats=rounds,
                 )
             else:
                 accepted_num = torch.zeros(draft_next_tokens.shape[0], dtype=torch.long, device=self.device)
@@ -1052,6 +1067,16 @@ class ExecutionEngine:
                         dtype=torch.float32, device=self.device,
                     )
 
+        draft_total_times = (
+            infer_times_draft
+            if worker and batch.is_prefill and not skip_prefill
+            else [sum(infer_times_draft)] * rounds
+        )
+        round_infer_times = [
+            main_time + draft_time
+            for main_time, draft_time in zip(main_infer_times, draft_total_times)
+        ]
+
         self.profiler.step()
 
         # Trim padded results to actual request count for request tracking
@@ -1062,23 +1087,31 @@ class ExecutionEngine:
         if kv_len is not None and kv_len.shape[0] > actual_batch:
             set_forward_metadata(kv_len=kv_len[:actual_batch])
 
-        infer_time_total = infer_time_main + sum(infer_times_draft)
+        # Multiple rounds are measurement repeats of one forward, not real
+        # production cost. Report the mean as this batch's single-forward
+        # latency so cross-batch accumulation yields the real total.
+        infer_time_per_forward = (
+            sum(round_infer_times) / len(round_infer_times) if round_infer_times else 0.0
+        )
         next_tokens_by_request = batch.update_requests_from_batch(
             batch.is_prefill,
             next_tokens,
-            infer_time_total,
+            infer_time_per_forward,
             logprobs_tensors,
             eos_token_ids=self.eos_token_ids,
             count_for_timing=count_for_timing,
         )
-        return {
+        result = {
             "next_tokens": next_tokens_by_request,
             "logits": selected_logits,
-            "inference_time": infer_time_total,
-            "inference_time_main": infer_time_main,
+            "inference_time": infer_time_per_forward,
+            "inference_time_main": main_infer_times,
             "inference_times_draft": infer_times_draft,
             "inference_times_mtp": infer_times_draft,
         }
+        if batch.is_prefill and not batch.is_dummy:
+            result["prefill_infer_times"] = round_infer_times
+        return result
 
     def _forward_afd_ffn_batch(self, batch: Batch) -> Dict[str, Any]:
         self.profiler.set_status(ProfilerPhase.PREFILL if batch.is_prefill else ProfilerPhase.DECODE)
@@ -1118,7 +1151,7 @@ class ExecutionEngine:
             "next_tokens": next_tokens_by_request,
             "logits": None,
             "inference_time": infer_time_main,
-            "inference_time_main": infer_time_main,
+            "inference_time_main": [infer_time_main],
             "inference_times_draft": [],
             "inference_times_mtp": [],
         }

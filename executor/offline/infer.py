@@ -76,7 +76,7 @@ def _get_prompt_dp_rank(config, global_rank):
 
 
 def log_results(results, speculative_stats, infer_time, model_name, speculative_config: SpeculativeConfig,
-                *, enable_mm_encode=False):
+                *, prefill_infer_times=None, enable_mm_encode=False):
     """Log inference results and calculate draft acceptance rate when enabled.
 
     Args:
@@ -84,6 +84,7 @@ def log_results(results, speculative_stats, infer_time, model_name, speculative_
         speculative_stats: Draft metrics (None if speculative inference is disabled).
                    Contain 'spec_num_accepted_tokens' and 'spec_num_forward_ct'.
         infer_time: [prefill, decode...] or [encode, prefill, decode...] when MM Encode is enabled.
+        prefill_infer_times: Individual prefill execution times collected by the scheduler.
         model_name: Name of the model used for logging.
         speculative_config: Proposal width and backend used for speculative statistics.
         enable_mm_encode: Whether infer_time includes an Encode entry before Prefill.
@@ -93,6 +94,13 @@ def log_results(results, speculative_stats, infer_time, model_name, speculative_
     # Log output text for each request
     for i, res in enumerate(results):
         logger.info("Request %s: outputs: %s\n", i, res.output_text)
+
+    if prefill_infer_times:
+        logger.info(
+            "%s prefill average inference time cost is %.2f ms",
+            model_name,
+            sum(prefill_infer_times) / len(prefill_infer_times) * 1000,
+        )
 
     if enable_mm_encode and infer_time:
         logger.info("%s encode total inference time cost is %.2f ms", model_name, infer_time[0] * 1000)
@@ -309,6 +317,7 @@ def main():
         infer_time,
         llm.engine.main_worker.model_name,
         config.speculative_config,
+        prefill_infer_times=llm.scheduler.prefill_infer_times,
         enable_mm_encode=llm.engine.enable_mm_encode,
     )
 

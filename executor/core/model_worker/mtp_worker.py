@@ -292,6 +292,7 @@ class MTPWorker(BaseSpeculativeWorker):
         accepted_num: torch.Tensor,
         model_inputs_main: Dict,
         prev_hidden_states: torch.Tensor,
+        num_repeats: int = 1,
     ):
         """Execute multi-step speculative inference to generate draft tokens.
 
@@ -314,17 +315,19 @@ class MTPWorker(BaseSpeculativeWorker):
             model_inputs_main,
             prev_hidden_states)
 
+        repeat_count = max(1, num_repeats) if batch.is_prefill else 1
         for step_idx in range(loop_mtp):
             if step_idx > 0:
                 model_inputs_mtp = self.get_next_mtp_model_inputs(model_inputs_mtp, batch.mtp_infos,
                                                                   prev_hidden_states)
 
-            output, infer_time = self.mtp_model_worker.inference(
-                model_inputs_mtp,
-                is_prefill=batch.mtp_infos.is_prefill,
-                is_mtp=True
-            )
-            infer_times.append(infer_time)
+            for _ in range(repeat_count):
+                output, infer_time = self.mtp_model_worker.inference(
+                    model_inputs_mtp,
+                    is_prefill=batch.mtp_infos.is_prefill,
+                    is_mtp=True,
+                )
+                infer_times.append(infer_time)
             logits, prev_hidden_states = output
 
             self.mtp_model_output_postprocess(

@@ -83,6 +83,7 @@ class Scheduler:
         self.prefilled_request_count: int = 0
         self.mm_encode_infer_time: float = 0.0
         self.prefill_infer_time: float = 0.0
+        self.prefill_infer_times: list[float] = []
         self._step: int = 0
 
         # ID generators
@@ -297,7 +298,19 @@ class Scheduler:
 
         # Execute batch through engine (runs forward + TP collectives even on
         # dummy batches so other TP ranks in the DP group don't hang).
-        output = engine.forward_batch(batch)
+        prefill_rounds = (
+            max(1, self.config.prefill_timing_rounds)
+            if (
+                self.mode == "offline"
+                and not engine.enable_afd
+                and batch.is_prefill
+                and self.prefilled_request_count == 0
+                and not self.waiting_queue
+                and not self.has_mm_pending()
+            )
+            else 1
+        )
+        output = engine.forward_batch(batch, prefill_rounds=prefill_rounds)
 
         # Dummy batch is only there to keep collectives aligned; it has a
         # fake request and no real state — skip state updates / output emit.
@@ -311,7 +324,11 @@ class Scheduler:
             and self.mm_waiting_queue is not None
             and batch.is_prefill
         ):
+            # Sum of per-batch single-forward latencies (measurement repeats are
+            # already collapsed to a mean), i.e. the real prefill cost.
             self.prefill_infer_time += output["inference_time"]
+        if self.mode == "offline" and batch.is_prefill:
+            self.prefill_infer_times.extend(output.get("prefill_infer_times", ()))
 
         self._step += 1
         self._log_step(engine, batch, output)
@@ -732,8 +749,12 @@ class Scheduler:
     def _log_step(self, engine: ExecutionEngine, batch: Batch, output: dict) -> None:
         """Emit main-model and speculative-model timing per forward step."""
         stage = "prefill" if batch.is_prefill else "decode"
-        main_ms = output.get("inference_time_main", 0.0)
-        logger.info(f"[Main] Inference time ({stage}): {main_ms * 1000:.2f} ms")
+        main_times = output.get("inference_time_main", [])
+        if not isinstance(main_times, (list, tuple)):
+            main_times = [main_times]
+        for index, main_time in enumerate(main_times):
+            label = f"[Main {index}]" if batch.is_prefill else "[Main]"
+            logger.info(f"{label} Inference time ({stage}): {main_time * 1000:.2f} ms")
         draft_times = output.get("inference_times_draft", [])
         if engine.draft_worker is not None and engine.draft_worker.method == "mtp":
             for index, draft_time in enumerate(draft_times):
@@ -742,10 +763,15 @@ class Scheduler:
                 )
         elif draft_times and engine.draft_worker is not None:
             draft_type = engine.draft_worker.method.capitalize()
-            draft_ms = sum(draft_times)
-            logger.info(
-                f"[{draft_type}{engine.next_n}] Inference time ({stage}): {draft_ms * 1000:.2f} ms"
-            )
+            for index, draft_time in enumerate(draft_times):
+                label = (
+                    f"[{draft_type}{engine.next_n} {index}]"
+                    if batch.is_prefill
+                    else f"[{draft_type}{engine.next_n}]"
+                )
+                logger.info(
+                    f"{label} Inference time ({stage}): {draft_time * 1000:.2f} ms"
+                )
 
     def pop_finished_request(self, request_id: int) -> Optional[Request]:
         """Remove and return a finished request by ID.
@@ -768,6 +794,7 @@ class Scheduler:
         self.prefilled_request_count = 0
         self.mm_encode_infer_time = 0.0
         self.prefill_infer_time = 0.0
+        self.prefill_infer_times = []
         self._request_counter = 0
         self._batch_counter = 0
 

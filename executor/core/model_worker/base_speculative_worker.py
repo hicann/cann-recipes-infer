@@ -279,6 +279,7 @@ class BaseSpeculativeWorker(ABC):
         accepted_num: torch.Tensor,
         model_inputs_main: Dict,
         prev_hidden_states: torch.Tensor,
+        num_repeats: int = 1,
     ):
         """Generate the next proposal from the completed target verification.
 
@@ -288,6 +289,8 @@ class BaseSpeculativeWorker(ABC):
             accepted_num: Accepted draft prefix length per request, excluding the new seed.
             model_inputs_main: Positions and lengths from the preceding target forward.
             prev_hidden_states: Target representations consumed by the backend.
+            num_repeats: Model execution repetitions; caller guarantees at least 1
+                and passes 1 for decode and dummy batches.
 
         Returns:
             A list of model execution durations in seconds. New candidates are

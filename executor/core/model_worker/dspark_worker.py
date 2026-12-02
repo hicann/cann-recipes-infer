@@ -446,6 +446,7 @@ class DSparkWorker(BaseSpeculativeWorker):
         accepted_num: torch.Tensor,
         model_inputs_main: Dict,
         prev_hidden_states: Dict[str, torch.Tensor],
+        num_repeats: int = 1,
     ):
         """Generate one proposal using the BaseSpeculativeWorker input contract.
 
@@ -543,13 +544,17 @@ class DSparkWorker(BaseSpeculativeWorker):
             proposal_input_ids if not batch.is_prefill else main_next_tokens,
             target_hidden_states,
         )
-        proposal, infer_time = self.dspark_model_worker.execute_model_call(
-            self.model.propose, prepared_inputs,
-        )
+        infer_times = []
+        repeat_count = max(1, num_repeats) if batch.is_prefill else 1
+        for _ in range(repeat_count):
+            proposal, infer_time = self.dspark_model_worker.execute_model_call(
+                self.model.propose, prepared_inputs,
+            )
+            infer_times.append(infer_time)
         self._update_draft_info_from_proposal(
             batch, proposal_input_ids, proposal, sampling_params,
         )
-        return [infer_time]
+        return infer_times
 
     def _build_prefill_proposal_inputs(
         self,
