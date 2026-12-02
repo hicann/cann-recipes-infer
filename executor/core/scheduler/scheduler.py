@@ -194,7 +194,10 @@ class Scheduler:
             Request IDs for the created batch requests.
         """
         shared_input_ids = self.tokenize_request(prompt, self.input_truncated_len)
-        batch_input_ids = self._randomize_batch_input_ids(shared_input_ids, batch_size)
+        if self.config.rand_prompt_rate == 0:
+            batch_input_ids = self._prepare_ideal_batch_input_ids(shared_input_ids, batch_size)
+        else:
+            batch_input_ids = self._randomize_batch_input_ids(shared_input_ids, batch_size)
 
         request_ids = [
             self.add_request(
@@ -204,6 +207,17 @@ class Scheduler:
             for index in range(batch_size)
         ]
         return request_ids
+
+    @staticmethod
+    def _prepare_ideal_batch_input_ids(
+        shared_input_ids: torch.Tensor,
+        batch_size: int,
+    ) -> List[torch.Tensor]:
+        """Keep full prompts except for the last request, which retains 99%."""
+        batch_input_ids = [shared_input_ids] * batch_size
+        if batch_size > 1 and len(shared_input_ids) > 1:
+            batch_input_ids[-1] = shared_input_ids[:int(len(shared_input_ids) * 0.99)].clone()
+        return batch_input_ids
 
     def _randomize_batch_input_ids(
         self,
