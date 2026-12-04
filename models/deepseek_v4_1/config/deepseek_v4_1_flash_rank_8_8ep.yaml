@@ -29,6 +29,7 @@ model_config:
     enable_ced_prefill_tail: True  # CED prefill tail: only replay the last window tokens after the boundary layer
 
 speculative_config:  # Speculative decoding
+  enable_drafter_fused_decode: True
   num_speculative_tokens: 5  # Maximum draft tokens per proposal
   method: "dspark"  # DeepSeek V4.1 supports DSpark for speculative decoding.
   markov_lmhead_tp_size: 1

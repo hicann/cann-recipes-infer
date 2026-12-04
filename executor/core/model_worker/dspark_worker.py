@@ -27,11 +27,8 @@ from executor.core.config import InferenceConfig
 from executor.core.model_worker.model_worker import ModelWorker
 from executor.utils.forward_metadata import get_forward_metadata
 from .base_speculative_worker import BaseSpeculativeWorker
-from ..engine.sampler import Sampler, SpeculativeRejectionSampler
+from ..engine.sampler import Sampler, SpeculativeRejectionSampler, confident_prefix_lengths
 from ..forward_data_info import BaseSpeculativeInfo, Batch, DSparkInfo
-
-
-SAMPLING_EPS = 1e-5
 
 
 TOKEN_DTYPE = torch.int64
@@ -158,6 +155,111 @@ class DSparkWorker(BaseSpeculativeWorker):
             )
         configure_layers(self.model.dspark_target_layer_ids)
         self.main_model = main_model
+        if self.infer_config.speculative_config.enable_drafter_fused_decode:
+            self._fused_buffers = {}
+            self.fused_model = self.model.create_fused_dspark_decode(
+                main_model, rejection_sampler=self.speculative_rejection_sampler, device=self.device,
+            )
+            worker = self.model_worker
+            tokens = self.fused_model.batch_size * self.next_n
+            indices = worker.gen_force_eplb_topk_idx(False, tokens) if worker.force_eplb else None
+            self.fused_model.register_buffer("decode_topk_list", indices, persistent=False)
+
+    def warm_up_fused_decode(self, batch: Batch, model_inputs: Dict, main_worker: ModelWorker, eos_token_ids):
+        spec_tokens = batch.draft_info.spec_tokens
+        batch.draft_info.draft_probs = torch.zeros(
+            *spec_tokens.shape, self.model.config.vocab_size, dtype=torch.float32, device=self.device,
+        ).scatter_(-1, spec_tokens.unsqueeze(-1), 1.0)
+        if self.exe_mode == "npugraph_ex":
+            from executor.utils.graph_utils import compile_model_forward
+
+            self.model.warmup_proposal_runtime(self.fused_model.batch_size * self.next_n, warmup_epilogue=True)
+            parallel = self.infer_config.parallel_config
+            self.fused_model.compiled_forward = compile_model_forward(
+                self.fused_model.fused_forward, main_worker.infer_config,
+                cache_namespace=(
+                    f"fused_dspark/tp{parallel.attn_tp_size}_dp{parallel.attn_dp_size}_ep{parallel.moe_ep_size}_"
+                    f"cp{parallel.cp_size}_rank{parallel.global_rank}_b{self.fused_model.batch_size}_n{self.next_n}_"
+                    f"markovtp{self.infer_config.speculative_config.markov_lmhead_tp_size}"
+                    f"_temp{self.infer_config.data_config.temperature}_draft{self.draft_temperature}"
+                    f"_conf{self.confidence_threshold}"
+                ),
+            )
+        self.fused_decode(batch, model_inputs, main_worker, eos_token_ids)
+
+    def _prepare_fused_inputs(self, batch: Batch, model_inputs: Dict, eos_token_ids):
+        """Build fixed-capacity decode inputs and draw per-request noise outside the graph."""
+        state = batch.draft_info
+        batch_size, draft_len = state.spec_tokens.shape
+        vocab_size = self.model.config.vocab_size
+        capacity = self.fused_model.batch_size
+        if batch_size > capacity:
+            raise ValueError(f"Proposal batch {batch_size} exceeds local graph capacity {capacity}")
+
+        def pad(name, tensor, value=0):
+            if tensor is not None and batch_size == capacity:
+                return tensor
+            if name not in self._fused_buffers:
+                shape = (capacity, draft_len, vocab_size) if tensor is None else (capacity, *tensor.shape[1:])
+                dtype = torch.float32 if tensor is None else tensor.dtype
+                self._fused_buffers[name] = torch.full(shape, value, dtype=dtype, device=self.device)
+            buffer = self._fused_buffers[name]
+            if tensor is not None:
+                buffer[:batch_size].copy_(tensor)
+                buffer[batch_size:].fill_(value)
+            return buffer
+
+        if batch.is_dummy:
+            draft_probs = pad("dummy_probs", None)
+            proposal_lens = state.spec_tokens.new_zeros(batch_size)
+        else:
+            if state.draft_probs is None:
+                raise ValueError("Fused verification requires the previous draft probabilities.")
+            draft_probs = pad("draft_probs", state.draft_probs)
+            proposal_lens = self._get_proposal_lens(state, batch_size, draft_len, self.device)
+        sampling_params = self._sampling_tensors(batch, capacity, vocab_size)
+        accept_draw = self.sampler.fill_random_by_request(
+            torch.empty((batch_size, draft_len), dtype=torch.float32, device=self.device), batch, "uniform")
+        replacement_noise = self.sampler.fill_random_by_request(
+            torch.empty((batch_size, vocab_size), dtype=torch.float32, device=self.device), batch, "exponential")
+        self._broadcast_sampling_noise(accept_draw, replacement_noise)
+        verify_inputs = {
+            "draft_tokens": pad("draft_tokens", state.spec_tokens),
+            "draft_probs": draft_probs,
+            "proposal_lens": pad("proposal_lens", proposal_lens),
+            "draws": (pad("accept_draw", accept_draw, 1), pad("replacement_noise", replacement_noise, 1)),
+            "observes_eos": self.speculative_rejection_sampler.observes_eos_mask(batch, capacity, self.device),
+            "eos_token_ids": tuple(sorted(eos_token_ids)),
+        }
+        noise = self._proposal_sample_noise(batch, batch_size, vocab_size)
+        draft_inputs = {
+            "attn_metadata": self.model.prepare_fused_dspark_metadata(model_inputs["forward_metadata"]),
+            "sample_noise": None if noise is None else pad("sample_noise", noise, 1),
+            "cur_topk_list": self.fused_model.decode_topk_list,
+        }
+        active_requests = self.fused_model.request_rows < (0 if batch.is_dummy else batch_size)
+        return model_inputs, verify_inputs, sampling_params, draft_inputs, active_requests
+
+    def fused_decode(self, batch: Batch, model_inputs: Dict, main_worker: ModelWorker,
+                     eos_token_ids, count_for_timing=False):
+        """Execute the combined target/verification/proposal entry, then commit request state."""
+        model_inputs = main_worker.prepare_model_inputs(model_inputs, is_prefill=False)
+        inputs = self._prepare_fused_inputs(batch, model_inputs, eos_token_ids)
+        model_call = getattr(self.fused_model, "compiled_forward", self.fused_model.fused_forward)
+        output, infer_time = main_worker.execute_model_call(model_call, *inputs)
+        actual_batch = batch.draft_info.spec_tokens.shape[0]
+        if actual_batch < self.fused_model.batch_size:
+            output = {name: tensor[:actual_batch] for name, tensor in output.items()}
+
+        state = batch.draft_info
+        state.accepted_num = output["accepted_num"]
+        self._update_verification_metrics(batch, state.accepted_num, output["verified_proposal_lens"], count_for_timing)
+        state.is_prefill = False
+        state.spec_tokens = output["spec_tokens"]
+        state.draft_probs = output["draft_probs"]
+        state.proposal_lens = output["next_proposal_lens"]
+        logprobs = self.sampler.gather_logprobs_for_tokens(batch, output["target_logits"], output["next_tokens"])
+        return output["next_tokens"], output["target_logits"], logprobs, infer_time
 
     def warm_up_prefill(
         self,
@@ -266,16 +368,20 @@ class DSparkWorker(BaseSpeculativeWorker):
                 float(self.infer_config.data_config.temperature)
                 for _ in range(batch_size - len(temperatures))
             ])
-        if all(temperature < SAMPLING_EPS for temperature in temperatures):
+        if all(map(Sampler.is_greedy_temperature, temperatures)):
             return None
-        reference = torch.empty(
+        noise = torch.empty(
             batch_size,
             self.next_n,
             vocab_size,
             dtype=torch.float32,
             device=self.device,
         )
-        noise = self.sampler.random_like_by_request(reference, batch, "exponential")
+        self.sampler.fill_random_by_request(noise, batch, "exponential")
+        self._broadcast_sampling_noise(noise)
+        return noise
+
+    def _broadcast_sampling_noise(self, *tensors: torch.Tensor) -> None:
         if self.infer_config.parallel_config.attn_tp_size > 1:
             comm_manager = self.model_worker.comm_manager
             attn_tp_group = comm_manager.get_group("attn_tp_group")
@@ -283,8 +389,8 @@ class DSparkWorker(BaseSpeculativeWorker):
                 self.infer_config.parallel_config.global_rank
                 - comm_manager.get_rank("attn_tp_group")
             )
-            torch.distributed.broadcast(noise, src=attn_tp_src, group=attn_tp_group)
-        return noise
+            for tensor in tensors:
+                torch.distributed.broadcast(tensor, src=attn_tp_src, group=attn_tp_group)
 
     def _verify_decode_tokens(
         self,
@@ -414,14 +520,7 @@ class DSparkWorker(BaseSpeculativeWorker):
         elif confidence is None:
             proposal_lens = torch.zeros(batch_size, dtype=torch.int64, device=spec_tokens.device)
         else:
-            confidence = confidence.float().reshape(confidence.shape[0], -1)[:, :max_tokens]
-            below_threshold = confidence.sigmoid() < self.confidence_threshold
-            token_indices = torch.arange(max_tokens, dtype=torch.int64, device=confidence.device).unsqueeze(0)
-            proposal_lens = torch.where(
-                below_threshold,
-                token_indices,
-                torch.full_like(token_indices, max_tokens),
-            ).amin(dim=1)
+            proposal_lens = confident_prefix_lengths(confidence, max_tokens, self.confidence_threshold)
 
         # Keep one fixed verification bucket. proposal_lens masks each request's
         # valid prefix, so confidence changes never require a device-to-host

@@ -36,6 +36,7 @@ model_config:
     enable_sparse_grouplist: True
 
 speculative_config:
+  enable_drafter_fused_decode: True
   num_speculative_tokens: 7
   method: "dspark"
   markov_lmhead_tp_size: 8

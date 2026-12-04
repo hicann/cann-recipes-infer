@@ -1,0 +1,124 @@
+# coding=utf-8
+# Copyright (c) 2026 Huawei Technologies Co., Ltd.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+"""Target verification, rejection sampling and DSpark proposal in one decode graph."""
+
+from functools import partial
+
+import torch
+from torch import nn
+
+from executor.core.engine.sampler import Sampler, SpeculativeRejectionSampler, confident_prefix_lengths
+
+
+class DeepseekV41FusedDSparkDecode(nn.Module):
+    def __init__(self, main_model, draft_model, *, rejection_sampler: SpeculativeRejectionSampler, device):
+        super().__init__()
+        self.main_model = main_model
+        self.draft_model = draft_model
+        config = draft_model.infer_config
+        self.batch_size = batch_size = config.scheduler_config.batch_size_per_dp_rank
+        self.next_n = next_n = draft_model.dspark_block_size
+        draft_temperature = config.speculative_config.draft_temperature
+        register_buffer = partial(self.register_buffer, persistent=False)
+        if draft_temperature is not None:
+            draft_temperature = torch.full((batch_size,), draft_temperature, dtype=torch.float32, device=device)
+        register_buffer("draft_temperature", draft_temperature)
+        self.confidence_threshold = config.speculative_config.confidence_threshold
+        self._rejection_sampler = rejection_sampler
+        register_buffer("_fallback_tokens", torch.zeros((batch_size, next_n + 1), dtype=torch.long, device=device))
+        register_buffer("context_offsets", torch.arange(next_n + 1, device=device).view(1, -1))
+        register_buffer("request_rows", torch.arange(batch_size, device=device).view(-1, 1))
+        # All draft queries attend to the same prefix and entire draft block (build_sliding_topk_ids).
+        # Short prefixes end in -1 padding. Once the window fills, only the absolute positions change.
+        window = draft_model.window_size
+        starts = torch.arange(window + 1, dtype=torch.int32, device="cpu").unsqueeze(1)
+        positions = starts + torch.arange(1, self.next_n + 1, dtype=torch.int32, device="cpu")
+        indices = draft_model.build_sliding_topk_ids(positions, window).reshape(window + 1, self.next_n, -1)[:, 0]
+        register_buffer("window_offsets", (indices - starts).to(device))
+        register_buffer("window_lengths", (indices >= 0).sum(dim=1, dtype=torch.int32, keepdim=True).to(device))
+        register_buffer("draft_rows", torch.arange(batch_size * next_n, device=device) // next_n)
+        register_buffer("cu_seqlens_q", torch.arange(batch_size + 1, dtype=torch.int32, device=device) * next_n)
+        register_buffer("seq_used_q", torch.full((batch_size,), next_n, dtype=torch.int32, device=device))
+        register_buffer("seed_column_mask", self.context_offsets[:, :next_n] == 0)
+        register_buffer("noise_token", torch.tensor(draft_model.dspark_noise_token_id, dtype=torch.long, device=device))
+
+    def fused_forward(self, main_inputs, verify_inputs, sampling_params, draft_inputs, active_requests):
+        """Feed the accepted target prefix directly into the next DSpark proposal."""
+        logits, hidden = self.main_model.main_decode(**main_inputs)
+        verify_logits = logits[:self.batch_size, :self.next_n + 1]
+        verification = self._rejection_sampler.sample(
+            batch=None, target_probs=Sampler.logits_to_probs(verify_logits, sampling_params),
+            fallback_tokens=self._fallback_tokens, **verify_inputs,
+        )
+        if self.draft_temperature is not None:
+            sampling_params = {**sampling_params, "temperature": self.draft_temperature}
+        spec_tokens, draft_logits, confidence = self._propose(
+            main_inputs["position_ids"], hidden["auxiliary_hidden_states"], verification, active_requests,
+            draft_inputs, sampling_params,
+        )
+        return {
+            "next_tokens": verification.output_tokens,
+            "accepted_num": verification.accepted_num,
+            "verified_proposal_lens": verification.proposal_lens,
+            "spec_tokens": spec_tokens,
+            "draft_probs": Sampler.logits_to_probs(draft_logits, sampling_params),
+            "next_proposal_lens": confident_prefix_lengths(confidence, self.next_n, self.confidence_threshold),
+            "target_logits": logits,
+        }
+
+    def _propose(self, positions, hidden_states, verification, active_requests, inputs, sampling_params):
+        """Gather each request's seed and mark the context rows committed to its cache."""
+        context_len = self.next_n + 1
+        accepted_num = verification.accepted_num.reshape(-1, 1)
+        main_positions = positions.long().reshape(self.batch_size, context_len)
+        seed_tokens = verification.output_tokens.gather(1, accepted_num)
+        last_context_pos = main_positions.gather(1, accepted_num)
+        valid_context = (self.context_offsets <= accepted_num) & active_requests
+        main_hidden = hidden_states.reshape(self.batch_size, context_len, hidden_states.shape[-1])
+        main_hidden = main_hidden.masked_fill(~valid_context.unsqueeze(-1), 0).contiguous()
+        main_positions = main_positions.masked_fill(~valid_context, 0)
+
+        attn_metadata = dict(inputs["attn_metadata"])
+        self._prepare_draft_metadata(attn_metadata, main_positions, valid_context, last_context_pos, active_requests)
+        return self.draft_model.forward_spec_decode_graph(
+            torch.where(self.seed_column_mask, seed_tokens, self.noise_token), main_hidden,
+            main_next_tokens=seed_tokens, attn_metadata=attn_metadata, sampling_params=sampling_params,
+            sample_noise=inputs["sample_noise"], cur_topk_list=inputs["cur_topk_list"],
+        )
+
+    def _prepare_draft_metadata(self, attn_metadata, main_positions, valid_context,
+                                last_context_pos, active_requests):
+        context_len = self.next_n + 1
+        rows = last_context_pos.clamp(min=0, max=self.draft_model.window_size).reshape(-1)
+        indices = self.window_offsets.index_select(0, rows) + last_context_pos.int()
+        position_ids = torch.cat((main_positions, last_context_pos + self.context_offsets[:, 1:]), dim=1)
+        attn_metadata["seq_used_q"] = self.seq_used_q
+        attn_metadata["position_ids"] = position_ids
+        attn_metadata["kv_len"] = position_ids + 1
+        attn_metadata["start_pos"] = position_ids[:, context_len]
+
+        block_size = self.draft_model.block_size
+        slots = self.draft_model.lookup_slots(attn_metadata["block_table"]["win_kv"], position_ids, block_size)
+        attn_metadata["dspark_pa_inputs"] = {
+            "main_slot_mapping": slots[:, :context_len].masked_fill(~valid_context, -1),
+            "draft_slot_mapping": slots[:, context_len:].masked_fill(~active_requests, -1),
+        }
+
+        attn_metadata["dspark_fused_fa_inputs"] = {
+            "win_sparse_indices": indices.index_select(0, self.draft_rows).unsqueeze(1),
+            "cu_seqlens_q": self.cu_seqlens_q,
+            "win_topk_length": self.window_lengths.index_select(0, rows).index_select(0, self.draft_rows),
+        }

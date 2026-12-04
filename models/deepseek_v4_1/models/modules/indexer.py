@@ -492,21 +492,20 @@ def _mega_full_index_fake(x, qr, qr_scale, weights, cos, sin, latent, k_cache,
 ACL_FORMAT_ND, ACL_FORMAT_FRACTAL_NZ = 2, 29
 MEGA_INDEXER_MIN_CAPACITY, MEGA_INDEXER_MAX_CAPACITY = 512, 16384
 
-# Per-FusedIndexer workspace cache; single-instance decode runs serially on the decode stream.
-_REINDEX_WORKSPACES = {}
+_REINDEX_BACKENDS = weakref.WeakValueDictionary()
 
 
 @torch.library.custom_op("dsv41::mega_reindex", mutates_args=())
 def mega_reindex(
     x: torch.Tensor, weights: List[torch.Tensor], rope: torch.Tensor, keys: torch.Tensor,
     table: torch.Tensor, candidates: torch.Tensor, lengths: torch.Tensor, cu_q: torch.Tensor,
-    used_q: torch.Tensor, used_k: torch.Tensor, eps: float, layer_idx: int, instance_id: int,
+    used_q: torch.Tensor, used_k: torch.Tensor, eps: float, layer_idx: int,
 ) -> torch.Tensor:
     from ops.mega_reindex import FrontWorkspace, MegaReindexTailWorkspace, mega_reindex
     batch = used_q.numel()
     capacity = table.shape[1] * keys.shape[1] * 8
-    workspaces = _REINDEX_WORKSPACES.setdefault(instance_id, {})
-    signature = (x.device, layer_idx, x.shape[0], batch, capacity, eps)
+    workspaces = _REINDEX_BACKENDS[layer_idx, x.device].workspaces
+    signature = (x.shape[0], batch, capacity, eps)
     if signature not in workspaces:
         if torch.npu.is_current_stream_capturing():
             raise RuntimeError("Mega Reindex requires an uncaptured warmup for this shape")
@@ -523,7 +522,7 @@ def mega_reindex(
 
 @mega_reindex.register_fake
 def _mega_reindex_fake(x, weights, rope, keys, table, candidates, lengths,
-                       cu_q, used_q, used_k, eps, layer_idx, instance_id):
+                       cu_q, used_q, used_k, eps, layer_idx):
     return x.new_empty((x.shape[0], 512), dtype=torch.int32)
 
 
@@ -578,7 +577,8 @@ class FusedIndexer:
             wqa_scale = attention.wq_a.weight_scale.detach().view(torch.uint8).contiguous()
             norm = attention.q_norm.weight.detach().to(torch.bfloat16).contiguous()
             self.weights = [wqa, wqa_scale, ww, norm, wqb, wqb_scale]
-            weakref.finalize(self, _REINDEX_WORKSPACES.pop, id(self), None)
+            self.workspaces = {}
+            _REINDEX_BACKENDS[self.indexer.layer_idx, wqa.device] = self
 
     @staticmethod
     def _to_out_major_nz_weight(layer, out_features, in_features):
@@ -653,7 +653,7 @@ class FusedIndexer:
             self.pad_queries(metadata["li_candidate_lengths"], batch, seq, padded_seq),
             metadata["reindex_cu_seqlens_q"], metadata["seq_used_q"].to(torch.int32),
             metadata["actual_seq_k"].to(torch.int32),
-            self.indexer.eps, self.indexer.layer_idx, id(self))
+            self.indexer.eps, self.indexer.layer_idx)
         return indices.contiguous().view(batch, padded_seq, -1)[:, :seq].contiguous().view(x.shape[0], -1)
 
     @staticmethod

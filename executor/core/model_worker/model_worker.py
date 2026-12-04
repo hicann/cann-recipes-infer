@@ -418,8 +418,8 @@ class ModelWorker:
         """Execute a callable and return its output and device-complete duration."""
         return model_call(*args, **kwargs)
 
-    def inference(self, model_inputs: Dict, is_prefill: bool, is_mtp: bool = False) -> Tuple[torch.Tensor, float]:
-        """Execute model inference and log timing information."""
+    def prepare_model_inputs(self, model_inputs: Dict, is_prefill: bool, is_mtp: bool = False) -> Dict:
+        """Prepare model-specific inputs before entering a compiled forward."""
         # Generate expert indices for force EPLB if enabled
         if self.force_eplb:
             input_ids = model_inputs["input_ids"]
@@ -441,6 +441,11 @@ class ModelWorker:
                 is_prefill=is_prefill,
                 is_mtp=is_mtp,
             )
+        return model_inputs
+
+    def inference(self, model_inputs: Dict, is_prefill: bool, is_mtp: bool = False) -> Tuple[torch.Tensor, float]:
+        """Execute model inference and log timing information."""
+        model_inputs = self.prepare_model_inputs(model_inputs, is_prefill, is_mtp)
 
         def model_call():
             if self.exe_mode in ["ge_graph", "npugraph_ex"] and not is_prefill:

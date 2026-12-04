@@ -290,6 +290,7 @@ class SpeculativeConfig:
     the proposal distribution independently from each request's target
     temperature; ``None`` preserves the target temperature. An empty
     ``draft_model_path`` reuses ``model_config.model_path``.
+    ``enable_drafter_fused_decode`` runs target verification and the next DSpark proposal in one decode call.
     """
 
     num_speculative_tokens: int = 0
@@ -298,6 +299,7 @@ class SpeculativeConfig:
     confidence_threshold: float = 0.0
     draft_temperature: float | None = None
     markov_lmhead_tp_size: int = 1
+    enable_drafter_fused_decode: bool = False
 
     @property
     def enabled(self) -> bool:
@@ -327,6 +329,7 @@ class SpeculativeConfig:
             markov_lmhead_tp_size=int(
                 speculative_config_dict.get("markov_lmhead_tp_size", 1)
             ),
+            enable_drafter_fused_decode=speculative_config_dict.get("enable_drafter_fused_decode", False),
         )
         config.validate()
         return config
@@ -343,6 +346,8 @@ class SpeculativeConfig:
 
     def validate(self):
         """Validate speculative options for factories and enclosing configurations."""
+        if not isinstance(self.enable_drafter_fused_decode, bool):
+            raise TypeError("speculative_config.enable_drafter_fused_decode must be a bool.")
         if self.num_speculative_tokens < 0:
             raise ValueError(
                 "speculative_config.num_speculative_tokens must be non-negative, "
@@ -615,6 +620,14 @@ class InferenceConfig:
         else:
             self.speculative_config.validate()
         self.model_config.next_n = self.speculative_config.num_speculative_tokens
+        if self.speculative_config.enable_drafter_fused_decode:
+            model = self.model_config
+            if model.model_name != "deepseek_v4_1" or not self.speculative_config.uses_method("dspark"):
+                raise ValueError("Fused decode requires deepseek_v4_1, method=dspark and num_speculative_tokens > 0.")
+            if model.exe_mode not in ("eager", "npugraph_ex"):
+                raise ValueError("Fused DSpark decode requires eager or npugraph_ex.")
+            if self.disagg_config.disaggregation_mode in ("PREFILL", "DECODE") or model.custom_params.get("enable_afd"):
+                raise ValueError("Fused DSpark decode does not support PD or attention/FFN disaggregation.")
 
     @classmethod
     def from_dict(

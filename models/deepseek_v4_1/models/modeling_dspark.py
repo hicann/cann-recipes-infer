@@ -849,6 +849,22 @@ class DeepseekV41DSparkProposalModel(DeepseekV41ForCausalLM):
     def forward_spec_decode_graph(self, input_ids: torch.LongTensor, main_hidden: torch.Tensor, **kwargs):
         return self._forward_spec_decode_impl(input_ids, main_hidden, kwargs)
 
+    def create_fused_dspark_decode(self, main_model, **kwargs):
+        from .modeling_fused_dspark import DeepseekV41FusedDSparkDecode
+
+        return DeepseekV41FusedDSparkDecode(main_model, self, **kwargs)
+
+    def prepare_fused_dspark_metadata(self, forward_metadata) -> Dict:
+        """Pass only cache tables and execution resources to the fused decode graph."""
+        return {
+            "is_prefill": False,
+            "block_table": {"win_kv": forward_metadata.block_table["win_kv"]},
+            "metadata_event": self.metadata_event,
+            "metadata_stream": self.attention_data.metadata_stream,
+            "shared_expert_stream": self.attention_data.shared_expert_stream,
+            "moe_events": self.attention_data.moe_events,
+        }
+
     def prepare_proposal_inputs(self, proposal_inputs: Dict, context_inputs: Dict) -> Dict:
         """Convert worker tensors to V4 execution inputs outside timing and graphs.
 
@@ -1104,13 +1120,14 @@ class DeepseekV41DSparkProposalModel(DeepseekV41ForCausalLM):
         positions = positions.to(device=block_table.device, dtype=torch.long)
         valid = positions >= 0
         safe_positions = torch.where(valid, positions, torch.zeros_like(positions))
-        block_indices = safe_positions // block_size
-        rows = torch.arange(
-            positions.shape[0], device=positions.device, dtype=torch.long,
-        ).unsqueeze(1).expand_as(positions)
-        block_ids = block_table.to(torch.long)[rows, block_indices]
-        slots = block_ids * block_size + safe_positions.remainder(block_size)
-        return torch.where(valid, slots, slots.new_full(slots.shape, -1)).to(torch.int32)
+        slots = DeepseekV41DSparkProposalModel.lookup_slots(block_table, safe_positions, block_size)
+        return slots.masked_fill(~valid, -1).to(torch.int32)
+
+    @staticmethod
+    def lookup_slots(block_table, positions, block_size):
+        pages = positions // block_size
+        block_ids = block_table.long().gather(1, pages)
+        return torch.add(positions, block_ids - pages, alpha=block_size)
 
     def _prefill_proposal_cache(self, main_hidden, target_hidden_positions, attn_metadata):
         """Project and write the prepared prompt context to each stage's PA cache."""
@@ -1356,20 +1373,23 @@ class DeepseekV41DSparkProposalModel(DeepseekV41ForCausalLM):
         self._validate_dspark_loaded_weights(loaded_params)
         return loaded_params
 
+    def warmup_proposal_runtime(self, tokens: int, *, warmup_epilogue: bool):
+        """Prepare draft attention for this token count and each stage's bound KV cache."""
+        if not (self.model.use_attn_prologue or (warmup_epilogue and self.model.use_attn_epilogue)):
+            return
+        for stage, layer in enumerate(self.model.layers):
+            attention = layer.attn
+            if attention.attn_prologue_backend is not None:
+                attention.attn_prologue_backend.warmup(tokens, self.model.kv_cache[stage].win_kv)
+            if warmup_epilogue and self.enable_npugraph_ex and attention.attn_epilogue_backend is not None:
+                attention.attn_epilogue_backend.warmup(tokens)
+
     def propose(self, model_inputs):
         """Run worker-prepared proposal inputs through eager or compiled execution."""
         is_prefill = model_inputs.get("is_prefill", False)
         if not is_prefill and self.compiled_forward_spec_decode is not None:
             is_warm_up = getattr(get_forward_metadata(), "is_warm_up", False)
-            # Prologue warmup short-circuits for cached (tokens, cache) keys and compiles on new draft shapes.
-            if self.model.use_attn_prologue or (is_warm_up and self.model.use_attn_epilogue):
-                tokens = model_inputs["input_ids"].numel()
-                for stage, layer in enumerate(self.model.layers):
-                    attention = layer.attn
-                    if attention.attn_prologue_backend is not None:
-                        attention.attn_prologue_backend.warmup(tokens, self.model.kv_cache[stage].win_kv)
-                    if is_warm_up and self.enable_npugraph_ex and attention.attn_epilogue_backend is not None:
-                        attention.attn_epilogue_backend.warmup(tokens)
+            self.warmup_proposal_runtime(model_inputs["input_ids"].numel(), warmup_epilogue=is_warm_up)
             compile_context = (
                 torch.compiler.set_stance(skip_guard_eval_unsafe=True)
                 if self.enable_npugraph_ex and self.enable_cache_compile and not is_warm_up

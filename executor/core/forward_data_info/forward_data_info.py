@@ -518,14 +518,12 @@ class Batch:
                 if count_for_timing and request.valid_output_len is None:
                     request.timed_infer_time.append(infer_time)
                     if is_speculative_decode and accepted_count is not None:
-                        request.timed_decode_output_tokens += len(request_next_tokens)
+                        past_eos = 0
+                        if request.eos_output_len is not None and not request.sampling_params.ignore_eos:
+                            past_eos = len(request.output_id_list) - request.eos_output_len
+                        request.timed_decode_output_tokens += max(0, len(request_next_tokens) - past_eos)
                         request.timed_spec_num_forward_ct += 1
                         request.timed_spec_num_accepted_tokens += accepted_count
-                        proposal_lens = getattr(state, "proposal_lens", None)
-                        if proposal_lens is not None:
-                            request.timed_spec_num_draft_tokens += int(proposal_lens.item())
-                        elif getattr(state, "spec_tokens", None) is not None:
-                            request.timed_spec_num_draft_tokens += state.spec_tokens.shape[-1]
 
         return next_tokens_by_request
 

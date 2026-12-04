@@ -84,6 +84,9 @@ class ExecutionEngine:
         if self.is_online:
             # no chunk so max_prefill_tokens is the max len of kv
             self.max_total_len = self.infer_config.scheduler_config.max_prefill_tokens + self.max_new_tokens
+            if speculative_config.uses_method("dspark"):
+                # The final decode step still verifies K tokens and writes the next K draft positions.
+                self.max_total_len += 2 * self.next_n
         else:
             # Reserve extra KV cache for offline speculative decoding.
             self.max_total_len = self.input_truncated_len + self.max_new_tokens * (self.next_n + 1) + self.next_n
@@ -95,6 +98,7 @@ class ExecutionEngine:
         self.global_rank = self.infer_config.parallel_config.global_rank
         self.world_size = self.infer_config.parallel_config.world_size
         custom_params = self.infer_config.model_config.custom_params
+        self.enable_fused_decode = speculative_config.enable_drafter_fused_decode
         self.enable_afd = custom_params.get("enable_afd", False)
         self.is_afd_ffn_rank = self.enable_afd and self.global_rank < self.world_size // 2
         self._init_device()
@@ -854,7 +858,7 @@ class ExecutionEngine:
                 dtype=torch.long,
                 device=self.device,
             )
-            if self.exe_mode in ["ge_graph", "npugraph_ex"]:
+            if self.exe_mode in ["ge_graph", "npugraph_ex"] and not self.enable_fused_decode:
                 logger.info("Warm-up: triggering graph compilation...")
                 compile_q_len = (
                     decode_q_len
@@ -881,11 +885,14 @@ class ExecutionEngine:
                     batch=warmup_batch,
                 )
 
-            output, _ = self.main_worker.inference(model_inputs, is_prefill=False)
-
-            if worker:
-                logger.info("Warm-up [draft]: executing draft model decode step...")
-                worker.warm_up_decode(model_inputs, output)
+            if self.enable_fused_decode:
+                logger.info("Warm-up [%s]: executing fused decode...", worker.method)
+                worker.warm_up_fused_decode(warmup_batch, model_inputs, self.main_worker, self.eos_token_ids)
+            else:
+                output, _ = self.main_worker.inference(model_inputs, is_prefill=False)
+                if worker:
+                    logger.info("Warm-up [draft]: executing draft model decode step...")
+                    worker.warm_up_decode(model_inputs, output)
 
         set_forward_metadata(is_warm_up=False)
         logger.info("Warm-up completed successfully.")
@@ -934,6 +941,8 @@ class ExecutionEngine:
                 - "inference_time": This batch's single-forward latency in seconds.
                   It is the mean over measurement repeats (``prefill_rounds``);
                   those repeats are not real production cost, so they are not summed.
+                - "inference_time_main": Per-round target times for unfused steps.
+                - "inference_time_fused": Combined target, verification and proposal time for fused decode.
         """
         batch.build_tensors_from_requests()
         if self.is_afd_ffn_rank:
@@ -963,6 +972,16 @@ class ExecutionEngine:
             )
             if visual_embeddings is not None:
                 model_inputs["visual_embeddings"] = visual_embeddings
+
+        if self.enable_fused_decode and not batch.is_prefill:
+            next_tokens, logits, logprobs, elapsed = self.draft_worker.fused_decode(
+                batch, model_inputs, self.main_worker, self.eos_token_ids, count_for_timing=count_for_timing,
+            )
+            if logprobs is not None and self.infer_config.parallel_config.attn_tp_size > 1:
+                src = self.global_rank - self.comm_manager.get_rank("attn_tp_group")
+                self._broadcast_logprobs(logprobs, src, self.comm_manager.get_group("attn_tp_group"))
+            return self._finish_batch(batch, next_tokens, logits, logprobs, [elapsed],
+                                      [], count_for_timing, inference_time_fused=elapsed)
 
         main_infer_times: list[float] = []
         output = None
@@ -1011,6 +1030,7 @@ class ExecutionEngine:
                 selected_logits,
                 logits,
                 eos_token_ids=self.eos_token_ids,
+                count_for_timing=count_for_timing,
             )
         else:
             next_tokens, logprobs_tensors = self.sampler.sample_and_gather_logprobs(
@@ -1028,13 +1048,7 @@ class ExecutionEngine:
             torch.distributed.broadcast(next_tokens, src=attn_tp_src, group=attn_tp_group)
             if worker:
                 torch.distributed.broadcast(accepted_num, src=attn_tp_src, group=attn_tp_group)
-            if logprobs_tensors is not None:
-                for logprobs_tensor in (
-                    logprobs_tensors.logprob_token_ids,
-                    logprobs_tensors.logprobs_tensors,
-                    logprobs_tensors.selected_token_ranks,
-                ):
-                    torch.distributed.broadcast(logprobs_tensor, src=attn_tp_src, group=attn_tp_group)
+            self._broadcast_logprobs(logprobs_tensors, attn_tp_src, attn_tp_group)
 
         if worker:
             draft_next_tokens = self._prepare_draft_next_tokens(
@@ -1077,6 +1091,19 @@ class ExecutionEngine:
             for main_time, draft_time in zip(main_infer_times, draft_total_times)
         ]
 
+        return self._finish_batch(batch, next_tokens, selected_logits, logprobs_tensors,
+                                  round_infer_times, infer_times_draft, count_for_timing,
+                                  inference_time_main=main_infer_times)
+
+    @staticmethod
+    def _broadcast_logprobs(logprobs, src, group):
+        if logprobs is not None:
+            for tensor in (logprobs.logprob_token_ids, logprobs.logprobs_tensors, logprobs.selected_token_ranks):
+                torch.distributed.broadcast(tensor, src=src, group=group)
+
+    def _finish_batch(self, batch, next_tokens, selected_logits, logprobs_tensors,
+                      round_infer_times, infer_times_draft, count_for_timing, *,
+                      inference_time_main: list[float] | None = None, inference_time_fused: float | None = None):
         self.profiler.step()
 
         # Trim padded results to actual request count for request tracking
@@ -1105,10 +1132,13 @@ class ExecutionEngine:
             "next_tokens": next_tokens_by_request,
             "logits": selected_logits,
             "inference_time": infer_time_per_forward,
-            "inference_time_main": main_infer_times,
             "inference_times_draft": infer_times_draft,
             "inference_times_mtp": infer_times_draft,
         }
+        if inference_time_main is not None:
+            result["inference_time_main"] = inference_time_main
+        if inference_time_fused is not None:
+            result["inference_time_fused"] = inference_time_fused
         if batch.is_prefill and not batch.is_dummy:
             result["prefill_infer_times"] = round_infer_times
         return result

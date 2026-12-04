@@ -15,6 +15,7 @@
 
 """Token sampling, logprob gathering, and speculative rejection sampling."""
 
+from ctypes import c_float
 from dataclasses import dataclass
 
 import torch
@@ -22,8 +23,17 @@ import torch
 from executor.utils.forward_metadata import get_forward_metadata
 from ..forward_data_info import Batch, LogprobsTensors, SamplingMetadata
 
-_SAMPLING_EPS = 1e-5
+_SAMPLING_EPS = c_float(1e-5).value
 _REJECTION_PROB_EPS = 1e-8
+
+
+def confident_prefix_lengths(confidence: torch.Tensor, width: int, threshold: float) -> torch.Tensor:
+    """Find the first draft position below threshold, or the full verification width."""
+    if width == 0 or confidence.shape[0] == 0 or threshold <= 0:
+        return confidence.new_full((confidence.shape[0],), width, dtype=torch.long)
+    scores = confidence.float().reshape(confidence.shape[0], -1)[:, :width]
+    columns = torch.arange(width, device=confidence.device)
+    return torch.where(scores.sigmoid() < threshold, columns, width).amin(dim=1)
 
 
 class Sampler:
@@ -147,6 +157,11 @@ class Sampler:
             logprobs=logprobs_flag,
             generators=generators
         )
+
+    @staticmethod
+    def is_greedy_temperature(temperature: float) -> bool:
+        """Match the FP32 tensor comparison used by request sampling."""
+        return c_float(temperature).value < _SAMPLING_EPS
 
     def build_sampling_tensors(
         self,
@@ -272,12 +287,14 @@ class Sampler:
         distribution: str,
     ) -> torch.Tensor:
         """Draw request-local noise without coupling RNG state to graph execution."""
+        return self.fill_random_by_request(torch.empty_like(reference), batch, distribution)
+
+    def fill_random_by_request(self, random_values, batch: Batch, distribution: str):
         if distribution not in {"exponential", "uniform"}:
             raise ValueError(f"Unsupported random distribution: {distribution}.")
-        random_values = torch.empty_like(reference)
-        generators = self.request_generators(batch, reference.shape[0])
+        generators = self.request_generators(batch, random_values.shape[0])
         random_op = random_values.exponential_ if distribution == "exponential" else random_values.uniform_
-        if len(generators) != reference.shape[0]:
+        if len(generators) != random_values.shape[0]:
             random_op()
         for row_idx, generator in generators.items():
             row_op = random_values[row_idx].exponential_ \
@@ -449,12 +466,21 @@ class SpeculativeRejectionSampler:
         return residual / residual_mass.clamp_min(_REJECTION_PROB_EPS)
 
     @staticmethod
+    def observes_eos_mask(batch, batch_size, device):
+        if not batch.requests:
+            return torch.ones((batch_size, 1), dtype=torch.bool, device=device)
+        flags = [not req.sampling_params.ignore_eos for req in batch.requests[:batch_size]]
+        flags.extend([False] * (batch_size - len(flags)))
+        return torch.tensor(flags, dtype=torch.bool, device=device).unsqueeze(1)
+
+    @staticmethod
     def _truncate_accepted_at_eos(
-        batch: Batch,
+        batch: Batch | None,
         draft_tokens: torch.Tensor,
         accepted_num: torch.Tensor,
         proposal_lens: torch.Tensor,
         eos_token_ids,
+        observes_eos=None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Cap accepted and verified proposal lengths at the first accepted EOS."""
         if not eos_token_ids or draft_tokens.shape[1] == 0:
@@ -468,20 +494,11 @@ class SpeculativeRejectionSampler:
         for eos_token_id in eos_token_ids:
             eos_mask |= draft_tokens == eos_token_id
 
-        batch_size = draft_tokens.shape[0]
-        if batch.requests:
-            observes_eos_values = [
-                not request.sampling_params.ignore_eos
-                for request in batch.requests[:batch_size]
-            ]
-            observes_eos_values.extend(
-                [False] * (batch_size - len(observes_eos_values))
+        if observes_eos is None and batch is not None and batch.requests:
+            observes_eos = SpeculativeRejectionSampler.observes_eos_mask(
+                batch, draft_tokens.shape[0], draft_tokens.device,
             )
-            observes_eos = torch.tensor(
-                observes_eos_values,
-                dtype=torch.bool,
-                device=draft_tokens.device,
-            ).unsqueeze(1)
+        if observes_eos is not None:
             eos_mask &= observes_eos
 
         accepted_eos = eos_mask & accepted_mask
@@ -533,13 +550,15 @@ class SpeculativeRejectionSampler:
     def sample(
         self,
         *,
-        batch: Batch,
+        batch: Batch | None,
         draft_tokens: torch.Tensor,
         draft_probs: torch.Tensor,
         target_probs: torch.Tensor,
         fallback_tokens: torch.Tensor,
         proposal_lens: torch.Tensor,
         eos_token_ids=None,
+        draws: tuple[torch.Tensor, torch.Tensor] | None = None,
+        observes_eos: torch.Tensor | None = None,
     ) -> RejectionSamplingResult:
         """Accept a proposal prefix and sample its rejection or bonus position.
 
@@ -561,6 +580,8 @@ class SpeculativeRejectionSampler:
             device=draft_tokens.device,
             dtype=torch.int64,
         ).reshape(-1).clamp(min=0, max=draft_len)
+        if not batch_size:
+            return RejectionSamplingResult(proposal_lens.clone(), fallback_tokens.clone(), proposal_lens)
         target_probs = target_probs[:, :draft_len + 1, :]
         selected_target_probs = target_probs[:, :draft_len, :].gather(
             dim=-1,
@@ -574,7 +595,9 @@ class SpeculativeRejectionSampler:
 
         token_indices = torch.arange(draft_len, device=draft_tokens.device).unsqueeze(0)
         valid_mask = token_indices < proposal_lens.unsqueeze(1)
-        accept_draw = self._sampler.random_like_by_request(accept_prob, batch, "uniform")
+        accept_draw = draws[0] if draws is not None else self._sampler.random_like_by_request(
+            accept_prob, batch, "uniform"
+        )
         accept_mask = ((accept_draw < accept_prob) & valid_mask).to(torch.int64)
         accepted_num = accept_mask.cumprod(dim=1).sum(dim=1).to(torch.int64)
         accepted_num, proposal_lens = self._truncate_accepted_at_eos(
@@ -583,6 +606,7 @@ class SpeculativeRejectionSampler:
             accepted_num,
             proposal_lens,
             eos_token_ids,
+            observes_eos,
         )
 
         output_tokens = fallback_tokens.clone()
@@ -603,8 +627,11 @@ class SpeculativeRejectionSampler:
             self._residual_probs(rejected_target_probs, rejected_draft_probs),
             bonus_target_probs,
         )
-        generators = self._sampler.request_generators(batch, batch_size)
-        replacement = self._sampler.random_sample(replacement_probs, generators)
+        if draws is None:
+            generators = self._sampler.request_generators(batch, batch_size)
+            replacement = self._sampler.random_sample(replacement_probs, generators)
+        else:
+            replacement = (replacement_probs / draws[1]).argmax(dim=-1)
         output_tokens.scatter_(1, accepted_num.unsqueeze(1), replacement.unsqueeze(1))
         return RejectionSamplingResult(
             accepted_num=accepted_num,

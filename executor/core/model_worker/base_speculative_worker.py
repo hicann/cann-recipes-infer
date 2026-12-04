@@ -157,6 +157,7 @@ class BaseSpeculativeWorker(ABC):
         selected_logits: torch.Tensor,
         target_logits: torch.Tensor,
         eos_token_ids=None,
+        count_for_timing: bool = False,
     ):
         """Verify draft tokens and return the tokens committed by the target."""
         next_tokens, logprobs_tensors = self.prepare_target_tokens(
@@ -170,7 +171,7 @@ class BaseSpeculativeWorker(ABC):
             target_logits,
             eos_token_ids,
         )
-        self._update_verification_metrics(batch, accepted_num, proposal_lens)
+        self._update_verification_metrics(batch, accepted_num, proposal_lens, count_for_timing)
         if logprobs_tensors is None:
             logprobs_tensors = sampler.gather_logprobs_for_tokens(
                 batch,
@@ -180,7 +181,7 @@ class BaseSpeculativeWorker(ABC):
         return accepted_num, next_tokens, logprobs_tensors
 
     @staticmethod
-    def _update_verification_metrics(batch, accepted_num, proposal_lens) -> None:
+    def _update_verification_metrics(batch, accepted_num, proposal_lens, count_for_timing=False) -> None:
         """Record metrics before the next proposal replaces the verified state."""
         if batch.is_prefill or accepted_num is None:
             return
@@ -194,9 +195,12 @@ class BaseSpeculativeWorker(ABC):
                 continue
             request.spec_num_forward_ct += 1
             request.spec_num_accepted_tokens += int(accepted_num[row_idx].item())
-            request.spec_num_draft_tokens += int(
+            verified = int(
                 proposal_lens[row_idx].item() if proposal_lens is not None else default_proposal_len
             )
+            request.spec_num_draft_tokens += verified
+            if count_for_timing:
+                request.timed_spec_num_draft_tokens += verified
 
     @abstractmethod
     def warm_up_prefill(

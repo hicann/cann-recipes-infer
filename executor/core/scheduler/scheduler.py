@@ -580,6 +580,9 @@ class Scheduler:
 
         if not running:
             return None
+        lookahead = max(engine.next_n - 1, 0)
+        if engine.next_n and engine.infer_config.speculative_config.uses_method("dspark"):
+            lookahead = engine.next_n
         selected: List[Request] = []
         for req in running:
             # Offline mode requires that all requests in the running list are used for inference.
@@ -587,7 +590,7 @@ class Scheduler:
             if engine.kvcache_manager and not engine.kvcache_manager.allocate_slots(
                 req.request_id, computed_tokens=req.computed_len + 1,
                 num_new_tokens=1 + engine.next_n,
-                lookahead_tokens=max(engine.next_n - 1, 0),
+                lookahead_tokens=lookahead,
                 manager_keys=manager_keys,
             ):
                 continue
@@ -747,8 +750,12 @@ class Scheduler:
 
     # ── Per-step status logging. ──
     def _log_step(self, engine: ExecutionEngine, batch: Batch, output: dict) -> None:
-        """Emit main-model and speculative-model timing per forward step."""
+        """Log inference time for the current step."""
         stage = "prefill" if batch.is_prefill else "decode"
+        fused_time = output.get("inference_time_fused")
+        if fused_time is not None:
+            logger.info(f"[Fused decode] Inference time ({stage}): {fused_time * 1000:.2f} ms")
+            return
         main_times = output.get("inference_time_main", [])
         if not isinstance(main_times, (list, tuple)):
             main_times = [main_times]

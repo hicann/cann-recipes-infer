@@ -181,6 +181,10 @@ scheduler_config:
 | `megamoe` | `native` / `ascendc` / `prefill_ascendc` / `decode_ascendc` / `deepgemm` | MoE EP 默认 `ascendc`，其他默认 `native` | `ascendc` 开启 Prefill 和 Decode（不支持 MoE TP），`native` 关闭，`prefill_ascendc` 和 `decode_ascendc` 仅开启对应阶段，`deepgemm` 仅用于主模型 Prefill，主模型 Decode 和 DSpark 均走原生 EP 的 MC2 dispatch/combine，执行模式沿用 `exe_mode`。 |
 | `engram` | `native` / `tilelang` | `native` | TileLang 实现仅在 prefill 阶段生效，decode 仍走 native 路径。 |
 
+**DSpark 合图解码。** 8 卡多模态 TP、8EP 和 8EP/8CP 示例均设置 `speculative_config.enable_drafter_fused_decode: True`。该开关仅适用于 `deepseek_v4_1`、`method: dspark`、`num_speculative_tokens > 0`，不支持 P/D 分离或 Attention/FFN 分离（AFD）。支持 `eager` 和 `npugraph_ex`，其中 `npugraph_ex` 将主模型验证、拒绝采样和下一轮草稿生成编译为一张图。
+
+将该开关设为 `False` 可保留 DSpark 并分别执行主模型和草稿模型。开启时，每步 Decode 日志中的 `[Fused decode]` 记录合计耗时；关闭时分别打印 `[Main]` 和 `[DsparkK]`（K 为草稿长度）。比较端到端性能时，请使用相同请求、采样参数和预热条件。
+
 ### 拉起多卡推理
 以下命令在仓库根目录执行。统一入口脚本位于 `executor/scripts/infer.sh`，通过以下参数控制启动：
 
