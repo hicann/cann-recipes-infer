@@ -16,12 +16,12 @@ model_config:
     unsafe_skip_npugraph_capture_validation: True
     low_latency_tp: True
     kernel_config:
-      mega_mlav2: native
-      mega_mla: ascendc
+      mega_mlav2: ascendc
+      mega_mla: native
       indexer_prolog_qw: ascendc
       attn_prologue: ascendc
       attn_epilogue: ascendc
-      # Mega kernels (native/ascendc): Ascend 950 (32 AIC), CP=1, page=128, capacity 512-16384.
+      # Mega kernels (native/ascendc)
       mega_compressor: ascendc
       mega_full_index: ascendc
       mega_reindex: ascendc
@@ -37,7 +37,7 @@ model_config:
 
 speculative_config:
   enable_drafter_fused_decode: True
-  num_speculative_tokens: 7
+  num_speculative_tokens: 5
   method: "dspark"
   markov_lmhead_tp_size: 8
   draft_model_path: ""

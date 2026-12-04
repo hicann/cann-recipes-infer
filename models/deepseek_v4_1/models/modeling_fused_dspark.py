@@ -33,8 +33,9 @@ class DeepseekV41FusedDSparkDecode(nn.Module):
         self.next_n = next_n = draft_model.dspark_block_size
         draft_temperature = config.speculative_config.draft_temperature
         register_buffer = partial(self.register_buffer, persistent=False)
+        self.fixed_draft_greedy = draft_temperature is not None and Sampler.is_greedy_temperature(draft_temperature)
         if draft_temperature is not None:
-            draft_temperature = torch.full((batch_size,), draft_temperature, dtype=torch.float32, device=device)
+            draft_temperature = torch.tensor([draft_temperature], dtype=torch.float32, device=device)
         register_buffer("draft_temperature", draft_temperature)
         self.confidence_threshold = config.speculative_config.confidence_threshold
         self._rejection_sampler = rejection_sampler
@@ -64,8 +65,11 @@ class DeepseekV41FusedDSparkDecode(nn.Module):
             fallback_tokens=self._fallback_tokens, **verify_inputs,
         )
         if self.draft_temperature is not None:
-            sampling_params = {**sampling_params, "temperature": self.draft_temperature}
-        spec_tokens, draft_logits, confidence = self._propose(
+            sampling_params = {
+                **sampling_params, "temperature": self.draft_temperature,
+                "all_greedy": self.fixed_draft_greedy, "all_random": not self.fixed_draft_greedy,
+            }
+        proposal = self._propose(
             main_inputs["position_ids"], hidden["auxiliary_hidden_states"], verification, active_requests,
             draft_inputs, sampling_params,
         )
@@ -73,9 +77,11 @@ class DeepseekV41FusedDSparkDecode(nn.Module):
             "next_tokens": verification.output_tokens,
             "accepted_num": verification.accepted_num,
             "verified_proposal_lens": verification.proposal_lens,
-            "spec_tokens": spec_tokens,
-            "draft_probs": Sampler.logits_to_probs(draft_logits, sampling_params),
-            "next_proposal_lens": confident_prefix_lengths(confidence, self.next_n, self.confidence_threshold),
+            "spec_tokens": proposal["spec_tokens"],
+            "draft_probs": proposal["draft_probs"],
+            "next_proposal_lens": confident_prefix_lengths(
+                proposal["confidence"], self.next_n, self.confidence_threshold,
+            ),
             "target_logits": logits,
         }
 

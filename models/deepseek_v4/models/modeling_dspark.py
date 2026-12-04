@@ -24,7 +24,6 @@ and the target model verifies that block before the next proposal step.
 
 import json
 import os
-from contextlib import nullcontext
 from typing import Dict, Iterable, NamedTuple, Optional, Set, Tuple
 
 import torch
@@ -38,7 +37,6 @@ from transformers.utils import logging
 from executor.core.config import CommManager, InferenceConfig, PlatformVersion
 from executor.core.engine.sampler import Sampler
 from executor.core.kv_cache.cache_info import CacheEntry, LayerCacheInfo, ModelCacheInfo
-from executor.utils.forward_metadata import get_forward_metadata
 from executor.utils.stream_utils import npu_stream_switch, record_event, record_stream, wait_event
 from executor.model_loader.weight_utils import default_weight_loader
 from module.fuse_moe_gmm import FusedMoEGMM
@@ -1371,14 +1369,7 @@ class DeepseekV4DSparkProposalModel(DeepseekV3ForCausalLM):
         is_prefill = model_inputs.get("is_prefill", False)
         with torch.no_grad():
             if not is_prefill and self.compiled_forward_spec_decode is not None:
-                is_warm_up = getattr(get_forward_metadata(), "is_warm_up", False)
-                compile_context = (
-                    torch.compiler.set_stance(skip_guard_eval_unsafe=True)
-                    if self.enable_npugraph_ex and self.enable_cache_compile and not is_warm_up
-                    else nullcontext()
-                )
-                with compile_context:
-                    spec_tokens, logits, confidence = self.compiled_forward_spec_decode(**model_inputs)
+                spec_tokens, logits, confidence = self.compiled_forward_spec_decode(**model_inputs)
                 return {
                     "spec_tokens": spec_tokens,
                     "logits": logits,

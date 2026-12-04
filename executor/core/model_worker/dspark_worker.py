@@ -222,7 +222,9 @@ class DSparkWorker(BaseSpeculativeWorker):
             torch.empty((batch_size, draft_len), dtype=torch.float32, device=self.device), batch, "uniform")
         replacement_noise = self.sampler.fill_random_by_request(
             torch.empty((batch_size, vocab_size), dtype=torch.float32, device=self.device), batch, "exponential")
-        self._broadcast_sampling_noise(accept_draw, replacement_noise)
+        # Advance request RNGs even when greedy verification can skip the broadcasts.
+        if not sampling_params["all_greedy"]:
+            self._broadcast_sampling_noise(accept_draw, replacement_noise)
         verify_inputs = {
             "draft_tokens": pad("draft_tokens", state.spec_tokens),
             "draft_probs": draft_probs,
@@ -231,7 +233,9 @@ class DSparkWorker(BaseSpeculativeWorker):
             "observes_eos": self.speculative_rejection_sampler.observes_eos_mask(batch, capacity, self.device),
             "eos_token_ids": tuple(sorted(eos_token_ids)),
         }
-        noise = self._proposal_sample_noise(batch, batch_size, vocab_size)
+        draft_greedy = (sampling_params["all_greedy"] if self.draft_temperature is None
+                        else self.fused_model.fixed_draft_greedy)
+        noise = self._proposal_sample_noise(batch, batch_size, vocab_size, draft_greedy)
         draft_inputs = {
             "attn_metadata": self.model.prepare_fused_dspark_metadata(model_inputs["forward_metadata"]),
             "sample_noise": None if noise is None else pad("sample_noise", noise, 1),
@@ -308,6 +312,7 @@ class DSparkWorker(BaseSpeculativeWorker):
                 decode_q_len=self.next_n,
                 interface_name="forward_spec_decode_graph",
                 compiled_attr="compiled_forward_spec_decode",
+                cache_namespace=f"{type(self.model).__name__}/proposal_q{self.next_n}",
             )
         batch_size = logits.shape[0]
         # Match the regular verification path: every logit position predicts the
@@ -337,38 +342,26 @@ class DSparkWorker(BaseSpeculativeWorker):
         batch_size: int,
         vocab_size: int,
         *,
-        for_draft: bool = False,
+        temperature_override: float | None = None,
     ):
-        sampling_tensors = self.sampler.build_sampling_tensors(
+        return self.sampler.build_sampling_tensors(
             batch,
             batch_size,
             vocab_size,
             default_temperature=self.infer_config.data_config.temperature,
             default_top_p=self.infer_config.data_config.top_p,
             default_top_k=self.infer_config.data_config.top_k,
+            temperature_override=temperature_override,
         )
-        if for_draft and self.draft_temperature is not None:
-            sampling_tensors["temperature"].fill_(self.draft_temperature)
-        return sampling_tensors
 
     def _proposal_sample_noise(
         self,
         batch: Batch,
         batch_size: int,
         vocab_size: int,
+        all_greedy: bool,
     ) -> Optional[torch.Tensor]:
-        if self.draft_temperature is not None:
-            temperatures = [self.draft_temperature] * batch_size
-        else:
-            temperatures = [
-                float(request.sampling_params.temperature)
-                for request in batch.requests[:batch_size]
-            ]
-            temperatures.extend([
-                float(self.infer_config.data_config.temperature)
-                for _ in range(batch_size - len(temperatures))
-            ])
-        if all(map(Sampler.is_greedy_temperature, temperatures)):
+        if all_greedy:
             return None
         noise = torch.empty(
             batch_size,
@@ -600,13 +593,14 @@ class DSparkWorker(BaseSpeculativeWorker):
             batch,
             proposal_input_ids.shape[0],
             draft_model.config.vocab_size,
-            for_draft=True,
+            temperature_override=self.draft_temperature,
         )
         proposal_inputs["sampling_params"] = sampling_params
         proposal_inputs["sample_noise"] = self._proposal_sample_noise(
             batch,
             proposal_input_ids.shape[0],
             draft_model.config.vocab_size,
+            sampling_params["all_greedy"],
         )
         proposal_model_worker = self.dspark_model_worker
         if proposal_model_worker.force_eplb:
@@ -840,10 +834,10 @@ class DSparkWorker(BaseSpeculativeWorker):
         state.proposal_lens = proposal_lens
         state.spec_tokens = proposal["spec_tokens"][:, :verify_len]
         if verify_len > 0:
-            state.draft_probs = self.sampler.logits_to_probs(
-                proposal["logits"][:, :verify_len, :],
-                sampling_params,
-            )
+            if "draft_probs" in proposal:
+                state.draft_probs = proposal["draft_probs"][:, :verify_len]
+            else:
+                state.draft_probs = self.sampler.logits_to_probs(proposal["logits"][:, :verify_len], sampling_params)
         else:
             state.draft_probs = None
 

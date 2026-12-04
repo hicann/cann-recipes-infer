@@ -477,6 +477,7 @@ class ModelWorker:
         decode_q_len: Optional[int] = None,
         interface_name: Optional[str] = None,
         compiled_attr: Optional[str] = None,
+        cache_namespace: Optional[str] = None,
     ):
         """Compile and bind one model decode interface for graph mode.
 
@@ -508,14 +509,12 @@ class ModelWorker:
                 )
             logger.info("Compile model interface: %s.%s", self.model.__class__.__name__, compile_func_name)
 
+            if cache_namespace is None and decode_q_len is not None:
+                cache_namespace = f"decode_q_len_{decode_q_len}"
             compiled_model = compile_model_forward(
                 model_forward,
                 self.infer_config,
-                cache_namespace=(
-                    f"decode_q_len_{decode_q_len}"
-                    if decode_q_len is not None
-                    else None
-                ),
+                cache_namespace=cache_namespace,
             )
             if compiled_attr is not None:
                 setattr(self.model, compiled_attr, compiled_model)

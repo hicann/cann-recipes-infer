@@ -24,7 +24,6 @@ and the target model verifies that block before the next proposal step.
 
 import json
 import os
-from contextlib import nullcontext
 from dataclasses import replace
 from typing import Dict, Iterable, NamedTuple, Optional, Set, Tuple
 
@@ -69,16 +68,15 @@ from executor.utils import weight_dequant, calc_moe_hccl_buffer_size
 logger = logging.get_logger(__name__)
 
 
-def sample(
+def _sample_draft_token(
     logits: torch.Tensor,
     sampling_params: Dict[str, torch.Tensor | bool],
-    sample_noise: Optional[torch.Tensor] = None,
-):
-    """Sample with the same distribution transform used for verification q."""
+    sample_noise: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Return the sampled token and the proposal probabilities used to verify it."""
     probs = Sampler.logits_to_probs(logits.unsqueeze(1), sampling_params).squeeze(1)
-    if sample_noise is None:
-        return probs.argmax(dim=-1)
-    return probs.div_(sample_noise).argmax(dim=-1)
+    return (probs / sample_noise).argmax(dim=-1), probs
+
 
 def resolve_dspark_proposal_num_layers(config: DeepseekV41Config, infer_config: InferenceConfig) -> int:
     """Resolve proposal depth from the draft checkpoint configuration.
@@ -231,7 +229,8 @@ class DSparkAttention(Attention):
             self.update_win_kv(draft_kv, pa_inputs["draft_slot_mapping"], kv_cache.win_kv)
         else:
             _, q = self.attn_prologue_backend.run(
-                x, draft_cos, draft_sin, pa_inputs["draft_slot_mapping"], kv_cache.win_kv)
+                x, draft_cos, draft_sin, pa_inputs["draft_slot_mapping"], kv_cache.win_kv,
+                rope_slices["prologue_rope"])
 
         attn_output = self.sparse_attn(q, kv_cache.win_kv, None, None, attn_metadata, False)
 
@@ -515,16 +514,28 @@ class DeepseekV41DSparkProposalLayer(DeepseekV41DecoderLayer):
         output_ids = input_ids.new_empty(input_ids.size(0), self.dspark_block_size + 1)
         output_ids[:, 0] = input_ids
         markov_embeds = []
+        all_greedy = sampling_context.params.get("all_greedy", False)
+        if not all_greedy and sampling_context.noise is None:
+            raise ValueError("Random DSpark proposal sampling requires exponential noise.")
+        # Each Markov step consumes its FP32 LM-head logits once. Reuse that storage for verification.
+        draft_probs = logits.float()
         for idx in range(self.dspark_block_size):
             logits_bias, markov_embed = self.markov_head(output_ids[:, idx])
             logits[:, idx].add_(logits_bias.float())
             markov_embeds.append(markov_embed)
-            step_noise = None if sampling_context.noise is None else sampling_context.noise[:, idx]
-            output_ids[:, idx + 1] = sample(
-                logits[:, idx], sampling_params=sampling_context.params, sample_noise=step_noise)
+            if all_greedy:
+                token = logits[:, idx].argmax(dim=-1)
+            else:
+                token, step_probs = _sample_draft_token(
+                    logits[:, idx], sampling_context.params, sampling_context.noise[:, idx],
+                )
+                draft_probs[:, idx].copy_(step_probs)
+            output_ids[:, idx + 1] = token
         markov_embed = torch.stack(markov_embeds, dim=1)
         confidence = self.confidence_head(confidence_hidden, markov_embed)
-        return output_ids, confidence
+        if all_greedy:
+            draft_probs.zero_().scatter_(-1, output_ids[:, 1:, None], 1.0)
+        return output_ids, confidence, draft_probs
 
 
 class DeepseekV41DSparkModel(DeepseekV41Model):
@@ -662,6 +673,7 @@ class DeepseekV41DSparkModel(DeepseekV41Model):
             "main": (main_cos, main_sin),
             "draft": (draft_cos, draft_sin),
             "draft_neg_sin": draft_neg_sin,
+            "prologue_rope": {},
         }
         if self.use_attn_epilogue:
             attn_metadata["dspark_epilogue_rope"] = tuple(
@@ -1138,12 +1150,7 @@ class DeepseekV41DSparkProposalModel(DeepseekV41ForCausalLM):
         if kwargs.get("is_prefill", False):
             self._prefill_proposal_cache(**kwargs["prefill_context"])
 
-        spec_tokens, logits, confidence = self._forward_spec_decode_impl(input_ids, main_hidden, kwargs)
-        return {
-            "spec_tokens": spec_tokens,
-            "logits": logits,
-            "confidence": confidence,
-        }
+        return self._forward_spec_decode_impl(input_ids, main_hidden, kwargs)
 
     def _forward_spec_decode_impl(
         self,
@@ -1179,13 +1186,13 @@ class DeepseekV41DSparkProposalModel(DeepseekV41ForCausalLM):
             if main_next_tokens is not None
             else (input_ids[:, 0] if input_ids.dim() > 1 else input_ids)
         )
-        output_ids, confidence = last_block.forward_proposal_head(
+        output_ids, confidence, draft_probs = last_block.forward_proposal_head(
             logits,
             confidence_states,
             seed_input_ids,
             DSparkSamplingContext(params=sampling_params, noise=sample_noise),
         )
-        return output_ids[:, 1:], logits, confidence
+        return {"spec_tokens": output_ids[:, 1:], "confidence": confidence, "draft_probs": draft_probs}
 
     def generate_dspark_kernel_metadata(self, attn_metadata: Dict) -> None:
         """Generate the window-only fused-attention metadata once per proposal."""
@@ -1390,18 +1397,8 @@ class DeepseekV41DSparkProposalModel(DeepseekV41ForCausalLM):
         if not is_prefill and self.compiled_forward_spec_decode is not None:
             is_warm_up = getattr(get_forward_metadata(), "is_warm_up", False)
             self.warmup_proposal_runtime(model_inputs["input_ids"].numel(), warmup_epilogue=is_warm_up)
-            compile_context = (
-                torch.compiler.set_stance(skip_guard_eval_unsafe=True)
-                if self.enable_npugraph_ex and self.enable_cache_compile and not is_warm_up
-                else nullcontext()
-            )
-            with compile_context:
-                spec_tokens, logits, confidence = self.compiled_forward_spec_decode(**model_inputs)
-            return {
-                "spec_tokens": spec_tokens,
-                "logits": logits,
-                "confidence": confidence,
-            }
+            # Per-request sampling modes can change after warmup; keep their compiler guards active.
+            return self.compiled_forward_spec_decode(**model_inputs)
         return self.forward_spec(**model_inputs)
 
 

@@ -3,7 +3,7 @@
 """Decode attention with local output projection."""
 
 import importlib
-from typing import List, Tuple
+from typing import List, Optional, Tuple
 
 import torch
 
@@ -31,7 +31,7 @@ MXFP8_SCALES_PER_PAIR = 2
 
 @torch.library.custom_op("dsv41::prepare_mega_mla_v2", mutates_args=())
 def _prepare_sequence(
-    win_idx: torch.Tensor, cu_q: torch.Tensor, used_q: torch.Tensor,
+    win_idx: torch.Tensor, cu_q: torch.Tensor, used_q: torch.Tensor, win_lengths: Optional[torch.Tensor] = None,
 ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """Build window ranges and map packed Query rows to requests."""
     row = torch.arange(win_idx.shape[0], dtype=cu_q.dtype, device=win_idx.device)
@@ -39,12 +39,15 @@ def _prepare_sequence(
     request = (row[:, None] >= cu_q[None, 1:]).sum(dim=1).clamp_max(used_q.numel() - 1)
     active = (row < cu_q[request + 1]) & (row - cu_q[request] < used_q[request])
     start = win_idx[:, 0].clamp_min(0)
-    end = start + (win_idx >= 0).sum(dim=1, dtype=torch.int32)
+    # Cached graphs from older runs call the three-input form.
+    if win_lengths is None:
+        win_lengths = (win_idx >= 0).sum(dim=1, dtype=torch.int32)
+    end = start + win_lengths.reshape(-1)
     return request, active, torch.stack((start, end), dim=1)
 
 
 @_prepare_sequence.register_fake
-def _prepare_sequence_fake(win_idx, cu_q, used_q):
+def _prepare_sequence_fake(win_idx, cu_q, used_q, win_lengths=None):
     tokens = win_idx.shape[0]
     # Each window range contains a start and an exclusive end.
     return (win_idx.new_empty((tokens,), dtype=torch.int64),
@@ -150,28 +153,38 @@ def _mega_mla_v2_fake(
     return x.new_empty(x.shape, dtype=torch.bfloat16)
 
 
-def _step_sequence(metadata):
-    step = metadata["mega_mla_v2_inputs"]
-    if "sequence" not in step:
-        cu_q = metadata["cu_seq_lens_q"].reshape(-1).int().contiguous()
-        used_q = metadata["seq_used_q"].reshape(-1).int().contiguous()
-        win_idx = metadata["win_sparse_indices"].reshape(metadata["position_ids"].numel(), -1).int()
-        step["sequence"] = (cu_q, used_q, *_prepare_sequence(win_idx, cu_q, used_q))
-    return step["sequence"]
-
-
-def prepare_source_inputs(metadata, source_query_shapes):
-    """Build one length tensor per ratio for both FA tiling and execution."""
-    cu_q, _, request, active, _ = _step_sequence(metadata)
+def prepare_source_inputs(metadata, source_query_shapes, slots, stream=None, main_stream=None):
+    """Build the per-step window ranges, lengths and Gather FA tiling once."""
+    if main_stream is not None:
+        inputs = (slots, metadata["cu_seq_lens_q"], metadata["seq_used_q"], metadata["win_sparse_indices"],
+                  metadata["win_topk_length"])
+        for tensor in inputs:
+            tensor.record_stream(stream)
+    cu_q = metadata["cu_seq_lens_q"].reshape(-1).int().contiguous()
+    used_q = metadata["seq_used_q"].reshape(-1).int().contiguous()
+    win_idx = metadata["win_sparse_indices"].reshape(metadata["position_ids"].numel(), -1).int()
     win_lengths = metadata["win_topk_length"]
+    request, active, ranges = _prepare_sequence(win_idx, cu_q, used_q, win_lengths)
+    inactive = ~active
+    win_slots = slots.reshape(-1).int().contiguous()
     source = {}
     for ratio, (num_heads_q, head_dim) in source_query_shapes.items():
         topk = metadata["cmp_topk_length_by_ratio"][ratio]
-        used = metadata["compressed_seq_lens"][ratio].reshape(-1).index_select(0, request)
+        used = metadata["compressed_seq_lens"][ratio]
+        if main_stream is not None:
+            topk.record_stream(stream)
+            used.record_stream(stream)
+        used = used.reshape(-1).index_select(0, request)
         # Padding rows have no valid compressed KV.
-        lengths = torch.minimum(topk, used.masked_fill(~active, 0).view_as(topk))
+        lengths = torch.minimum(topk, used.masked_fill(inactive, 0).view_as(topk))
         source[ratio] = (lengths, _source_metadata(win_lengths, lengths, cu_q, num_heads_q, head_dim))
-    metadata["mega_mla_v2_inputs"]["source"] = source
+    if main_stream is not None:
+        for tensor in (cu_q, used_q, ranges, win_slots):
+            tensor.record_stream(main_stream)
+        for lengths, tiling in source.values():
+            lengths.record_stream(main_stream)
+            tiling.record_stream(main_stream)
+    metadata["mega_mla_v2_inputs"] = {"sequence": (cu_q, used_q, ranges), "win_slots": win_slots, "source": source}
 
 
 def _projection_weight(linear, shape):
@@ -269,6 +282,9 @@ class MegaMlaV2Backend:
         from .common_modules import get_cmp_block_table
 
         step = metadata["mega_mla_v2_inputs"]
+        ready = step.pop("ready_event", None)
+        if ready is not None:
+            ready.wait()
         tokens = q.shape[0]
         indices = indices.reshape(tokens, GATHER_FA_KV_HEADS, -1).int().contiguous()
         missing_indices = self.topk - indices.shape[-1]
@@ -278,7 +294,7 @@ class MegaMlaV2Backend:
         ratio = str(self.ratio)
         win_lengths = metadata["win_topk_length"].reshape(tokens, GATHER_FA_KV_HEADS).int().contiguous()
         cmp_lengths, tiling = step["source"][ratio]
-        cu_q, used_q, *_ = step["sequence"]
+        cu_q, used_q, _ = step["sequence"]
         win_indices = metadata["win_sparse_indices"].reshape(tokens, GATHER_FA_KV_HEADS, -1)
         out, gathered, lengths = _source_attention(
             q.contiguous(), window, compressed,
@@ -291,9 +307,9 @@ class MegaMlaV2Backend:
         step["compressed"] = (gathered, lengths)
         return out
 
-    def run(self, x, metadata, window, slots):
+    def run(self, x, metadata, window):
         step = metadata["mega_mla_v2_inputs"]
-        cu_q, used_q, _, _, ranges = step["sequence"]
+        cu_q, used_q, ranges = step["sequence"]
         if "win_table" not in step:
             step["win_table"] = metadata["block_table"]["win_kv"].int().contiguous()
             step["used_win"] = metadata["actual_seq_k"].reshape(-1).int().contiguous()
@@ -308,7 +324,7 @@ class MegaMlaV2Backend:
         return torch.ops.dsv41.mega_mlav2(
             x.contiguous(), self.gfq, self.gfk, self.weights, self.scales,
             window, gathered, lengths, ranges, self.sink, cos, sin,
-            slots.reshape(-1).int().contiguous(), step["win_table"], cu_q, used_q, step["used_win"],
+            step["win_slots"], step["win_table"], cu_q, used_q, step["used_win"],
             *self.output_weights, self.grid, self.dynamic_t)
 
     def warmup(self, x, metadata, window, compressed):
@@ -318,9 +334,7 @@ class MegaMlaV2Backend:
             self.produce(q, metadata, window, compressed, indices)
             torch.npu.synchronize()
             return
-        # V2 skips negative write slots. Use the live window's real strides for compilation.
-        slots = x.new_full((x.shape[0],), -1, dtype=torch.int32)
-        self.run(x, metadata, window, slots)
+        self.run(x, metadata, window)
         torch.npu.synchronize()
 
 
@@ -328,12 +342,13 @@ def warmup_mega_mla_v2(owner, metadata, query_rows):
     """Compile Gather FA and MegaMLA V2 variants before graph capture can invoke them."""
     if torch.npu.is_current_stream_capturing():
         raise RuntimeError("Mega MLA V2 warmup must run before graph capture")
-    metadata = dict(metadata, mega_mla_v2_inputs={})
+    metadata = dict(metadata)
     x = torch.zeros((query_rows, owner.config.hidden_size), dtype=torch.bfloat16,
                     device=metadata["position_ids"].device)
     metadata["cos_sin"] = owner.model.generate_cos_sin(metadata, x)
-    if owner.model.mega_mla_v2_source_query_shapes:
-        prepare_source_inputs(metadata, owner.model.mega_mla_v2_source_query_shapes)
+    # Negative slots let every reuse layer warm up against its live KV layout without writing it.
+    slots = x.new_full((query_rows,), -1, dtype=torch.int32)
+    prepare_source_inputs(metadata, owner.model.mega_mla_v2_source_query_shapes, slots)
     for layer_idx in owner.mega_mla_v2_layers:
         backend = owner.model.layers[layer_idx].attn.mega_mlav2_backend
         cache = owner.model.kv_cache_by_layer[layer_idx]
@@ -372,8 +387,8 @@ def initialize_mega_mla_v2(owner):
     if not active_layers:
         return
     owner.mega_mla_v2_layers = tuple(active_layers)
+    owner.mega_mla_v2_metadata_event = torch.npu.Event() if owner.enable_multi_streams else None
     owner.model.mega_mla_v2_source_query_shapes = dict(sorted(source_query_shapes.items()))
-    owner.model.forward = owner.model.forward_with_mega_decode
     owner.preprocess_model_inputs = owner.preprocess_mega_decode_inputs
     owner.graph_cache_namespace = (
         getattr(owner, "graph_cache_namespace", "dsv41") +

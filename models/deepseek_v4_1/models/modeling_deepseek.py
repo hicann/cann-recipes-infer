@@ -378,7 +378,8 @@ class Attention(nn.Module):
         if not attn_metadata["is_prefill"] and self.attn_prologue_backend is not None:
             backend = self.attn_prologue_backend
             cos, sin = attn_metadata["cos_sin"][backend.rope_key]
-            qr, q = backend.run(x, cos, sin, attn_metadata["cache_slot_mapping"]["win_kv"], kv_cache.win_kv)
+            qr, q = backend.run(x, cos, sin, attn_metadata["cache_slot_mapping"]["win_kv"],
+                                kv_cache.win_kv, attn_metadata.get("prologue_rope"))
             return kv_cache.win_kv, qr, q
         if attn_metadata["is_prefill"] and self.cp_size > 1 and not is_ced_prefill_tail:
             return self.compute_win_cache_cp(x, kv_cache, attn_metadata)
@@ -850,8 +851,7 @@ class Attention(nn.Module):
                 start = self.attn_tp_rank * self.num_heads_per_rank
                 output = self.attn_post(out[:, start:start + self.num_heads_per_rank].contiguous(), attn_metadata)
             else:
-                output = backend.run(
-                    x, attn_metadata, kv_cache.win_kv, attn_metadata["cache_slot_mapping"]["win_kv"])
+                output = backend.run(x, attn_metadata, kv_cache.win_kv)
             dist.all_reduce(output, group=self.comm_manager.get_group("oproj_tp_group"))
             return output
         if self.layer_idx == 0 or (attn_metadata.get("is_ced_prefill_tail", False)
@@ -864,7 +864,7 @@ class Attention(nn.Module):
             compressed, indices = self.compute_comp_kv(x, qr, kv_cache, attn_metadata, False, offset)
             out = backend.produce(q, attn_metadata, window, compressed, indices)
             return self.attn_post(out, attn_metadata)
-        return backend.run(x, attn_metadata, kv_cache.win_kv, attn_metadata["cache_slot_mapping"]["win_kv"])
+        return backend.run(x, attn_metadata, kv_cache.win_kv)
 
     def select_kv(self, cache, topk_ids, block_table, attn_metadata = None):
         # cache: [num_blocks, block_size, N, D]
@@ -1832,16 +1832,6 @@ class DeepseekV41Model(DeepseekV41PreTrainedModel):
         return (hidden_states, pre_mix, input_ids, image_mask, cur_topk_list,
                 tail_attn_metadata, prefill_moe_global_chunks)
 
-    def forward_with_mega_decode(self, input_ids, position_ids, attn_metadata=None, is_prefill=False,
-                                 cur_topk_list=None, visual_embeddings=None):
-        if not is_prefill and attn_metadata.get("use_mega_mlav2", False):
-            attn_metadata["mega_mla_v2_inputs"] = {}
-            if self.mega_mla_v2_source_query_shapes:
-                from .modules.mega_mlav2 import prepare_source_inputs
-                prepare_source_inputs(attn_metadata, self.mega_mla_v2_source_query_shapes)
-        return DeepseekV41Model.forward(
-            self, input_ids, position_ids, attn_metadata, is_prefill, cur_topk_list, visual_embeddings)
-
     @add_start_docstrings_to_model_forward(DEEPSEEKV41_INPUTS_DOCSTRING)
     def forward(
         self,
@@ -1881,6 +1871,7 @@ class DeepseekV41Model(DeepseekV41PreTrainedModel):
             cos_sin = self.generate_cos_sin(attn_metadata, hidden_states)
             attn_metadata.update({'cos_sin': cos_sin})
         if not is_prefill and getattr(self, "decode_backend_warmups", None):
+            attn_metadata["prologue_rope"] = {}
             prepare_decode_metadata(self, attn_metadata)
 
         residual = None
@@ -2007,7 +1998,6 @@ class DeepseekV41ForCausalLM(DeepseekV41PreTrainedModel):
         self.decode_megamoe = runs_decode and mode in ("ascendc", "decode_ascendc")
         self.li_cache_quant_mode = config.quant_config.li_cache_quant_mode
         self.attention_data = AttnMetaData(self.config, comm_manager, self.infer_config, is_mtp)
-        self.enable_cache_compile = self.infer_config.model_config.enable_cache_compile
 
         self.enable_static_kernel = self.infer_config.model_config.enable_static_kernel
         self.enable_npugraph_ex = self.infer_config.model_config.exe_mode == "npugraph_ex"
@@ -2753,6 +2743,13 @@ class DeepseekV41ForCausalLM(DeepseekV41PreTrainedModel):
             for cur_metadata in target_metadata:
                 self._generate_li_kernel_metadata(cur_metadata, main_stream)
             record_event(enable_metadata_multi_streams, metadata_event, 2)
+            if attn_metadata.get("use_mega_mlav2", False):
+                from .modules.mega_mlav2 import prepare_source_inputs
+                prepare_source_inputs(attn_metadata, self.model.mega_mla_v2_source_query_shapes,
+                                      attn_metadata["cache_slot_mapping"]["win_kv"], metadata_stream, main_stream)
+                if self.mega_mla_v2_metadata_event is not None:
+                    self.mega_mla_v2_metadata_event.record()
+                    attn_metadata["mega_mla_v2_inputs"]["ready_event"] = self.mega_mla_v2_metadata_event
 
     def _generate_li_kernel_metadata(self, attn_metadata, main_stream):
         """Generate and publish the fixed V4.1 QLI/QSLI metadata."""

@@ -2640,7 +2640,6 @@ class DeepseekV3ForCausalLM(DeepseekV3PreTrainedModel):
         self.kv_cache_quant_mode = config.quant_config.kv_cache_quant_mode
         self.li_cache_quant_mode = config.quant_config.li_cache_quant_mode
         self.attention_data = AttnMetaData(self.config, comm_manager, self.infer_config, is_mtp)
-        self.enable_cache_compile = self.infer_config.model_config.enable_cache_compile
 
         self.enable_static_kernel = self.infer_config.model_config.enable_static_kernel
         self.enable_npugraph_ex = self.infer_config.model_config.exe_mode == "npugraph_ex"

@@ -13,7 +13,8 @@ model_config:
   enable_weight_nz: True
   custom_params:
     kernel_config:
-      mega_mlav2: native
+      mega_mlav2: ascendc
+      mega_mla: native
       # Options: ascendc (indexer_prologue_qw fused op) or native (original op chain).
       indexer_prolog_qw: ascendc
       megamoe: ascendc  # ascendc (both), native (off), prefill_ascendc, decode_ascendc, deepgemm (Prefill; native EP Decode).

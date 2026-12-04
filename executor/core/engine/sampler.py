@@ -23,8 +23,7 @@ import torch
 from executor.utils.forward_metadata import get_forward_metadata
 from ..forward_data_info import Batch, LogprobsTensors, SamplingMetadata
 
-_SAMPLING_EPS = c_float(1e-5).value
-_REJECTION_PROB_EPS = 1e-8
+_GREEDY_TEMPERATURE_THRESHOLD = c_float(1e-5).value
 
 
 def confident_prefix_lengths(confidence: torch.Tensor, width: int, threshold: float) -> torch.Tensor:
@@ -144,8 +143,8 @@ class Sampler:
         max_num_logprobs = top_logprobs_tensor.max().item()
         logprobs_tensor = torch.tensor(logprobs, dtype=torch.bool, device=self.device)
         logprobs_flag = torch.any(logprobs_tensor).item()
-        all_greedy = torch.all(temperature < _SAMPLING_EPS).item()
-        all_random = torch.all(temperature >= _SAMPLING_EPS).item()
+        all_greedy = torch.all(temperature < _GREEDY_TEMPERATURE_THRESHOLD).item()
+        all_random = torch.all(temperature >= _GREEDY_TEMPERATURE_THRESHOLD).item()
 
         return SamplingMetadata(
             temperature=temperature,
@@ -161,7 +160,7 @@ class Sampler:
     @staticmethod
     def is_greedy_temperature(temperature: float) -> bool:
         """Match the FP32 tensor comparison used by request sampling."""
-        return c_float(temperature).value < _SAMPLING_EPS
+        return c_float(temperature).value < _GREEDY_TEMPERATURE_THRESHOLD
 
     def build_sampling_tensors(
         self,
@@ -172,15 +171,20 @@ class Sampler:
         default_temperature: float = 1.0,
         default_top_p: float = 1.0,
         default_top_k: int = 0,
+        temperature_override: float | None = None,
     ) -> dict[str, torch.Tensor | bool]:
         """Build dense per-request parameters for model-side sampling."""
         temperatures = []
         top_ps = []
         top_ks = []
         filter_enabled = False
-        for row_idx in range(batch_size):
-            if row_idx < len(batch.requests):
-                params = batch.requests[row_idx].sampling_params
+        requests = [] if batch.is_dummy else batch.requests[:batch_size]
+        # Repeat an active row so padding cannot change the batch's sampling mode.
+        # Dummy batches and request-free warmup use the configured defaults.
+        padding = [requests[-1] if requests else None] * (batch_size - len(requests))
+        for request in requests + padding:
+            if request is not None:
+                params = request.sampling_params
                 temperature = float(params.temperature)
                 top_p = float(params.top_p)
                 top_k = int(params.top_k)
@@ -189,16 +193,24 @@ class Sampler:
                 top_p = float(default_top_p)
                 top_k = int(default_top_k)
             normalized_top_k = top_k if 0 < top_k < vocab_size else vocab_size
-            temperatures.append(temperature)
+            temperatures.append(temperature if temperature_override is None else temperature_override)
             top_ps.append(top_p)
             top_ks.append(normalized_top_k)
             filter_enabled |= top_p < 1.0 or normalized_top_k < vocab_size
-        return {
+        greedy = [self.is_greedy_temperature(t) for t in temperatures]
+        all_greedy = all(greedy)
+        all_random = not all_greedy and not any(greedy)
+        params = {
             "temperature": torch.tensor(temperatures, dtype=torch.float32, device=self.device),
             "top_p": torch.tensor(top_ps, dtype=torch.float32, device=self.device),
             "top_k": torch.tensor(top_ks, dtype=torch.int64, device=self.device),
             "filter_enabled": filter_enabled,
+            "all_greedy": all_greedy,
+            "all_random": all_random,
         }
+        if not (all_greedy or all_random):
+            params["greedy_mask"] = torch.tensor(greedy, dtype=torch.bool, device=self.device)
+        return params
 
     @staticmethod
     def logits_to_probs(
@@ -206,15 +218,23 @@ class Sampler:
         sampling_params: dict[str, torch.Tensor | bool],
     ) -> torch.Tensor:
         """Return the distribution actually sampled after request filters."""
+        if sampling_params.get("all_greedy", False):
+            probs = torch.zeros_like(logits, dtype=torch.float32)
+            return probs.scatter_(-1, logits.argmax(dim=-1, keepdim=True), 1.0)
+        greedy_mask = sampling_params.get("greedy_mask")
         temperature = sampling_params["temperature"]
-        greedy_mask = temperature < _SAMPLING_EPS
-        safe_temperature = torch.where(greedy_mask, torch.ones_like(temperature), temperature)
-        processed_logits = logits.float() / safe_temperature.view(-1, 1, 1)
+        if not sampling_params.get("all_random", False):
+            if greedy_mask is None:
+                greedy_mask = temperature < _GREEDY_TEMPERATURE_THRESHOLD
+            temperature = temperature.masked_fill(greedy_mask, 1.0)
+        processed_logits = logits.float() / temperature.view(-1, 1, 1)
         if sampling_params["filter_enabled"]:
             processed_logits = Sampler._filter_logits_kp(
                 processed_logits, sampling_params["top_k"], sampling_params["top_p"],
             )
         probs = processed_logits.softmax(dim=-1, dtype=torch.float32)
+        if sampling_params.get("all_random", False):
+            return probs
         greedy_probs = torch.zeros_like(probs)
         greedy_probs.scatter_(-1, logits.argmax(dim=-1, keepdim=True), 1.0)
         return torch.where(greedy_mask.view(-1, 1, 1), greedy_probs, probs)
@@ -237,7 +257,7 @@ class Sampler:
         if batch.is_prefill:
             processed_logits = processed_logits[:, -1:, :]
         if not sampling_data.all_greedy:
-            greedy_mask = sampling_data.temperature < _SAMPLING_EPS
+            greedy_mask = sampling_data.temperature < _GREEDY_TEMPERATURE_THRESHOLD
             temperatures = torch.where(
                 greedy_mask,
                 torch.ones_like(sampling_data.temperature),
@@ -368,7 +388,7 @@ class Sampler:
             raise ValueError("sampling_data.temperature cannot be None here")
 
         # Apply temperature.
-        greedy_mask = sampling_data.temperature < _SAMPLING_EPS
+        greedy_mask = sampling_data.temperature < _GREEDY_TEMPERATURE_THRESHOLD
         if not sampling_data.all_random:
             sampling_data.temperature = torch.where(
                 greedy_mask, 1.0, sampling_data.temperature
@@ -454,16 +474,13 @@ class SpeculativeRejectionSampler:
         self._sampler = sampler
 
     @staticmethod
-    def _residual_probs(
-        target_probs: torch.Tensor,
-        draft_probs: torch.Tensor,
-    ) -> torch.Tensor:
-        """Return the normalized positive residual of target minus draft."""
-        residual = torch.clamp(target_probs - draft_probs, min=0.0)
-        residual_mass = residual.sum(dim=-1, keepdim=True)
-        residual = torch.where(residual_mass <= _REJECTION_PROB_EPS, target_probs, residual)
-        residual_mass = residual.sum(dim=-1, keepdim=True)
-        return residual / residual_mass.clamp_min(_REJECTION_PROB_EPS)
+    def _replacement_probs(target_probs, draft_probs, is_rejection):
+        """Normalize positive residuals on rejection and use target probabilities for other rows."""
+        residual = (target_probs - draft_probs).relu()
+        mass = residual.sum(dim=-1, keepdim=True)
+        use_residual = is_rejection & (mass > 0)
+        weights = torch.where(use_residual, residual, target_probs)
+        return weights / torch.where(use_residual, mass, 1.0)
 
     @staticmethod
     def observes_eos_mask(batch, batch_size, device):
@@ -590,16 +607,17 @@ class SpeculativeRejectionSampler:
         selected_draft_probs = draft_probs.gather(
             dim=-1,
             index=draft_tokens.unsqueeze(-1),
-        ).squeeze(-1).clamp_min(_REJECTION_PROB_EPS)
-        accept_prob = torch.clamp(selected_target_probs / selected_draft_probs, max=1.0)
+        ).squeeze(-1)
 
-        token_indices = torch.arange(draft_len, device=draft_tokens.device).unsqueeze(0)
-        valid_mask = token_indices < proposal_lens.unsqueeze(1)
+        # p / max(p, q) equals min(p / q, 1). A zero-mass pair is always rejected.
+        denominator = torch.maximum(selected_target_probs, selected_draft_probs)
+        accept_prob = selected_target_probs / denominator.masked_fill(denominator == 0, 1.0)
         accept_draw = draws[0] if draws is not None else self._sampler.random_like_by_request(
             accept_prob, batch, "uniform"
         )
-        accept_mask = ((accept_draw < accept_prob) & valid_mask).to(torch.int64)
-        accepted_num = accept_mask.cumprod(dim=1).sum(dim=1).to(torch.int64)
+        accepted = accept_draw < accept_prob
+        token_indices = torch.arange(draft_len, device=draft_tokens.device).unsqueeze(0)
+        accepted_num = torch.where(accepted, proposal_lens[:, None], token_indices).amin(dim=1)
         accepted_num, proposal_lens = self._truncate_accepted_at_eos(
             batch,
             draft_tokens,
@@ -618,20 +636,19 @@ class SpeculativeRejectionSampler:
         )
 
         rejected_indices = accepted_num.clamp(max=draft_len - 1)
-        batch_indices = torch.arange(batch_size, device=draft_tokens.device)
-        rejected_target_probs = target_probs[batch_indices, rejected_indices]
-        rejected_draft_probs = draft_probs[batch_indices, rejected_indices]
-        bonus_target_probs = target_probs[batch_indices, proposal_lens]
-        replacement_probs = torch.where(
-            (accepted_num < proposal_lens).unsqueeze(1),
-            self._residual_probs(rejected_target_probs, rejected_draft_probs),
-            bonus_target_probs,
-        )
+
+        def at_position(probs, positions):
+            index = positions[:, None, None].expand(-1, 1, probs.shape[-1])
+            return probs.gather(1, index).squeeze(1)
+
+        boundary_probs = at_position(target_probs, accepted_num)
+        rejected_draft_probs = at_position(draft_probs, rejected_indices)
+        is_rejection = (accepted_num < proposal_lens).unsqueeze(1)
+        probs = self._replacement_probs(boundary_probs, rejected_draft_probs, is_rejection)
         if draws is None:
-            generators = self._sampler.request_generators(batch, batch_size)
-            replacement = self._sampler.random_sample(replacement_probs, generators)
+            replacement = self._sampler.random_sample(probs, self._sampler.request_generators(batch, batch_size))
         else:
-            replacement = (replacement_probs / draws[1]).argmax(dim=-1)
+            replacement = (probs / draws[1]).argmax(dim=-1)
         output_tokens.scatter_(1, accepted_num.unsqueeze(1), replacement.unsqueeze(1))
         return RejectionSamplingResult(
             accepted_num=accepted_num,

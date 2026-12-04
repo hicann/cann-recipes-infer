@@ -25,7 +25,7 @@ _BACKENDS = weakref.WeakValueDictionary()
 def _bind_input(destination, source, tokens):
     if source.shape == destination.shape and source.stride() == destination.stride():
         return source
-    destination[:tokens].copy_(source)
+    destination[:tokens].copy_(source[:tokens])
     return destination
 
 
@@ -70,6 +70,7 @@ class AttnPrologueBackend:
             attention_type=attention.attention_type, norm_eps=attention.eps,
         )
         self.instances = {}
+        self.rope_rows = {}
         _BACKENDS[self.key, weights[0].device] = self
 
     def execute(self, x, cos, sin, slots, cache):
@@ -81,8 +82,8 @@ class AttnPrologueBackend:
         payload, scales = torch_npu.npu_dynamic_mx_quant(x, dst_type=torch.float8_e4m3fn)
         scales = scales.view(torch.float8_e8m0fnu)
         tokens = x.shape[0]
-        cos = cos.reshape(tokens, -1).contiguous()
-        sin = sin.reshape(tokens, -1).contiguous()
+        cos = cos.reshape(-1, cos.shape[-1]).contiguous()
+        sin = sin.reshape(-1, sin.shape[-1]).contiguous()
         slots = slots.reshape(-1).to(torch.int64)
         key = (tokens, cache.shape)
         prepared = self.instances.get(key)
@@ -90,8 +91,10 @@ class AttnPrologueBackend:
             if torch.npu.is_current_stream_capturing():
                 raise RuntimeError("attn_prologue must be warmed up for this shape/cache before capture")
             instance = copy(self.template)
-            instance._rebind(tokens, cache.view(torch.uint8), instance.norm_eps, cos, sin, slots, payload, scales)
+            instance._rebind(tokens, cache.view(torch.uint8), instance.norm_eps,
+                             cos[:tokens], sin[:tokens], slots, payload, scales)
             prepared = instance._prepared
+            self.rope_rows[key] = prepared._step["sin"].shape[0]
         state = prepared._step
         args = list(prepared.args)
         args[_ARG_X] = _bind_input(state["x"], payload.view(torch.int8), tokens)
@@ -109,7 +112,16 @@ class AttnPrologueBackend:
         self.instances[key] = prepared
         return qr[:tokens], q.reshape(-1, self.heads, 512)[:tokens]
 
-    def run(self, x, cos, sin, slots, cache):
+    def run(self, x, cos, sin, slots, cache, rope_cache=None):
+        tokens = x.shape[0]
+        rows = self.rope_rows.get((tokens, cache.shape), tokens)
+        if rope_cache is not None and rows > tokens:
+            # All layers using this table share the zero-padded physical input for this step.
+            key = (self.rope_key, rows)
+            if key not in rope_cache:
+                pad = (0, 0, 0, rows - tokens)
+                rope_cache[key] = tuple(torch.nn.functional.pad(t.reshape(tokens, -1), pad) for t in (cos, sin))
+            cos, sin = rope_cache[key]
         return standalone_attn_prologue(
             x, cos, sin, slots, cache, self.key, self.heads, self.rank)
 
