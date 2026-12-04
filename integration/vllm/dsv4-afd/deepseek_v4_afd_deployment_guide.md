@@ -1,30 +1,45 @@
 # DeepSeek-V4 AFD 部署与启动指南
 
-本文面向在昇腾 NPU 上运行 DeepSeek-V4 Attention-FFN（AF）分离服务的部署人员，给出交付配置下的同步和异步启动方式。同步方案使用 `P2pHcclAFDConnector`，异步方案使用 `WindowAFDConnector`。dsv4 afd-plugin PR 地址：https://github.com/vllm-project/afd-plugin/pull/408
+本文面向在昇腾 NPU 上运行 DeepSeek-V4 Attention-FFN分离（AFD）服务的部署人员，给出交付配置下的同步和异步启动方式。同步方案使用 `P2pHcclAFDConnector`，异步方案使用 `WindowAFDConnector`，对应 afd-plugin 社区 `npu/decode_async` 分支。
 
-两种方案的设计见[《DeepSeek-V4 Attention-FFN 分离方案》](../../../docs/models/deepseek_v4/deepseek_v4_afd_guide.md)。本指南只关注环境准备、服务启动参数和最小请求验证；性能数据、内存布局和算子细节不在本指南中展开。
+两种方案的设计见 [cann-recipes-docs《DeepSeek-V4 Attention-FFN 分离方案》](https://gitcode.com/cann/cann-recipes-docs/blob/master/infer/llm/deepseek_v4/zh/deepseek_v4_afd_guide.md)。本指南只关注环境准备、服务启动参数和最小请求验证；性能数据、内存布局和算子细节不在本指南中展开。
+
+## 目录
+
+- [1. 配置概览](#1-配置概览)
+- [2. 版本、镜像和代码](#2-版本镜像和代码)
+- [3. 同步方案服务拉起](#3-同步方案服务拉起)
+- [4. 异步方案服务拉起](#4-异步方案服务拉起)
+- [5. PD + AFD 异步方案服务拉起](#5-pd--afd-异步方案服务拉起)
+- [6. 启动参数说明](#6-启动参数说明)
+- [7. 请求验证](#7-请求验证)
+- [8. 相关链接](#8-相关链接)
 
 ## 1. 配置概览
 
 | 方案 | 拓扑  | 执行配置 |
 | --- | ---  | --- |
 | 同步 | 单机 A5，4A2F；Attention 使用 NPU 0–3，FFN 使用 NPU 4–5  | U2、`FULL_DECODE_ONLY`、DSpark |
-| 异步 | 双机 A5，2A14F；Attention 所在节点 2 卡，FFN 使用 6+8 卡  | U2、`FULL_DECODE_ONLY`、DSpark |
+| Window 异步 | 双机 A5，2A14F；FFN 使用 6+8 卡 | U2、`FULL_DECODE_ONLY`、DSpark、FP8 A2F |
+| PD+Window 异步 | 三机 A5，4P4A14F；FFN 使用 4+8+2 卡 | PD 分离、U2、`FULL_DECODE_ONLY`、DSpark、FP8 A2F |
 
 ## 2. 版本、镜像和代码
 
 | 组件 | 同步基线 | 异步基线 |
 | --- | --- | --- |
 | vLLM | `0.23.0` | `0.23.0` |
-| vLLM-Ascend | `rfc/vllm_cann`，`11ee45653b1` | `rfc/vllm_cann`，`11ee45653b1` |
-| afd-plugin | `a3fa2c7` | ``a3fa2c7`` |
+| vLLM-Ascend | `rfc/vllm_cann`, `11ee45653b1` | `rfc/vllm_cann`, `11ee45653b1` |
+| afd-plugin | `npu/decode_async`, `5deff8d6d` | `npu/decode_async`, `5deff8d6d` |
 
 ### 2.1 镜像
 
-[镜像下载链接](https://cann-ai.obs.cn-north-4.myhuaweicloud.com:443/afd/vllm_ascend_dsv4_afd_950_cann9.3.0_py3.12_aarch_image_20260929.tar.gz?AccessKeyId=HPUAZLVQNN603FBK9RLL&Expires=1821854646&Signature=BIKj/vXcRVte5pZLO%2B6eqF7j6Bw%3D)
+本指南中的部署命令已在以下 2026-11-25 构建的 CANN 9.3.0 镜像中完成验证。
+
+[vllm-ascend-afd-dsv4_afd_950_cann9.3.0_arrch_image_20261125.tar.gz 镜像下载链接](https://cann-ai.obs.cn-north-4.myhuaweicloud.com:443/afd/vllm-ascend-afd-dsv4_afd_950_cann9.3.0_arrch_image_20261125.tar.gz?AccessKeyId=HPUAZLVQNN603FBK9RLL&Expires=1827309959&Signature=P2R9DMuAivYmd6Zg356G6HJhYrM%3D)
+
 
 ```bash
-docker load -i vllm_ascend_dsv4_afd_950_cann9.3.0_py3.12_aarch_image_20260929.tar.gz
+docker load -i vllm-ascend-afd-dsv4_afd_950_cann9.3.0_arrch_image_20261125.tar.gz
 ```
 
 ### 2.2 启动容器
@@ -32,7 +47,7 @@ docker load -i vllm_ascend_dsv4_afd_950_cann9.3.0_py3.12_aarch_image_20260929.ta
 宿主机路径和设备节点应按实际环境调整。
 
 ```bash
-docker run --runtime=runc -u root -it -d --name vllm-ascend-afd --net=host --privileged=true --shm-size=2g \
+docker run --runtime=runc -u root -it -d --name vllm-ascend-afd-dsv4-1125 --net=host --privileged=true --shm-size=2g \
 --device=/dev/davinci_manager --device=/dev/hisi_hdc --device=/dev/ummu --device=/dev/uburma \
 --device=/dev/davinci0 \
 --device=/dev/davinci1 \
@@ -57,9 +72,9 @@ docker run --runtime=runc -u root -it -d --name vllm-ascend-afd --net=host --pri
 -v /usr/local/sbin/npu-smi:/usr/local/sbin/npu-smi \
 -v /home/:/home/ \
 -v /etc/hixlep:/etc/hixlep \
-vllm-ascend-afd:v1.1 bash
+vllm-ascend-afd-dsv4:1125 bash
 
-docker exec -it vllm-ascend-afd bash
+docker exec -it vllm-ascend-afd-dsv4-1125 bash
 source /usr/local/Ascend/cann/set_env.sh
 source /usr/local/Ascend/ascend-toolkit/latest/opp/vendors/custom_transformer/bin/set_env.bash
 ```
@@ -70,9 +85,8 @@ source /usr/local/Ascend/ascend-toolkit/latest/opp/vendors/custom_transformer/bi
 ```bash
 git clone https://github.com/vllm-project/afd-plugin
 cd afd-plugin
-git fetch origin pull/408/head:pr-408
-git checkout pr-408
-AFD_BUILD_ASCEND_OPS=0 SOC_VERSION=ascend950dt_9582 \
+git checkout 5deff8d6d8246ba200cc2eff7062a969f15639b3
+AFD_BUILD_ASCEND_OPS=0 SOC_VERSION=ascend950dt \
   python -m pip install -v --no-build-isolation --no-deps -e .
 ```
 
@@ -137,15 +151,15 @@ python -m vllm.entrypoints.openai.api_server \
 
 ## 4. 异步方案服务拉起
 
-下面是双机 A5 的最终 2A14F 配置。Attention 节点使用 2 张卡；FFN 的 14 个 rank 分布在第一节点 6 张卡和第二节点 8 张卡。FFN 第二节点使用 `--headless`，不提供用户请求入口。
+下面是双机 A5 的 2A14F 配置。Attention 节点使用 2 张卡；FFN 的 14 个 rank 分布在第一节点 6 张卡和第二节点 8 张卡。FFN 第二节点使用 `--headless`，不提供用户请求入口。
 
 ### 4.1 公共环境变量
 
-在每个启动终端中先设置以下变量，两台节点使用相同的对应关系：`NODE1_IP` 为第一节点（2A+6F）的可达 IP，`NODE2_IP` 为第二节点（8F）的可达 IP。下方命令中的 `VLLM_HOST_IP` 和 `HCCL_IF_IP` 使用各自节点的 IP；`afd.host` 和 FFN 的 `--data-parallel-address` 均指向 `NODE1_IP`。命令中的网卡名 `enp34s0f1` 按当前节点的实际网卡修改。
+在每个启动终端中先设置以下变量，两台节点使用相同的对应关系：`NODE1_IP` 为第一节点（2A+6F）的可达 IP，`NODE2_IP` 为第二节点（8F）的可达 IP。下方引号内为占位内容，执行前必须替换为实际 IP。命令中的 `VLLM_HOST_IP` 和 `HCCL_IF_IP` 使用各自节点的 IP；`afd.host` 和 FFN 的 `--data-parallel-address` 均指向 `NODE1_IP`。网卡名 `enp34s0f1` 按当前节点的实际网卡修改。
 
 ```bash
-export NODE1_IP=<节点1的ip地址>
-export NODE2_IP=<节点2的ip地址>
+export NODE1_IP="节点1的IP地址"
+export NODE2_IP="节点2的IP地址"
 ```
 
 以下 JSON 中的 `'"$NODE1_IP"'` 用于让 Bash 展开变量，同时保留 JSON 字符串所需的双引号。
@@ -168,7 +182,7 @@ HCCL_BUFFSIZE=1024 VLLM_HOST_IP="$NODE1_IP" HCCL_IF_IP="$NODE1_IP" GLOO_SOCKET_I
   --block-size 128 \
   --compilation-config '{"cudagraph_mode":"FULL_DECODE_ONLY","cudagraph_capture_sizes":[1,2,4,8,16,32]}' \
   --enable-dbo \
-  --speculative-config '{"num_speculative_tokens": 5, "method": "mtp","enforce_eager": false}' \
+  --speculative-config '{"num_speculative_tokens":5,"method":"mtp","enforce_eager":false}' \
   --additional-config '{
     "afd": {
       "role": "attention",
@@ -181,7 +195,7 @@ HCCL_BUFFSIZE=1024 VLLM_HOST_IP="$NODE1_IP" HCCL_IF_IP="$NODE1_IP" GLOO_SOCKET_I
       "async": true,
       "connector_extra_config": {
         "micro_batch_num": 2,
-        "quant_mode": 0
+        "quant_mode": 4
       }
     }
   }'
@@ -220,7 +234,7 @@ HCCL_BUFFSIZE=1024 VLLM_HOST_IP="$NODE1_IP" HCCL_IF_IP="$NODE1_IP" GLOO_SOCKET_I
       "async": true,
       "connector_extra_config": {
         "micro_batch_num": 2,
-        "quant_mode": 0
+        "quant_mode": 4
       }
     }
   }'
@@ -259,74 +273,293 @@ HCCL_BUFFSIZE=1024 VLLM_HOST_IP="$NODE2_IP" HCCL_IF_IP="$NODE2_IP" GLOO_SOCKET_I
       "async": true,
       "connector_extra_config": {
         "micro_batch_num": 2,
-        "quant_mode": 0
+        "quant_mode": 4
       }
     }
   }'
 ```
 
-异步方案先启动两个 FFN 服务，再启动 Attention 服务。三个进程中的 `num_attention_ranks`、`num_ffn_ranks`、Window 端口、`micro_batch_num` 和 Graph 模式必须一致；请求只发送到 Attention 的 `8900` 端口。
+异步方案先启动两个 FFN 服务，再启动 Attention 服务。三个进程中的 `num_attention_ranks`、`num_ffn_ranks`、Window 端口、`micro_batch_num`、`quant_mode` 和 Graph 模式必须一致；请求只发送到 Attention 的 `8900` 端口。
 
-## 5. 启动参数说明
+## 5. PD + AFD 异步方案服务拉起
 
-| 参数 | 同步方案 | 异步方案 | 作用 |
-| --- | --- | --- | --- |
-| `--model` | DSpark 权重路径 | DSpark 权重路径 | 指定两侧加载的同一套 DeepSeek-V4 权重；权重目录必须能被对应角色读取。 |
-| `--port` | Attention=`8910`，FFN=`8911` | Attention=`8900`，第一台 FFN=`8911`；第二台 FFN 使用 `--headless` | API 服务端口；用户请求只发送到 Attention。 |
-| `--served-model-name` | `dsv4-afd` / `dsv4-afd-ffn` | `dsv4-afd` / `dsv4-afd-ffn` | 注册服务名；请求中的 `model` 使用 Attention 服务名。 |
-| `--max-model-len` | `4096` | `2048` | 服务允许的最大上下文长度；需要同时满足模型 KV Cache 和显存容量。 |
-| `ASCEND_RT_VISIBLE_DEVICES` | `0,1,2,3` / `4,5` | `0,1` / `2,3,4,5,6,7` / 第二节点 `0..7` | 指定当前启动命令可见的 NPU；本指南 TP=1，可见卡数对应该角色在当前节点的本地 DP rank 数，跨节点 FFN 分别为 6 和 8，而非 DP 总数 14。 |
-| `HCCL_IF_BASE_PORT` | Attention=`51000`，FFN=`52000` | Attention=`51000`，FFN=`52000` | 为不同角色分开分配 HCCL 端口范围，避免通信组冲突。 |
-| `NODE1_IP`、`NODE2_IP` | 不使用 | 第一节点（2A+6F）、第二节点（8F）的 IP | 启动命令引用的 Shell 变量，两台节点填写相同的对应值。 |
-| `VLLM_HOST_IP`、`HCCL_IF_IP` | 不显式设置 | 第一节点使用 `$NODE1_IP`，第二节点使用 `$NODE2_IP` | 分别指定 vLLM 和 HCCL 使用的本机通信 IP。 |
-| `GLOO_SOCKET_IFNAME`、`HCCL_SOCKET_IFNAME`、`TP_SOCKET_IFNAME` | 不显式设置 | 示例为 `enp34s0f1` | 指定控制面、HCCL 和 TP 初始化使用的网卡，按各节点实际网卡名修改。 |
-| `VLLM_PLUGINS` | 包含 `afd` | 包含 `afd` | 加载 vLLM-Ascend 和 afd-plugin 的插件入口。 |
-| `--data-parallel-size` | Attention=4，FFN=2 | Attention=2，FFN 总数=14 | 当前服务角色的 DP rank 数；异步 FFN 通过 `--data-parallel-size-local` 和 `--data-parallel-start-rank` 分布到两台机器。 |
-| `--data-parallel-size-local` | 不使用 | 6F=`6`，8F=`8` | 当前节点承载的 FFN DP rank 数。 |
-| `--data-parallel-start-rank` | 不使用 | 8F=`6` | 第二台 FFN 节点的全局 DP 起始 rank。 |
-| `--data-parallel-address`、`--data-parallel-rpc-port` | 不使用 | `${NODE1_IP}:13345` | FFN 多节点 DP worker 发现和控制通信地址，统一指向第一节点（2A+6F）。 |
-| `--tensor-parallel-size` | 1 | 1（默认） | 单个 DP rank 内的 TP 规模；本指南拓扑不使用 TP 切分。 |
-| `--enable-expert-parallel` | 启用 | 启用 | 将 MoE 专家按 FFN DP rank 分布。 |
-| `--max-num-batched-tokens` | Attention=4096，FFN=8192 | 两侧=192 | 本地 scheduler/Window 的 token 容量；异步两侧必须一致。 |
-| `--max-num-seqs` | 8 | 32 | 单次调度允许的最大序列数。 |
-| `--block-size` | 128 | 128 | KV Cache block 大小。 |
-| `--tokenizer-mode deepseek_v4` | 启用 | 启用 | 使用 DeepSeek-V4 tokenizer 和模型适配。 |
-| `--safetensors-load-strategy lazy` | 启用 | 启用 | 以 lazy 方式加载 safetensors，降低启动阶段峰值内存。 |
-| `--no-enable-prefix-caching` | 启用 | 不使用 | 同步基线关闭 prefix caching；异步最终命令按验证版本保留默认配置。 |
-| `--compilation-config` | `FULL_DECODE_ONLY`，capture `[1,2,4,8,16,32]` | 同左 | 只对 decode 形状进行 ACLGraph capture/replay。 |
-| `--enable-dbo` | 启用 | 启用 | 打开 vLLM DBO/ubatching；与同步的 U2 调度或异步的 `micro_batch_num=2` 配套。 |
-| `--dbo-decode-token-threshold`、`--dbo-prefill-token-threshold` | `2`、`12` | 使用版本默认值 | 同步 recipe 用这两个阈值触发两个 decode/prefill ubatch；异步最终命令保留参考 README 的默认配置。 |
-| `--speculative-config` | 仅 Attention，DSpark 的 `num_speculative_tokens=5` | 仅 Attention，同左 | 启用 DSpark draft/proposer；FFN 不配置该参数。 |
-| `connector` | `P2pHcclAFDConnector` | `WindowAFDConnector` | 选择通信和调度协议。 |
-| `afd.role` | `attention` / `ffn` | `attention` / `ffn` | 指定当前进程属于 Attention 还是 FFN。 |
-| `afd.host`、`afd.port` | `127.0.0.1:29761` | `${NODE1_IP}:29761` | AFD 控制面 rendezvous 地址；异步所有角色必须使用第一节点（2A+6F）的可达 IP。 |
-| `afd.num_attention_ranks`、`afd.num_ffn_ranks` | `4`、`2` | `2`、`14` | 告知 Connector 全局 A/F rank 数，用于建立配对或 Window 全局 rank 空间。 |
-| `compute_gate_on_attention` | 默认关闭 | 两侧均为 `true` | Window 路径要求 Attention 生成专家路由信息；P2P 路径由 FFN 保留 Gate。 |
-| `async` | 不配置 | `true` | 打开 Window 的异步执行协议。 |
-| `connector_extra_config.micro_batch_num` | 不配置，U2 由 DBO 驱动 | `2` | Window 的物理 microbatch 数；必须和运行时 ubatch 数一致。 |
-| `connector_extra_config.quant_mode` | 不配置 | `0` | Window 量化数据格式选择，必须和已验证权重及算子包匹配。 |
-| `HCCL_BUFFSIZE` | `1024`（FFN=`2048`） | `1024` | HCCL 通信缓冲区大小，需与目标机器和已验证运行栈匹配。 |
-| `--headless` | 不使用 | 仅第二台 FFN 使用 | 让远端 FFN 作为 DP worker 加入已有服务，不创建客户端 API。 |
+下面是三机 A5 的 4P4A14F 配置。第一节点部署 4 个 Decode Attention rank 和 4 个 FFN rank，第二节点部署 8 个 FFN rank，第三节点部署 4 个 Prefill rank 和 2 个 FFN rank。客户端通过 Proxy 访问服务，Prefill 使用原生 vLLM-Ascend，Decode Attention 和 FFN 使用 AFD。
 
-## 6. 请求验证
+### 5.1 公共环境变量
 
-服务就绪后，只向 Attention 发送请求。同步入口为 `8910`，异步入口为 `8900`：
+在每个启动终端中先设置相同的公共变量。`NODE1_IP` 为 4A+4F 节点，`NODE2_IP` 为 8F 节点，`P_NODE_IP` 为 4P+2F 节点。下方引号内为占位内容，执行前必须替换为实际 IP。`afd.host` 和 FFN 的 `--data-parallel-address` 均指向 `NODE1_IP`；网卡名按实际环境修改。
+
+```bash
+export NODE1_IP="节点1的IP地址"
+export NODE2_IP="节点2的IP地址"
+export P_NODE_IP="节点3的IP地址"
+export NIC_NAME=enp34s0f1
+
+export GLOO_SOCKET_IFNAME="$NIC_NAME"
+export HCCL_SOCKET_IFNAME="$NIC_NAME"
+export TP_SOCKET_IFNAME="$NIC_NAME"
+
+export HCCL_BUFFSIZE=2560
+export VLLM_RPC_TIMEOUT=3600000
+export VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS=30000
+export HCCL_EXEC_TIMEOUT=204
+export HCCL_CONNECT_TIMEOUT=1200
+export TASK_QUEUE_ENABLE=1
+export HCCL_OP_EXPANSION_MODE=AIV
+export OMP_PROC_BIND=false
+export OMP_NUM_THREADS=10
+export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
+export MODEL_PATH=/home/models/DeepSeek-V4-Flash-DSpark
+
+export MAX_MODEL_LEN=80000
+export MAX_NUM_SEQS=48
+export MAX_NUM_BATCHED_TOKENS=480
+export MAX_NUM_BATCHED_TOKENS_PREFILL=8192
+
+export GRAPH_CONFIG='{"cudagraph_mode":"FULL_DECODE_ONLY","cudagraph_capture_sizes":[6,48,96,144,192,288]}'
+export AFD_FFN_CONFIG="{\"afd\":{\"role\":\"ffn\",\"connector\":\"WindowAFDConnector\",\"host\":\"${NODE1_IP}\",\"port\":29761,\"num_attention_ranks\":4,\"num_ffn_ranks\":14,\"compute_gate_on_attention\":true,\"async\":true,\"connector_extra_config\":{\"micro_batch_num\":2}}}"
+export AFD_ATTENTION_CONFIG="{\"afd\":{\"role\":\"attention\",\"connector\":\"WindowAFDConnector\",\"host\":\"${NODE1_IP}\",\"port\":29761,\"num_attention_ranks\":4,\"num_ffn_ranks\":14,\"compute_gate_on_attention\":true,\"async\":true,\"connector_extra_config\":{\"micro_batch_num\":2}}}"
+export SPECULATIVE_CONFIG='{"num_speculative_tokens":5,"method":"mtp","enforce_eager":false}'
+```
+
+### 5.2 第一节点：Decode Attention（4A）
+
+```bash
+export HCCL_IF_IP="$NODE1_IP"
+export VLLM_HOST_IP="$NODE1_IP"
+export ASCEND_RT_VISIBLE_DEVICES=0,1,2,3
+export HCCL_IF_BASE_PORT=51000
+export VLLM_PLUGINS=ascend,ascend_model,ascend_model_loader,ascend_kv_connector,afd
+export KV_CONSUMER_CONFIG='{"kv_connector":"MooncakeHybridConnector","kv_role":"kv_consumer","kv_port":30100,"engine_id":"1","kv_connector_extra_config":{"prefill":{"dp_size":4,"tp_size":1},"decode":{"dp_size":4,"tp_size":1},"ascend_local_comm_res_path":"/etc/hixlep"}}'
+vllm serve "$MODEL_PATH" --host 0.0.0.0 --port 8901 \
+  --served-model-name dsv4 \
+  --max-model-len "$MAX_MODEL_LEN" \
+  --max-num-batched-tokens "$MAX_NUM_BATCHED_TOKENS" \
+  --max-num-seqs "$MAX_NUM_SEQS" \
+  --data-parallel-size 4 \
+  --data-parallel-rpc-port 13400 \
+  --tensor-parallel-size 1 \
+  --enable-expert-parallel \
+  --tokenizer-mode deepseek_v4 \
+  --safetensors-load-strategy lazy \
+  --block-size 128 \
+  --gpu-memory-utilization 0.98 \
+  --kv-transfer-config "$KV_CONSUMER_CONFIG" \
+  --additional-config "$AFD_ATTENTION_CONFIG" \
+  --compilation-config "$GRAPH_CONFIG" \
+  --enable-dbo \
+  --no-enable-prefix-caching \
+  --speculative-config "$SPECULATIVE_CONFIG"
+```
+
+### 5.3 第一节点：FFN（4F）
+
+```bash
+export HCCL_IF_IP="$NODE1_IP"
+export VLLM_HOST_IP="$NODE1_IP"
+export ASCEND_RT_VISIBLE_DEVICES=4,5,6,7
+export HCCL_IF_BASE_PORT=52000
+export VLLM_PLUGINS=ascend,ascend_model,ascend_model_loader,ascend_kv_connector,afd
+vllm serve "$MODEL_PATH" --host 0.0.0.0 --port 8911 \
+  --served-model-name dsv4-afd-ffn \
+  --max-model-len "$MAX_MODEL_LEN" \
+  --max-num-batched-tokens "$MAX_NUM_BATCHED_TOKENS" \
+  --max-num-seqs "$MAX_NUM_SEQS" \
+  --data-parallel-size 14 \
+  --data-parallel-size-local 4 \
+  --data-parallel-start-rank 0 \
+  --data-parallel-address "$NODE1_IP" \
+  --data-parallel-rpc-port 13346 \
+  --tensor-parallel-size 1 \
+  --enable-expert-parallel \
+  --tokenizer-mode deepseek_v4 \
+  --safetensors-load-strategy lazy \
+  --block-size 128 \
+  --gpu-memory-utilization 0.98 \
+  --additional-config "$AFD_FFN_CONFIG" \
+  --compilation-config "$GRAPH_CONFIG" \
+  --enable-dbo
+```
+
+### 5.4 第二节点：FFN（8F）
+
+```bash
+export HCCL_IF_IP="$NODE2_IP"
+export VLLM_HOST_IP="$NODE2_IP"
+export ASCEND_RT_VISIBLE_DEVICES=0,1,2,3,4,5,6,7
+export HCCL_IF_BASE_PORT=52000
+export VLLM_PLUGINS=ascend,ascend_model,ascend_model_loader,ascend_kv_connector,afd
+vllm serve "$MODEL_PATH" \
+  --served-model-name dsv4-afd-ffn \
+  --max-model-len "$MAX_MODEL_LEN" \
+  --max-num-batched-tokens "$MAX_NUM_BATCHED_TOKENS" \
+  --max-num-seqs "$MAX_NUM_SEQS" \
+  --data-parallel-size 14 \
+  --data-parallel-size-local 8 \
+  --data-parallel-start-rank 4 \
+  --data-parallel-address "$NODE1_IP" \
+  --data-parallel-rpc-port 13346 \
+  --headless \
+  --tensor-parallel-size 1 \
+  --enable-expert-parallel \
+  --tokenizer-mode deepseek_v4 \
+  --safetensors-load-strategy lazy \
+  --block-size 128 \
+  --gpu-memory-utilization 0.98 \
+  --additional-config "$AFD_FFN_CONFIG" \
+  --compilation-config "$GRAPH_CONFIG" \
+  --enable-dbo
+```
+
+### 5.5 第三节点：FFN（2F）
+
+```bash
+export HCCL_IF_IP="$P_NODE_IP"
+export VLLM_HOST_IP="$P_NODE_IP"
+export ASCEND_RT_VISIBLE_DEVICES=6,7
+export HCCL_IF_BASE_PORT=52000
+export VLLM_PLUGINS=ascend,ascend_model,ascend_model_loader,ascend_kv_connector,afd
+vllm serve "$MODEL_PATH" \
+  --served-model-name dsv4-afd-ffn \
+  --max-model-len "$MAX_MODEL_LEN" \
+  --max-num-batched-tokens "$MAX_NUM_BATCHED_TOKENS" \
+  --max-num-seqs "$MAX_NUM_SEQS" \
+  --data-parallel-size 14 \
+  --data-parallel-size-local 2 \
+  --data-parallel-start-rank 12 \
+  --data-parallel-address "$NODE1_IP" \
+  --data-parallel-rpc-port 13346 \
+  --headless \
+  --tensor-parallel-size 1 \
+  --enable-expert-parallel \
+  --tokenizer-mode deepseek_v4 \
+  --safetensors-load-strategy lazy \
+  --block-size 128 \
+  --gpu-memory-utilization 0.98 \
+  --additional-config "$AFD_FFN_CONFIG" \
+  --compilation-config "$GRAPH_CONFIG" \
+  --enable-dbo
+```
+
+### 5.6 第三节点：Prefill（4P）
+
+Prefill 使用原生 vLLM-Ascend，不加载 `afd` 插件。
+
+```bash
+export HCCL_IF_IP="$P_NODE_IP"
+export VLLM_HOST_IP="$P_NODE_IP"
+export ASCEND_RT_VISIBLE_DEVICES=0,1,2,3
+export HCCL_IF_BASE_PORT=40000
+export VLLM_PLUGINS=ascend,ascend_model,ascend_model_loader,ascend_kv_connector
+export KV_PRODUCER_CONFIG='{"kv_connector":"MooncakeHybridConnector","kv_role":"kv_producer","kv_port":30000,"engine_id":"0","kv_connector_extra_config":{"prefill":{"dp_size":4,"tp_size":1},"decode":{"dp_size":4,"tp_size":1},"ascend_local_comm_res_path":"/etc/hixlep"}}'
+vllm serve "$MODEL_PATH" --host 0.0.0.0 --port 8900 \
+  --served-model-name dsv4 \
+  --max-model-len "$MAX_MODEL_LEN" \
+  --max-num-batched-tokens "$MAX_NUM_BATCHED_TOKENS_PREFILL" \
+  --max-num-seqs "$MAX_NUM_SEQS" \
+  --data-parallel-size 4 \
+  --data-parallel-rpc-port 13500 \
+  --tensor-parallel-size 1 \
+  --enable-expert-parallel \
+  --seed 1024 \
+  --no-disable-hybrid-kv-cache-manager \
+  --model-loader-extra-config '{"enable_multithread_load":"true","num_threads":128}' \
+  --enable-prefix-caching --safetensors-load-strategy prefetch \
+  --trust-remote-code \
+  --tokenizer-mode deepseek_v4 \
+  --tool-call-parser deepseek_v4 \
+  --enable-auto-tool-choice \
+  --reasoning-parser deepseek_v4 \
+  --gpu-memory-utilization 0.98 \
+  --enforce-eager \
+  --block-size 128 \
+  --speculative-config "$SPECULATIVE_CONFIG" \
+  --additional-config '{"ascend_compilation_config":{"enable_npugraph_ex":false,"enable_static_kernel":false},"enable_cpu_binding":true,"enable_shared_expert_dp":true,"enable_dsa_cp":false}' \
+  --kv-transfer-config "$KV_PRODUCER_CONFIG"
+```
+
+### 5.7 第三节点：Proxy
+
+以下命令需要在版本表对应的 vLLM-Ascend 源码根目录执行；如果环境中只安装了 vLLM-Ascend Python 包，需要先获取对应版本的源码。
+
+```bash
+python examples/disaggregated_prefill_v1/load_balance_proxy_server_example.py \
+  --host 0.0.0.0 \
+  --port 8001 \
+  --prefiller-hosts "$P_NODE_IP" \
+  --prefiller-ports 8900 \
+  --decoder-hosts "$NODE1_IP" \
+  --decoder-ports 8901
+```
+
+推荐启动顺序为：第一节点 FFN leader、第二和第三节点 headless FFN、第一节点 Decode Attention、第三节点 Prefill，最后启动 Proxy。所有 A/F 进程中的 A/F rank 数、Window 地址、`micro_batch_num`、`quant_mode` 和 Graph 配置必须一致。端到端请求只发送到 Proxy 的 `8001` 端口。
+
+## 6. 启动参数说明
+
+下表说明三种部署命令中的关键参数。具体取值以对应章节中已经验证的命令为准。
+
+| 参数 | 适用范围 | 说明 |
+| --- | --- | --- |
+| `MODEL_PATH` / `--model` | 所有模型服务 | DeepSeek-V4 DSpark 权重路径，各角色必须能够访问同一版本的权重。 |
+| `--port` / Proxy `--port` | API 服务 | 同步请求进入 Attention `8910`，AFD-only 请求进入 Attention `8900`，PD+AFD 请求进入 Proxy `8001`；FFN 端口不作为客户端入口。 |
+| `ASCEND_RT_VISIBLE_DEVICES` | 所有模型服务 | 指定当前进程可见的 NPU，必须与该节点承担的 P/A/F rank 数一致。 |
+| `VLLM_HOST_IP`、`HCCL_IF_IP` | 多机服务 | 使用当前节点的可达 IP；`afd.host` 和多节点 FFN 的 DP 地址统一指向 FFN leader 所在节点。 |
+| `GLOO_SOCKET_IFNAME`、`HCCL_SOCKET_IFNAME`、`TP_SOCKET_IFNAME` | 多机服务 | 指定控制面和集合通信使用的网卡，按各节点实际网卡名修改。 |
+| `VLLM_PLUGINS` | 所有模型服务 | A/F 加载 `afd`；PD 的 Prefill 只加载 vLLM-Ascend 和 KV Connector，不加载 `afd`。 |
+| `--max-model-len` | P/A/F | 最大上下文长度，需要同时满足模型配置、KV Cache 和显存容量。 |
+| `--max-num-batched-tokens`、`--max-num-seqs` | P/A/F | 控制单轮 token 和请求容量。Window A/F 按验证命令保持一致；PD Prefill 可根据 Prefill 吞吐和显存独立配置。 |
+| `--data-parallel-size` | P/A/F | 当前角色的全局 DP rank 数；多节点 FFN 填写 FFN 全局 rank 总数。 |
+| `--data-parallel-size-local`、`--data-parallel-start-rank` | 多节点 FFN | 分别指定当前节点承载的 FFN rank 数及其全局起始 rank，各节点区间不能重叠。 |
+| `--data-parallel-address`、`--data-parallel-rpc-port` | 多节点 FFN | FFN DP worker 的发现和控制地址，所有 FFN 节点必须使用同一组地址和端口。 |
+| `--tensor-parallel-size` | P/A/F | 单个 DP rank 内的 TP 规模；本指南均使用 TP1。 |
+| `--enable-expert-parallel` | P/A/F | 启用 MoE Expert Parallel。 |
+| `--block-size` | P/A/F | KV Cache block 大小，本指南使用 `128`。 |
+| `--tokenizer-mode deepseek_v4` | P/A/F | 启用 DeepSeek-V4 tokenizer 和模型适配。 |
+| `--safetensors-load-strategy` | P/A/F | 控制权重加载策略；不同角色按已验证命令使用 `lazy` 或 `prefetch`。 |
+| Prefix Caching 参数 | P/A | PD 命令中 Prefill 开启 Prefix Caching，Decode Attention 关闭；其他方案按对应命令执行。 |
+| `--compilation-config` | A/F | A/F 使用一致的 `FULL_DECODE_ONLY` 和 capture sizes；Prefill 使用 eager。 |
+| `--enable-dbo` | A/F | 启用两个 ubatch 的运行时调度，与 Window 的 `micro_batch_num=2` 配套。 |
+| `--speculative-config` | P/A | 启用 DSpark。同步和 AFD-only 仅 Attention 配置；PD 验证命令在 Prefill 和 Decode Attention 使用相同配置，FFN 不配置。 |
+| `--kv-transfer-config` | PD 的 P/A | Prefill 使用 `kv_producer`，Decode Attention 使用 `kv_consumer`；两侧 P/D 的 DP、TP 和 Mooncake 配置必须匹配。 |
+| `connector`、`afd.role` | A/F | 选择 `P2pHcclAFDConnector` 或 `WindowAFDConnector`，并声明当前进程为 `attention` 或 `ffn`。 |
+| `afd.host`、`afd.port` | A/F | AFD 控制面地址；同一拓扑中的所有 A/F 进程必须一致且可达。 |
+| `num_attention_ranks`、`num_ffn_ranks` | A/F | AFD 全局 A/F rank 数，必须与实际拓扑一致。 |
+| `compute_gate_on_attention`、`async` | Window A/F | Window 异步方案的 A/F 均设为 `true`，由 Attention 生成路由信息并启用异步协议。 |
+| `connector_extra_config.micro_batch_num` | Window A/F | Window 槽位数，本指南设为 `2`，并与运行时 ubatch 数一致。 |
+| `connector_extra_config.quant_mode` | Window A/F | A2F 通信量化模式；当前默认值和验证值均为 `4`，使用 FP8 E4M3FN hidden 和 E8M0 scale。 |
+| `HCCL_BUFFSIZE`、`HCCL_IF_BASE_PORT` | P/A/F | 分别控制 HCCL buffer 和角色通信端口范围，使用对应验证命令中的取值。 |
+| `--headless` | 非 leader FFN 节点 | 作为远端 DP worker 加入 FFN 服务，不创建 API 服务。 |
+
+## 7. 请求验证
+
+服务就绪后，按部署方案在对应节点发送请求：同步方案在 Attention 节点访问 `127.0.0.1:8910`，Window 异步 AFD-only 方案在 Attention 节点访问 `127.0.0.1:8900`，PD+Window 异步方案在 Proxy 节点访问 `127.0.0.1:8001`：
 
 ```bash
 curl -fsS http://127.0.0.1:8910/v1/chat/completions \
   -H 'Content-Type: application/json' \
   -d '{"model":"dsv4-afd","messages":[{"role":"user","content":"请用三句话介绍杭州。"}],"temperature":0,"max_tokens":64}'
 
-curl -fsS http://127.0.0.1:8900/v1/completions \
+curl http://127.0.0.1:8900/v1/chat/completions \
   -H 'Content-Type: application/json' \
-  -d '{"model":"dsv4-afd","prompt":"介绍 Attention-FFN 分离。","temperature":0,"max_tokens":32}'
+  -d '{
+    "messages":[{"role":"user","content":"你好，介绍人工智能"}],
+    "max_tokens":64,
+    "temperature":0
+  }'
+
+curl http://127.0.0.1:8001/v1/chat/completions \
+  -H 'Content-Type: application/json' \
+  -d '{
+    "messages":[{"role":"user","content":"你好，介绍人工智能"}],
+    "max_tokens":64,
+    "temperature":0
+  }'
 ```
 
-首次请求成功后，至少再发送一次相同请求和一次不同长度的请求，确认 Graph replay、U2 两个 stage 和 Window/P2P 的状态可以复用。
+首次请求成功后，至少再发送一次相同请求和一次不同长度的请求，确认服务能够持续处理请求。Graph replay、U2 两个 stage 和 Window/P2P 状态是否按预期复用，需要结合运行日志或 profiling 进一步确认。
 
-## 7. 相关链接
-- [DeepSeek-V4 Attention-FFN 分离方案](../../../docs/models/deepseek_v4/deepseek_v4_afd_guide.md)
-- [afd-plugin 仓库](https://github.com/vllm-project/afd-plugin)
-- afd-plugin PR：https://github.com/vllm-project/afd-plugin/pull/408
+## 8. 相关链接
+- [DeepSeek-V4 Attention-FFN 分离方案](https://gitcode.com/cann/cann-recipes-docs/blob/master/infer/llm/deepseek_v4/zh/deepseek_v4_afd_guide.md)
+- [afd-plugin npu/decode_async 分支](https://github.com/vllm-project/afd-plugin/tree/npu/decode_async)
 - [vLLM](https://github.com/vllm-project/vllm)
 - [vLLM-Ascend](https://github.com/vllm-project/vllm-ascend)
