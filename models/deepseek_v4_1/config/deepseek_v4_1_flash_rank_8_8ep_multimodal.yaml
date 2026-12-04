@@ -17,6 +17,7 @@ model_config:
       megamoe: ascendc  # ascendc (both), native (off), prefill_ascendc, decode_ascendc, deepgemm (Prefill; native EP Decode).
       gate_topk: ascendc
       hc_post: ascendc
+      mega_mhc: ascendc
     enable_engram: True
     enable_multi_streams: True
     enable_engram_offload: True

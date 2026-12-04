@@ -25,6 +25,7 @@ model_config:
       mega_compressor: ascendc
       mega_full_index: ascendc
       mega_reindex: ascendc
+      mega_mhc: ascendc
     enable_engram: True
     enable_multi_streams: True
     enable_engram_offload: True

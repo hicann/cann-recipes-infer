@@ -80,6 +80,7 @@ from .modules.registry import OpKernel, auto_import_modules
 from .modules.mega_config import use_mega_kernel
 from .modeling_deepseek_vision import DeepseekV41VisionModel
 from .modules.op_impls.mhc import make_identity_pre_mix, hc_pre_mix
+from .modules.op_impls.mega_mhc import _mega_mhc_input
 logger = logging.get_logger(__name__)
 
 HADAMARD_SIZE = 128
@@ -944,6 +945,7 @@ class DeepseekV41DecoderLayer(nn.Module):
         prefix: str = "",
         engram_layout: EngramLayout = None,
         is_mtp: bool = False,
+        enable_mega_mhc: bool = False,
         **kwargs,
     ):
         super().__init__()
@@ -998,6 +1000,7 @@ class DeepseekV41DecoderLayer(nn.Module):
         self.attn_norm = DeepseekV41RMSNorm(config.hidden_size, config.rms_norm_eps)
         self.ffn_norm = DeepseekV41RMSNorm(config.hidden_size, config.rms_norm_eps)
         self.norm_eps = config.rms_norm_eps
+        self.enable_mega_mhc = enable_mega_mhc
         self.cp_size = self.infer_config.parallel_config.cp_size
         self.global_rank = kwargs.get("global_rank")
 
@@ -1021,6 +1024,8 @@ class DeepseekV41DecoderLayer(nn.Module):
         engram_hashes: Optional[torch.Tensor] = None,
         engram_precomputed=None,
         engram_resource_events=None,
+        next_layer_is_engram: bool = False,
+        is_last_layer: bool = True,
         **kwargs,
     ) -> Tuple[torch.FloatTensor]:
         if self.engram is not None and (engram_hashes is not None or engram_precomputed is not None):
@@ -1029,29 +1034,44 @@ class DeepseekV41DecoderLayer(nn.Module):
                 hidden_states, engram_hashes, is_prefill=is_prefill,
                 engram_metadata=engram_metadata, image_mask=image_mask,
                 precomputed=engram_precomputed)
-        residual = hidden_states
-        hidden_states, post, comb, attn_pre = OpKernel.hc_pre(hidden_states, pre_mix,
-                                                        self.hc_attn_fn, self.hc_attn_scale,
-                                                        self.hc_attn_base, self.hc_mult, self.hc_sinkhorn_iters,
-                                                        self.norm_eps, self.hc_eps)
+        if isinstance(pre_mix, tuple):
+            # Use the mega_mhc operator before attention, excluding Engram layers.
+            prev_residual, prev_post, prev_comb, prev_pre = pre_mix
+            hidden_states, residual, post, comb, attn_pre = _mega_mhc_input(
+                self, hidden_states, prev_residual, prev_post, prev_comb, prev_pre, target="attn"
+            )
+        else:
+            residual = hidden_states
+            hidden_states, post, comb, attn_pre = OpKernel.hc_pre(hidden_states, pre_mix,
+                                                            self.hc_attn_fn, self.hc_attn_scale,
+                                                            self.hc_attn_base, self.hc_mult,
+                                                            self.hc_sinkhorn_iters,
+                                                            self.norm_eps, self.hc_eps)
 
-        hidden_states = self.attn_norm(hidden_states)
+            hidden_states = self.attn_norm(hidden_states)
         hidden_states = self.attn(
             x=hidden_states,
             attn_metadata=attn_metadata,
             is_prefill=is_prefill,
             kv_cache=kv_cache,
         )
-        hidden_states = OpKernel.hc_post(
-            hidden_states, residual, post, comb, is_prefill=is_prefill
-        )
+        if self.enable_mega_mhc:
+            # Use the mega_mhc operator after attention, including every layers.
+            hidden_states, residual, post, comb, ffn_pre = _mega_mhc_input(
+                self, hidden_states, residual, post, comb, attn_pre, target="ffn"
+            )
+        else:
+            hidden_states = OpKernel.hc_post(
+                hidden_states, residual, post, comb, is_prefill=is_prefill
+            )
 
-        residual = hidden_states
-        hidden_states, post, comb, ffn_pre = OpKernel.hc_pre(hidden_states, attn_pre, self.hc_ffn_fn, self.hc_ffn_scale,
-                                                    self.hc_ffn_base, self.hc_mult, self.hc_sinkhorn_iters,
-                                                    self.norm_eps, self.hc_eps)
+            residual = hidden_states
+            hidden_states, post, comb, ffn_pre = OpKernel.hc_pre(hidden_states, attn_pre, self.hc_ffn_fn,
+                                                        self.hc_ffn_scale, self.hc_ffn_base,
+                                                        self.hc_mult, self.hc_sinkhorn_iters,
+                                                        self.norm_eps, self.hc_eps)
 
-        hidden_states = self.ffn_norm(hidden_states)
+            hidden_states = self.ffn_norm(hidden_states)
         self.ffn.shared_expert_stream = attn_metadata.get('shared_expert_stream')
         hidden_states = self.ffn(hidden_states,
             is_prefill=is_prefill,
@@ -1063,6 +1083,8 @@ class DeepseekV41DecoderLayer(nn.Module):
             engram_resource_events=engram_resource_events,
             moe_events=attn_metadata.get("moe_events"),
         )
+        if self.enable_mega_mhc and not is_last_layer and not next_layer_is_engram:
+            return hidden_states, (residual, post, comb, ffn_pre)
         hidden_states = OpKernel.hc_post(
             hidden_states, residual, post, comb, is_prefill=is_prefill
         )
@@ -1092,6 +1114,8 @@ class DeepseekV41Model(DeepseekV41PreTrainedModel):
         super().__init__(config)
         self.config = config
         self.infer_config = infer_config
+        kernels = infer_config.model_config.custom_params.get("kernel_config", {})
+        self.enable_mega_mhc = kernels.get("mega_mhc") == "ascendc"
         self.comm_manager = comm_manager
         self.mm_quant_mode = (
             config.quant_config.mm_quant_mode
@@ -1137,6 +1161,7 @@ class DeepseekV41Model(DeepseekV41PreTrainedModel):
                     layer_idx,
                     prefix=f"layers.{layer_idx}",
                     engram_layout=self.engram_layout,
+                    enable_mega_mhc=self.enable_mega_mhc,
                     **kwargs)
                 for layer_idx in range(config.num_hidden_layers)
             ]
@@ -1621,7 +1646,7 @@ class DeepseekV41Model(DeepseekV41PreTrainedModel):
                            residual, is_prefill, cur_topk_list, input_ids, image_mask,
                            prefill_moe_global_chunks,
                            engram_hashes, pending_engram, exe_mode,
-                           engram_side_pending=None):
+                           engram_side_pending=None, next_layer_is_engram=False, is_last_layer=True):
         """Invoke one decoder layer with appropriate engram arguments."""
         layer_idx = decoder_layer.layer_idx
         consumes_engram = getattr(decoder_layer, "engram", None) is not None
@@ -1644,6 +1669,8 @@ class DeepseekV41Model(DeepseekV41PreTrainedModel):
             pre_mix,
             attn_metadata=attn_metadata,
             past_residual=residual,
+            next_layer_is_engram=next_layer_is_engram,
+            is_last_layer=is_last_layer,
             is_prefill=is_prefill,
             cur_topk_list=cur_topk_list,
             input_ids=input_ids,
@@ -1884,6 +1911,16 @@ class DeepseekV41Model(DeepseekV41PreTrainedModel):
                 ngram_shift_mask=ngram_shift_mask)
 
         for layer_idx, decoder_layer in enumerate(self.layers):
+            # if enable ced_prefill_tail, need to add one Post calculate for boundary layer.
+            needs_full_residual = (layer_idx in self.collect_layer_ids or
+                                   (is_prefill and self.enable_ced_prefill_tail
+                                    and layer_idx == self.ced_boundary + 1))
+            if needs_full_residual and isinstance(pre_mix, tuple):
+                prev_residual, prev_post, prev_comb, prev_pre = pre_mix
+                hidden_states = OpKernel.hc_post(
+                    hidden_states, prev_residual, prev_post, prev_comb, is_prefill=is_prefill
+                )
+                pre_mix = prev_pre
             # if enable ced in prefill, cutoff input ids after the boundary layer to run only swa cache
             if (is_prefill and self.enable_ced_prefill_tail and layer_idx == self.ced_boundary + 1):
                 (hidden_states, pre_mix, input_ids, image_mask, cur_topk_list,
@@ -1895,12 +1932,17 @@ class DeepseekV41Model(DeepseekV41PreTrainedModel):
             if layer_idx in self.collect_layer_ids:
                 collected_hidden_states.append(hidden_states.mean(dim=1))
             self._wait_engram_ready(decoder_layer, pending_engram, exe_mode)
+            is_last_layer = layer_idx == len(self.layers) - 1
+            next_layer_is_engram = (
+                not is_last_layer and self.layers[layer_idx + 1].engram is not None
+            )
             hidden_states, pre_mix = self._run_decoder_layer(
                 decoder_layer, hidden_states, pre_mix, attn_metadata, residual,
                 is_prefill, cur_topk_list, input_ids, image_mask,
                 prefill_moe_global_chunks,
                 engram_hashes, pending_engram, exe_mode,
-                engram_side_pending=side_pending)
+                engram_side_pending=side_pending,
+                next_layer_is_engram=next_layer_is_engram, is_last_layer=is_last_layer)
             pending_engram.pop(layer_idx, None)
         self.shared_idx = None
 

@@ -19,6 +19,7 @@ model_config:
       megamoe: ascendc  # ascendc (both), native (off), prefill_ascendc, decode_ascendc, deepgemm (Prefill; native EP Decode).
       gate_topk: ascendc
       hc_post: ascendc
+      mega_mhc: ascendc
     enable_multi_streams: True
     # Only applies to npugraph_ex; leave unset or False for eager/ge_graph.
     unsafe_skip_npugraph_capture_validation: False

@@ -47,6 +47,8 @@ from module.fuse_moe_gmm import FusedMoEGMM
 from module.linear import ColumnParallelLinear, ReplicatedLinear, VocabParallelEmbedding
 
 from .configuration_deepseek import DeepseekV41Config
+from .modules.op_impls.mega_mhc import _mega_mhc_input
+
 from .modeling_deepseek import (
     Attention,
     DeepseekV41DecoderLayer,
@@ -445,17 +447,26 @@ class DeepseekV41DSparkProposalLayer(DeepseekV41DecoderLayer):
         image_mask: Optional[torch.Tensor] = None,
         prefill_moe_global_chunks: Optional[int] = None,
         input_ids: Optional[torch.Tensor] = None,
+        is_last_layer: bool = True,
         **kwargs,
     ):
         cur_topk_list = kwargs.get("cur_topk_list")
-        residual = hidden_states
+        if isinstance(pre_mix, tuple):
+            # Use the mega_mhc operator before attention, including every layers.
+            prev_residual, prev_post, prev_comb, prev_pre = pre_mix
+            hidden_states, residual, post, comb, attn_pre = _mega_mhc_input(
+                self, hidden_states, prev_residual, prev_post, prev_comb, prev_pre, target="attn"
+            )
+        else:
+            residual = hidden_states
 
-        hidden_states, post, comb, attn_pre = OpKernel.hc_pre(hidden_states, pre_mix,
-                                                                self.hc_attn_fn, self.hc_attn_scale,
-                                                                self.hc_attn_base, self.hc_mult, self.hc_sinkhorn_iters,
-                                                                self.norm_eps, self.hc_eps)
+            hidden_states, post, comb, attn_pre = OpKernel.hc_pre(hidden_states, pre_mix,
+                                                                    self.hc_attn_fn, self.hc_attn_scale,
+                                                                    self.hc_attn_base, self.hc_mult,
+                                                                    self.hc_sinkhorn_iters,
+                                                                    self.norm_eps, self.hc_eps)
 
-        hidden_states = self.attn_norm(hidden_states)
+            hidden_states = self.attn_norm(hidden_states)
         hidden_states = self.attn(
             x=hidden_states,
             main_x=main_x,
@@ -463,14 +474,21 @@ class DeepseekV41DSparkProposalLayer(DeepseekV41DecoderLayer):
             is_prefill=False,
             kv_cache=kv_cache,
         )
-        hidden_states = OpKernel.hc_post(hidden_states, residual, post, comb)
+        if self.enable_mega_mhc:
+            # Use the mega_mhc operator after attention, including every layers.
+            hidden_states, residual, post, comb, ffn_pre = _mega_mhc_input(
+                self, hidden_states, residual, post, comb, attn_pre, target="ffn"
+            )
+        else:
+            hidden_states = OpKernel.hc_post(hidden_states, residual, post, comb)
 
-        residual = hidden_states
-        hidden_states, post, comb, ffn_pre = OpKernel.hc_pre(hidden_states, attn_pre, self.hc_ffn_fn, self.hc_ffn_scale,
-                                                    self.hc_ffn_base, self.hc_mult, self.hc_sinkhorn_iters,
-                                                    self.norm_eps, self.hc_eps)
+            residual = hidden_states
+            hidden_states, post, comb, ffn_pre = OpKernel.hc_pre(hidden_states, attn_pre, self.hc_ffn_fn,
+                                                        self.hc_ffn_scale, self.hc_ffn_base,
+                                                        self.hc_mult, self.hc_sinkhorn_iters,
+                                                        self.norm_eps, self.hc_eps)
 
-        hidden_states = self.ffn_norm(hidden_states)
+            hidden_states = self.ffn_norm(hidden_states)
         self.ffn.shared_expert_stream = attn_metadata.get('shared_expert_stream')
         hidden_states = self.ffn(hidden_states,
             is_prefill=False,
@@ -481,6 +499,8 @@ class DeepseekV41DSparkProposalLayer(DeepseekV41DecoderLayer):
             prefill_moe_global_chunks=prefill_moe_global_chunks,
             moe_events=attn_metadata.get("moe_events"),
         )
+        if self.enable_mega_mhc and not is_last_layer:
+            return hidden_states, (residual, post, comb, ffn_pre)
         hidden_states = OpKernel.hc_post(hidden_states, residual, post, comb)
         return hidden_states, ffn_pre
 
@@ -515,6 +535,7 @@ class DeepseekV41DSparkModel(DeepseekV41Model):
         self.config = config
         self.infer_config = infer_config
         kernels = infer_config.model_config.custom_params.get("kernel_config", {})
+        self.enable_mega_mhc = kernels.get("mega_mhc") == "ascendc"
         self.use_attn_prologue = kernels.get("attn_prologue") == "ascendc"
         self.use_attn_epilogue = kernels.get("attn_epilogue") == "ascendc"
         self.comm_manager = kwargs.get("comm_manager")
@@ -538,7 +559,9 @@ class DeepseekV41DSparkModel(DeepseekV41Model):
         self.hc_mult = config.hc_mult
         self.embed_tokens = None
         self.layers = nn.ModuleList([
-            DeepseekV41DSparkProposalLayer(config, infer_config, stage_idx, **kwargs)
+            DeepseekV41DSparkProposalLayer(
+                config, infer_config, stage_idx, enable_mega_mhc=self.enable_mega_mhc, **kwargs
+            )
             for stage_idx in range(config.n_mtp_layers)
         ])
         self.kv_cache = {
@@ -654,6 +677,7 @@ class DeepseekV41DSparkModel(DeepseekV41Model):
         pre_mix = make_identity_pre_mix(hidden_states, self.hc_mult)
 
         for stage_idx, layer in enumerate(self.layers):
+            is_last_layer = stage_idx == len(self.layers) - 1
             hidden_states, pre_mix = layer(
                 hidden_states,
                 main_x=main_x,
@@ -663,7 +687,8 @@ class DeepseekV41DSparkModel(DeepseekV41Model):
                 cur_topk_list=cur_topk_list,
                 input_ids=draft_input_ids,
                 image_mask=image_mask,
-                visual_embeddings=visual_embeddings
+                visual_embeddings=visual_embeddings,
+                is_last_layer=is_last_layer,
             )
         confidence_states = hc_pre_mix(hidden_states, pre_mix)
         last_mtp = self.mtp[-1]
