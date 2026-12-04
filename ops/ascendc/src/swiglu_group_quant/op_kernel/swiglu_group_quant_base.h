@@ -1010,13 +1010,12 @@ __aicore__ inline void VFProcessGroupIndexPair(const LocalTensor<int64_t>& yLoca
         RegTensor<int32_t> countWords;
         RegTensor<int32_t> origin;
         RegTensor<int32_t> sum;
-        RegTensor<int64_t> zeroReg64;
+        RegTensor<int32_t> sumPair;
         MaskReg pregMain = CreateMask<int32_t, AscendC::MicroAPI::MaskPattern::ALL>();
         MaskReg pregMerge = CreateMask<int32_t, AscendC::MicroAPI::MaskPattern::VL1>();
         MaskReg pregMerge64 = CreateMask<int64_t, AscendC::MicroAPI::MaskPattern::VL1>();
         MaskReg pregLoop;
         Duplicate(zeroReg, static_cast<int32_t>(0), pregMain);
-        Duplicate(zeroReg64, static_cast<int64_t>(0), pregMain);
         Duplicate(sum, static_cast<int32_t>(0), pregMain);
         uint32_t sreg = totalWords;
         for (uint16_t i = 0; i < loopCount; i++) {
@@ -1033,10 +1032,9 @@ __aicore__ inline void VFProcessGroupIndexPair(const LocalTensor<int64_t>& yLoca
             DataCopy(origin, yLocalAddr32);
             Add(sum, sum, origin, pregMerge);
         }
-        // Write the full aligned 8 bytes (zero high word first, then the int32 sum) so the caller can
-        // read the result as int64; a 4-byte-offset store would be an unaligned UB access.
-        DataCopy(yLocalAddr, zeroReg64, pregMerge64);
-        DataCopy(yLocalAddr32, sum, pregMerge);
+        // Merge {lo32=sum, hi32=0} into one int64 register and store 8 bytes once, avoiding overlapping writes.
+        Interleave(sumPair, oddWords, sum, zeroReg);
+        DataCopy(yLocalAddr, (RegTensor<int64_t>&)sumPair, pregMerge64);
     }
 }
 
