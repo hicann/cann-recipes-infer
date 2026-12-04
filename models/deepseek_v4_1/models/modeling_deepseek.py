@@ -833,6 +833,38 @@ class Attention(nn.Module):
         dist.all_reduce(output, group=self.comm_manager.get_group("oproj_tp_group"))
         return output
 
+    def forward_with_mega_decode(self, x, attn_metadata=None, is_prefill=True, kv_cache=None, **kwargs):
+        if attn_metadata is None or not attn_metadata.get("use_mega_mlav2", False):
+            return Attention.forward(self, x, attn_metadata, is_prefill, kv_cache, **kwargs)
+        return self.forward_mega_decode(x, attn_metadata, kv_cache)
+
+    def forward_mega_decode(self, x, attn_metadata, kv_cache):
+        backend = self.mega_mlav2_backend
+        if self.low_latency_tp:
+            if backend.is_producer:
+                window, q = self.attention_prolog_mla_rank(x, attn_metadata, False, kv_cache)
+                if self.is_index_source:
+                    wait_event(True, attn_metadata["attention_events"]["separate_mla"], SEPARATE_MLA_DONE)
+                out = backend.produce(q, attn_metadata, window, kv_cache.cmp_cache, kv_cache.shared_idx)
+                start = self.attn_tp_rank * self.num_heads_per_rank
+                output = self.attn_post(out[:, start:start + self.num_heads_per_rank].contiguous(), attn_metadata)
+            else:
+                output = backend.run(
+                    x, attn_metadata, kv_cache.win_kv, attn_metadata["cache_slot_mapping"]["win_kv"])
+            dist.all_reduce(output, group=self.comm_manager.get_group("oproj_tp_group"))
+            return output
+        if self.layer_idx == 0 or (attn_metadata.get("is_ced_prefill_tail", False)
+                                   and self.layer_idx == self.ced_boundary + 1):
+            # Event 1 publishes sparse-attention metadata, as in sparse_attn.
+            wait_event(self.enable_multi_streams, attn_metadata["metadata_event"], 1)
+        if backend.is_producer:
+            window, qr, q = self.compute_win_cache(x, kv_cache, attn_metadata)
+            offset = attn_metadata["block_table"]["win_kv"].numel() * window.shape[1]
+            compressed, indices = self.compute_comp_kv(x, qr, kv_cache, attn_metadata, False, offset)
+            out = backend.produce(q, attn_metadata, window, compressed, indices)
+            return self.attn_post(out, attn_metadata)
+        return backend.run(x, attn_metadata, kv_cache.win_kv, attn_metadata["cache_slot_mapping"]["win_kv"])
+
     def select_kv(self, cache, topk_ids, block_table, attn_metadata = None):
         # cache: [num_blocks, block_size, N, D]
         # topk_ids: [T, K] (or [T, 1, K])
@@ -1773,6 +1805,16 @@ class DeepseekV41Model(DeepseekV41PreTrainedModel):
         return (hidden_states, pre_mix, input_ids, image_mask, cur_topk_list,
                 tail_attn_metadata, prefill_moe_global_chunks)
 
+    def forward_with_mega_decode(self, input_ids, position_ids, attn_metadata=None, is_prefill=False,
+                                 cur_topk_list=None, visual_embeddings=None):
+        if not is_prefill and attn_metadata.get("use_mega_mlav2", False):
+            attn_metadata["mega_mla_v2_inputs"] = {}
+            if self.mega_mla_v2_source_query_shapes:
+                from .modules.mega_mlav2 import prepare_source_inputs
+                prepare_source_inputs(attn_metadata, self.mega_mla_v2_source_query_shapes)
+        return DeepseekV41Model.forward(
+            self, input_ids, position_ids, attn_metadata, is_prefill, cur_topk_list, visual_embeddings)
+
     @add_start_docstrings_to_model_forward(DEEPSEEKV41_INPUTS_DOCSTRING)
     def forward(
         self,
@@ -2381,7 +2423,14 @@ class DeepseekV41ForCausalLM(DeepseekV41PreTrainedModel):
                     if release_layer is not None:
                         release_layer(module)
 
-        if not self.is_mtp:
+        kernel_config = self.infer_config.model_config.custom_params.get("kernel_config", {})
+        mega_mlav2 = kernel_config.get("mega_mlav2", "native")
+        if mega_mlav2 not in ("native", "ascendc"):
+            raise ValueError("kernel_config.mega_mlav2 must be native or ascendc")
+        if mega_mlav2 == "ascendc" and not self.is_mtp:
+            from .modules.mega_mlav2 import initialize_mega_mla_v2
+            initialize_mega_mla_v2(self)
+        elif not self.is_mtp:
             self._initialize_mega_modules()
 
     @staticmethod
@@ -2776,6 +2825,22 @@ class DeepseekV41ForCausalLM(DeepseekV41PreTrainedModel):
             attention.compressor.warmup_mega(x, metadata, cache)
         if attention.indexer is not None and attention.indexer.fused is not None:
             attention.indexer.fused.warmup(x, metadata, cache, attention.config)
+
+    def preprocess_mega_decode_inputs(self, model_inputs, is_prefill=False, **kwargs):
+        model_inputs = DeepseekV41ForCausalLM.preprocess_model_inputs(self, model_inputs, is_prefill, **kwargs)
+        metadata = model_inputs["attn_metadata"]
+        if is_prefill:
+            metadata["use_mega_mlav2"] = False
+            return model_inputs
+        from .modules.mega_mlav2 import QUERY_ROW_ALIGNMENT, warmup_mega_mla_v2
+
+        # Position IDs contain one entry per packed query row, including decode padding.
+        query_rows = metadata["position_ids"].numel()
+        metadata["use_mega_mlav2"] = query_rows > 0 and query_rows % QUERY_ROW_ALIGNMENT == 0
+        # The runner warms Decode with the configured padded batch and KV page tables.
+        if metadata["use_mega_mlav2"] and model_inputs["forward_metadata"].is_warm_up:
+            warmup_mega_mla_v2(self, metadata, query_rows)
+        return model_inputs
 
     def preprocess_model_inputs(self, model_inputs: Dict, is_prefill=False, **kwargs):
         model_inputs = dict(model_inputs)
