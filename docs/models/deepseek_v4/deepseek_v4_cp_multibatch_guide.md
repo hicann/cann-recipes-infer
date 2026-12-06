@@ -116,7 +116,7 @@ padding 有效性由 valid length、valid row index 或 `slot == -1` 判定；to
 
 图 1：DeepSeek-V4 Prefill CP 多 Batch 整体流程
 
-流程图以 Engine、DecoderLayer 循环和模型输出为主干，左侧展开 `get_cp_window` 与 Compressor 的通信细节，右侧展开 MLA Prolog、Lightning Indexer、SAS 和 Attention Post 的层内关系。 绿色模块表示 CP 新增逻辑，浅黄色模块表示既有模型路径上的 CP 适配，蓝色椭圆表示 CP collective。阅读时可沿中间主干自上而下理解请求布局变化，再分别查看 Window、压缩 KV/state 和 last-token 三类通信载荷。
+流程图以 Engine、DecoderLayer 循环和模型输出为主干，左侧展开 `get_cp_window` 与 Compressor 的通信细节，右侧展开 MLA Prolog、Lightning Indexer、SAS 和 Attention Post 的层内关系。绿色模块表示 CP 新增逻辑，浅黄色模块表示既有模型路径上的 CP 适配，蓝色椭圆表示 CP collective。阅读时可沿中间主干自上而下理解请求布局变化，再分别查看 Window、压缩 KV/state 和 last-token 三类通信载荷。
 
 ### 设计原则
 
