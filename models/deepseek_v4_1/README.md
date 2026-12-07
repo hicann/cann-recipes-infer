@@ -179,7 +179,7 @@ scheduler_config:
 | `gate_topk` | `ascendc` / `tilelang` | `ascendc` | MoE gate TopK。 |
 | `indexer_prolog_qw` | `native` / `ascendc` | `ascendc` | Lightning Indexer QW 前处理。 |
 | `megamoe` | `native` / `ascendc` / `prefill_ascendc` / `decode_ascendc` / `deepgemm` | MoE EP 默认 `ascendc`，其他默认 `native` | `ascendc` 开启 Prefill 和 Decode（不支持 MoE TP），`native` 关闭，`prefill_ascendc` 和 `decode_ascendc` 仅开启对应阶段，`deepgemm` 仅用于主模型 Prefill，主模型 Decode 和 DSpark 均走原生 EP 的 MC2 dispatch/combine，执行模式沿用 `exe_mode`。 |
-| `engram` | `native` / `tilelang` | `native` | TileLang 实现仅在 prefill 阶段生效，decode 仍走 native 路径。 |
+| `engram` | `native` / `tilelang` / `ascendc` | `native` | `ascendc` 使用 `cann_ops_transformer_experimental` 注册的 Engram Gate DSL 算子。TileLang 仅在 Prefill 生效。 |
 
 **DSpark 合图解码。** 8 卡多模态 TP、8EP 和 8EP/8CP 示例均设置 `speculative_config.enable_drafter_fused_decode: True`。该开关仅适用于 `deepseek_v4_1`、`method: dspark`、`num_speculative_tokens > 0`，不支持 P/D 分离或 Attention/FFN 分离（AFD）。支持 `eager` 和 `npugraph_ex`，其中 `npugraph_ex` 将主模型验证、拒绝采样和下一轮草稿生成编译为一张图。
 

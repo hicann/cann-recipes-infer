@@ -43,10 +43,10 @@ from module.linear import VocabParallelEmbedding, ReplicatedLinear, set_weight_a
 def _get_engram_kernel(infer_config: InferenceConfig) -> str:
     kernel_config = infer_config.model_config.custom_params.get("kernel_config", {})
     kernel = kernel_config.get("engram", "native")
-    if kernel not in ("native", "tilelang"):
+    if kernel not in ("native", "tilelang", "ascendc"):
         raise ValueError(
             f"Unsupported kernel implementation {kernel!r} for 'engram'. "
-            "Expected 'native' or 'tilelang'."
+            "Expected 'native', 'tilelang' or 'ascendc'."
         )
     return kernel
 
@@ -582,6 +582,11 @@ class Engram(nn.Module):
         self.hc_mult = config.hc_mult
         self.layer_hash_index = engram_layout.layer_ids.index(layer_id)
 
+        if self.engram_kernel == "ascendc":
+            import cann_ops_transformer_experimental.ops.engram.engram_gate_dsl
+
+            self.engram_gate_op = torch.ops.cann_ops_transformer.ds41.engram_gate
+
         self.multi_head_embedding = MultiHeadEmbedding(
             engram_layout.num_embeddings[self.layer_hash_index],
             engram_layout.head_dim,
@@ -617,9 +622,11 @@ class Engram(nn.Module):
         """Stage 2: wkv projection — Cube-heavy, does not depend on hidden_states.
 
         For prefill with the TileLang backend: return (kv_bf16, weight_fused) where
-        kv_bf16 is [T, hc)mult+1, D] bfloat16 (unsplit) and weight_fused is
+        kv_bf16 is [T, hc_mult+1, D] bfloat16 (unsplit) and weight_fused is
         [hc_mult, D] float32 (from fused_weight kernel).
-        Otherwise returns (key, value, weight) through the native PyTorch path.
+        The AscendC DSL entry takes split KV: BF16 key [T, hc_mult, D],
+        BF16 value [T, D], and FP32 weight [hc_mult, D].
+        The native path returns the same tuple with an FP32 key.
         """
         kv = self.wkv(embeddings)
         if is_prefill and self.engram_kernel == "tilelang":
@@ -633,14 +640,18 @@ class Engram(nn.Module):
                 self.k_weight.to(torch.bfloat16),
             )
             return kv, weight_fused
-        key, value = kv.split([self.hc_mult * self.hidden_size, self.hidden_size], dim=-1)
-        key = key.float().unflatten(-1, (self.hc_mult, self.hidden_size))
         weight = self.q_weight.float() * self.k_weight.float()
+        if self.engram_kernel == "ascendc":
+            kv = kv.to(torch.bfloat16)
+        key, value = kv.split([self.hc_mult * self.hidden_size, self.hidden_size], dim=-1)
+        if self.engram_kernel == "ascendc":
+            key = key.unflatten(-1, (self.hc_mult, self.hidden_size)).contiguous()
+            return key, value.contiguous(), weight
+        key = key.float().unflatten(-1, (self.hc_mult, self.hidden_size))
         return key, value, weight
 
     def precompute(self, engram_hash, is_prefill=False):
-        """Run Stage 1 + Stage 2 together.  Returns (key, value, weight)
-        for decode or (kv_bf16, weight_fused) for prefill."""
+        """Run embedding lookup and the backend-specific KV projection."""
         embeddings = self.precompute_embeddings(engram_hash, is_prefill=is_prefill)
         return self.precompute_kv(embeddings, is_prefill=is_prefill)
 
@@ -649,19 +660,17 @@ class Engram(nn.Module):
         """Stage 3: gating — depends on hidden_states.
 
         hidden_states: [T, HC_MULT, D]
-        precomputed: optional (key, value, weight) from the native backend,
-                     or (kv_bf16, weight_fused) from TileLang prefill.
+        precomputed: optional KV inputs prepared by precompute_kv().
         image_mask: True at image spans, where the gate shuts for pass-through.
         """
+        if precomputed is None:
+            embeddings = self.precompute_embeddings(engram_hash, is_prefill=is_prefill)
+            precomputed = self.precompute_kv(embeddings, is_prefill=is_prefill)
+
         if is_prefill and self.engram_kernel == "tilelang":
             from tile_kernels.engram import engram_gate_fwd
 
-            if precomputed is not None:
-                kv, weight_fused = precomputed
-            else:
-                embeddings = self.precompute_embeddings(engram_hash, is_prefill=is_prefill)
-                kv, weight_fused = self.precompute_kv(embeddings, is_prefill=is_prefill)
-
+            kv, weight_fused = precomputed
             output, _, _, _, _ = engram_gate_fwd(
                 hidden_states,
                 kv,
@@ -674,14 +683,13 @@ class Engram(nn.Module):
             )
             return output
 
-        # Native PyTorch path for decode and for prefill without TileLang.
-        engram_metadata = engram_metadata or {}
-
-        if precomputed is not None:
-            key, value, weight = precomputed
-        else:
-            embeddings = self.precompute_embeddings(engram_hash, is_prefill=is_prefill)
-            key, value, weight = self.precompute_kv(embeddings)
+        key, value, weight = precomputed
+        if self.engram_kernel == "ascendc":
+            mask = image_mask.contiguous() if image_mask is not None else None
+            return self.engram_gate_op(
+                hidden_states.contiguous(), key, value, weight, mask,
+                eps=self.eps, clamp_value=self.clamp_value,
+            )
 
         h, eps = hidden_states.float(), self.eps
         # normalized per (token, hc copy) over `dim`, NOT jointly over the copies

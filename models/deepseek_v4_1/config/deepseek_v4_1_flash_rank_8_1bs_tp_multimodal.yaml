@@ -16,6 +16,7 @@ model_config:
     unsafe_skip_npugraph_capture_validation: True
     low_latency_tp: True
     kernel_config:
+      engram: ascendc
       mega_mlav2: ascendc
       mega_mla: native
       indexer_prolog_qw: ascendc
