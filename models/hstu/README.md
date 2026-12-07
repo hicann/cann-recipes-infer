@@ -112,10 +112,9 @@ source /usr/local/Ascend/nnal/atb/set_env.sh
 
 2. RecSDK算子库安装
 
-从[RecSDK](https://gitcode.com/Ascend/RecSDK)库下载适配代码：
+继续在上述应用补丁时进入的 `cann-recipes-infer/models/hstu` 目录中，从[RecSDK](https://gitcode.com/Ascend/RecSDK)库下载适配代码。若独立执行本节，请先在 cann-recipes-infer 仓库根目录执行 `cd models/hstu`。
 
 ```bash
-cd cann-recipes-infer/models/hstu/
 git clone https://gitcode.com/Ascend/RecSDK.git
 ```
 

@@ -118,7 +118,7 @@ pip uninstall -y sglang
    ```shell
    cd  ./python/
    cp  ../../cann-recipes-infer/integration/sglang/llada2.x/install_sglang_dev.sh ./
-   cp pyproject_npu.toml.toml pyproject.toml
+   cp pyproject_npu.toml pyproject.toml
    chmod +x install_sglang_dev.sh
    ./install_sglang_dev.sh
    ```
@@ -183,6 +183,9 @@ pip uninstall -y sglang
     ```
 
 ## gms8k精度测试，修改对应的模型和算法
+
+以下编辑和测试命令均在 SGLang 仓库根目录执行。若完成上述安装后仍位于 `sglang/python/`，请先执行 `cd ..` 返回根目录。
+
 ```shell
 vim test/registered/dllm/test_llada2_mini_ascend.py
 ```
@@ -226,7 +229,7 @@ llada2.0 对应参数:
 ```
 执行脚本
 ```shell
-python test_llada2_mini_ascend.py
+python test/registered/dllm/test_llada2_mini_ascend.py
 ```
 
 ## 附录
