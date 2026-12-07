@@ -538,6 +538,18 @@ def prepare_slot_mapping(
     """Compute slot mapping for each cache type from position_ids and block_tables."""
     slot_mapping_by_key: Dict[str, torch.Tensor] = {}
 
+    # Everything stays on device: no host sync per step. `output_size` is passed
+    # so repeat_interleave does not reduce the repeat counts to infer the length.
+    cu_q = actual_seq_lengths_cu_q
+    row_starts = torch.cat([cu_q.new_zeros(1), cu_q[:-1]])
+    q_lens = cu_q - row_starts
+    num_tokens = position_ids.numel()
+    rows = torch.repeat_interleave(
+        torch.arange(q_lens.shape[0], device=position_ids.device),
+        q_lens,
+        output_size=num_tokens,
+    )
+
     for manager in kv_cache_manager.single_type_managers:
         manager_key = manager.manager_key
         # Mamba state is addressed by block_table directly (one state block per
@@ -554,42 +566,26 @@ def prepare_slot_mapping(
         if compress_ratio > 1:
             continue
 
-        slot_mappings = []
-        for idx in range(actual_seq_lengths_cu_q.shape[0]):
-            # Split position_ids for single batch
-            start_idx = 0 if idx == 0 else actual_seq_lengths_cu_q[idx - 1].item()
-            end_idx = actual_seq_lengths_cu_q[idx].item()
-            tmp_position_ids = position_ids[start_idx: end_idx]
+        null_block = manager.block_pool.get_null_block()
+        if manager.attn_type == "RingCache":
+            block_ids = block_table[rows, 0]
+            slot_mapping = block_ids * cur_block_size + position_ids % cur_block_size
+            # Only the current tail of each request survives; older writes would
+            # collide after wrapping.
+            within_request = torch.arange(num_tokens, device=position_ids.device) - row_starts[rows]
+            slot_mapping = slot_mapping.masked_fill(
+                (within_request < q_lens[rows] - cur_block_size) | (block_ids == null_block), -1
+            )
+            slot_mapping_by_key[manager_key] = slot_mapping
+            continue
 
-            if manager.attn_type == "RingCache":
-                block_id = block_table[idx, 0]
-                temp_slot_mapping = block_id * cur_block_size + tmp_position_ids % cur_block_size
-                # Only the current tail survives; older writes would collide after wrapping.
-                temp_slot_mapping[:-cur_block_size] = -1
-                temp_slot_mapping.masked_fill_(block_id == manager.block_pool.get_null_block(), -1)
-                slot_mappings.append(temp_slot_mapping)
-                continue
-
-            # Compute block indices and offsets from position_ids
-            block_indices = tmp_position_ids // cur_block_size
-            position_offsets = tmp_position_ids % cur_block_size
-            max_block_index = int(block_indices.max().item()) if block_indices.numel() > 0 else -1
-            if max_block_index >= block_table.shape[1]:
-                raise ValueError(
-                    f"block_indices out of range for manager_key={manager_key}: "
-                    f"max_index={max_block_index}, block_table_width={block_table.shape[1]}"
-                )
-
-            # block_table[idx] shape: (max_block_num)
-            # Gather block IDs using block_indices
-            # For each position, get the corresponding block_id from block_table
-            block_ids = torch.gather(block_table[idx], dim=0, index=block_indices)
-
-            # Compute slot mapping: block_id * block_size + offset
-            temp_slot_mapping = block_ids * cur_block_size + position_offsets
-            slot_mappings.append(temp_slot_mapping)
-
-        total_slot_mapping = torch.cat(slot_mappings)
-        slot_mapping_by_key[manager_key] = total_slot_mapping
+        block_indices = position_ids // cur_block_size
+        flat_block_table = block_table.view(-1)
+        block_ids = flat_block_table.gather(
+            0,
+            rows * block_table.shape[1] + block_indices,
+        )
+        slot_mapping = block_ids * cur_block_size + position_ids % cur_block_size
+        slot_mapping_by_key[manager_key] = slot_mapping
 
     return slot_mapping_by_key

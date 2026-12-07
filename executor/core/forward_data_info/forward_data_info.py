@@ -22,6 +22,10 @@ import torch
 from executor.utils.forward_metadata import get_forward_metadata, set_forward_metadata
 
 
+def _tolist_or_none(tensor: Optional[torch.Tensor]) -> Optional[list]:
+    return None if tensor is None else tensor.tolist()
+
+
 @dataclass
 class Logprobs:
     """
@@ -458,7 +462,7 @@ class Batch:
         request_indices = list(range(len(self.requests)))
         cp_metadata = getattr(forward_metadata, "cp_metadata", None)
         if is_prefill and cp_metadata is not None and cp_metadata.enabled:
-            request_indices = cp_metadata.output_request_indices.detach().cpu().tolist()
+            request_indices = cp_metadata.output_request_indices.tolist()
 
         # MTP and DSpark both expose speculative verification through draft_info.
         # Keep this explicit so acceptance metrics are only updated for a
@@ -474,6 +478,20 @@ class Batch:
                 f"kv_len batch size {total_lens.shape[0]} does not match request count {len(request_indices)}"
             )
 
+        accepted_counts = _tolist_or_none(getattr(self.draft_info, "accepted_num", None))
+        computed_lens = _tolist_or_none(
+            self.draft_info.progress_base(total_lens, is_prefill) if self.draft_info else total_lens
+        )
+        next_token_ids = _tolist_or_none(next_tokens)
+
+        batch_logprobs = None
+        if logprobs_tensors is not None:
+            batch_logprobs = LogprobsTensors(
+                logprob_token_ids=logprobs_tensors.logprob_token_ids.detach().cpu(),
+                logprobs_tensors=logprobs_tensors.logprobs_tensors.detach().cpu(),
+                selected_token_ranks=logprobs_tensors.selected_token_ranks.detach().cpu(),
+            )
+
         for output_idx, request_idx in enumerate(request_indices):
             request = self.requests[request_idx]
             accepted_count = None
@@ -482,17 +500,18 @@ class Batch:
             if self.draft_info:
                 # Draft state holds the same selected rows as the tensors above.
                 state = self.draft_info.select(output_idx)
-                accepted_count = int(state.accepted_num.item()) if state.accepted_num is not None else None
-                state.update_request(request, is_prefill)
-                computed_lens = self.draft_info.progress_base(total_lens, is_prefill)
-            else:
-                computed_lens = total_lens
-
-            if next_tokens is not None:
-                if accepted_count is not None:
-                    request_next_tokens = next_tokens[output_idx, :accepted_count + 1].tolist()
+                accepted_count = accepted_counts[output_idx] if accepted_counts is not None else None
+                if isinstance(state, MTPInfo):
+                    state_accepted_count = None if is_prefill else accepted_count
+                    request.update_mtp_info(state_accepted_count, state.spec_tokens)
                 else:
-                    request_next_tokens = next_tokens[output_idx].tolist()
+                    state.update_request(request, is_prefill)
+
+            if next_token_ids is not None:
+                if accepted_count is not None:
+                    request_next_tokens = next_token_ids[output_idx][:accepted_count + 1]
+                else:
+                    request_next_tokens = next_token_ids[output_idx]
                 old_output_len = len(request.output_id_list)
                 request.output_id_list += request_next_tokens
                 if eos_token_ids and request.eos_output_len is None:
@@ -502,12 +521,12 @@ class Batch:
                             break
                 next_tokens_by_request[request.request_id] = request_next_tokens
 
-            if logprobs_tensors is not None:
-                request_logprobs = logprobs_tensors.filter(output_idx, accepted_count)
+            if batch_logprobs is not None:
+                request_logprobs = batch_logprobs.filter(output_idx, accepted_count)
                 request.output_logprobs += request_logprobs
 
             if computed_lens is not None:
-                request.computed_len = computed_lens[output_idx].item()
+                request.computed_len = computed_lens[output_idx]
                 if accepted_count is not None:
                     request.computed_len += accepted_count
             elif accepted_count is not None:
