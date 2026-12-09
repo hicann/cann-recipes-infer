@@ -490,7 +490,7 @@ def _mega_full_index_fake(x, qr, qr_scale, weights, cos, sin, latent, k_cache,
 
 # Ascend ACL tensor formats (ND/FRACTAL_NZ) and Mega Indexer page-rounded capacity bounds.
 ACL_FORMAT_ND, ACL_FORMAT_FRACTAL_NZ = 2, 29
-MEGA_INDEXER_MIN_CAPACITY, MEGA_INDEXER_MAX_CAPACITY = 512, 16384
+MEGA_INDEXER_MIN_CAPACITY, MEGA_INDEXER_MAX_CAPACITY = 512, 1048576
 
 _REINDEX_BACKENDS = weakref.WeakValueDictionary()
 
