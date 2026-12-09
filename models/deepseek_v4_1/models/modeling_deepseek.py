@@ -1072,7 +1072,6 @@ class DeepseekV41DecoderLayer(nn.Module):
                                                         self.norm_eps, self.hc_eps)
 
             hidden_states = self.ffn_norm(hidden_states)
-        self.ffn.shared_expert_stream = attn_metadata.get('shared_expert_stream')
         hidden_states = self.ffn(hidden_states,
             is_prefill=is_prefill,
             cur_topk_list=cur_topk_list,
@@ -2020,7 +2019,10 @@ class DeepseekV41ForCausalLM(DeepseekV41PreTrainedModel):
         self.rank_offset = int(os.getenv("RANK_OFFSET", "0"))
         self.global_rank = self.local_rank + self.rank_offset
         self.world_size = self.infer_config.parallel_config.world_size
-        kwargs = {"global_rank": self.global_rank}
+        kwargs = {
+            "global_rank": self.global_rank,
+            "shared_expert_stream": self.attention_data.shared_expert_stream,
+        }
         if not self.is_mtp:
             self.with_engram = True
         else:

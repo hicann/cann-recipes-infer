@@ -21,7 +21,6 @@ import os
 from typing import List, Optional, Tuple, Dict, Iterable, Set
 
 import torch
-import torch.utils.checkpoint
 
 from torch import nn
 import torch.distributed as dist
@@ -33,15 +32,17 @@ from transformers.cache_utils import Cache
 from transformers.modeling_utils import PreTrainedModel
 from transformers.utils import logging
 
+from executor.core.config import (
+    CommManager, DataConfig, InferenceConfig, ModelConfig, ParallelConfig, PlatformVersion, SchedulerConfig,
+)
 from executor.utils import (
     override, weight_dequant, calc_moe_hccl_buffer_size,
-    init_comm_group, get_default_group)
+    get_default_group)
 
 from executor.model_loader.weight_utils import default_weight_loader
 from executor.utils import superkernel_scope
 from executor.utils.stream_utils import (
-    create_event, create_stream, npu_stream_switch,
-    record_event, record_stream, wait_event)
+    create_event, create_stream)
 from module.linear import (
     ColumnParallelLinear,
     ReplicatedLinear,
@@ -50,7 +51,7 @@ from module.linear import (
     VocabParallelEmbedding
     )
 from module.fuse_moe_gmm import FusedMoEGMM
-from module.quantization.mxfp8 import reshape_mx_scale
+from module.moe import MoE
 from .configuration_glm import GlmMoeDsaConfig
 from .custom_op_loader import (
     load_offload_gather_op,
@@ -62,7 +63,7 @@ from .custom_op_loader import (
 # Mount the custom offload-gather op onto torch_npu (no-op if not installed); see custom_op_loader.
 load_offload_gather_op()
 register_offload_ge_converter()
-from .modules import one_hot, DeepseekV3RMSNorm, _init_rope
+from .modules import DeepseekV3RMSNorm, _init_rope
 from .indexer import GlmMoeDsaIndexer
 from .offload_cache import OffloadCache
 from .shared_indexer_offload import (
@@ -76,6 +77,39 @@ from .avsg_offload import (
 )
 
 logger = logging.get_logger(__name__)
+
+
+def build_moe_infer_config(runner_settings, world_size, global_rank):
+    model = runner_settings["model_config"]
+    parallel = runner_settings["parallel_config"]
+    return InferenceConfig(
+        model_config=ModelConfig(
+            model_name="glm_5_2",
+            exe_mode=runner_settings.get("exe_mode", "eager"),
+            platform_version=PlatformVersion.from_value(model.get("platform_version", "A3")),
+            force_eplb=model.get("perfect_eplb", False),
+            custom_params={
+                **model.get("custom_params", {}),
+                "enable_multi_streams": model.get("enable_multi_streams", False),
+            },
+        ),
+        parallel_config=ParallelConfig(
+            world_size=world_size,
+            global_rank=global_rank,
+            attn_tp_size=parallel.get("attn_tp_size", 1),
+            attn_dp_size=parallel.get("attn_dp_size", 1),
+            embed_tp_size=parallel.get("embed_tp_size", 1),
+            embed_dp_size=parallel.get("embed_dp_size", 1),
+            lmhead_tp_size=parallel.get("lmhead_tp_size", parallel.get("embed_tp_size", 1)),
+            dense_tp_size=parallel.get("dense_tp_size", 1),
+            o_proj_tp_size=parallel.get("oproj_tp_size", 1),
+            cp_size=parallel.get("cp_size", 1),
+            moe_tp_size=parallel.get("moe_tp_size", 1),
+            moe_ep_size=parallel.get("moe_ep_size", 1),
+        ),
+        data_config=DataConfig(),
+        scheduler_config=SchedulerConfig(),
+    )
 
 
 class GlmFFN(nn.Module):
@@ -178,526 +212,6 @@ class GlmMoeDsaMLP(GlmFFN):
             dist.all_reduce(down_proj, group=self.hccl_comm_dict.get("dense_tp_group", None))
 
         return down_proj
-
-
-class GlmMoeDsaSharedExpert(GlmFFN):
-    def __init__(self, config, runner_settings, is_moe_layer=False, prefix="", **kwargs):
-        super().__init__(config, runner_settings, prefix, **kwargs)
-        self.runner_settings = runner_settings
-        self.mm_quant_mode = (
-            config.quant_config.mm_quant_mode
-            if config.quant_config is not None
-            else "w16a16")
-        self.moe_tp_size = self.runner_settings.get("parallel_config").get("moe_tp_size", 1)
-        self.config = config
-        self.hidden_size = config.hidden_size
-        self.is_moe_layer = is_moe_layer
-        self.hccl_comm_dict = kwargs.get("hccl_comm_dict", None)
-        self.gate_up_proj = MergedColumnParallelLinear(
-            input_size=self.hidden_size,
-            output_sizes=[config.moe_intermediate_size * config.n_shared_experts] * 2,
-            bias=False,
-            tp_size=self.moe_tp_size,
-            tp_rank=dist.get_rank(self.hccl_comm_dict.get("moe_tp_group")) if self.moe_tp_size > 1 else 0,
-            quant_config=config.quant_config,
-            prefix=f"{prefix}.gate_up_proj")
-        self.down_proj = RowParallelLinear(
-            config.moe_intermediate_size * config.n_shared_experts,
-            config.hidden_size,
-            bias=False,
-            tp_size=self.moe_tp_size,
-            tp_rank=dist.get_rank(self.hccl_comm_dict["moe_tp_group"]) if self.moe_tp_size > 1 else 0,
-            quant_config=config.quant_config,
-            prefix=f"{prefix}.down_proj")
-
-    def forward(self, x):
-        down_proj = self.ffn_forward(x)
-        return down_proj
-
-
-class GlmMoeDsaMoE(nn.Module):
-    """
-    A mixed expert module containing shared experts.
-    """
-
-    def __init__(self, config, runner_settings, prefix, **kwargs):
-        super().__init__()
-        self.config = config
-        self.layer_idx = kwargs.get("layer_idx")
-        self.runner_settings = runner_settings
-        self.gmm_quant_mode = (
-            config.quant_config.gmm_quant_mode
-            if config.quant_config is not None
-            else "w16a16")
-        self.hidden_dim = config.hidden_size
-        self.intermediate_size = config.moe_intermediate_size
-        self.moe_tp_size = self.runner_settings.get("parallel_config").get("moe_tp_size", 1)
-        self.moe_ep_size = self.runner_settings.get("parallel_config").get("moe_ep_size", 1)
-        self.platform_version = self.runner_settings.get("model_config").get("platform_version", "A3")
-        self.exe_mode = self.runner_settings.get("exe_mode", "eager")
-        self.enable_multi_streams = runner_settings.get("model_config").get("enable_multi_streams", False)
-        self.enable_npugraph_ex = runner_settings.get("exe_mode", "ge_graph") == "npugraph_ex"
-        self.perfect_eplb = self.runner_settings.get("model_config").get("perfect_eplb", False)
-        self.shared_expert_stream = kwargs.get("shared_expert_stream", None)
-        self.npu_events = tuple(create_event(self.exe_mode, self.enable_multi_streams) for i in range(2))
-        self.num_experts_per_tok = config.num_experts_per_tok
-        # total experts num
-        self.num_experts = config.n_routed_experts
-        self.top_k = config.num_experts_per_tok
-
-        self.intermediate_size_per_rank = self.intermediate_size // self.moe_tp_size
-        self.shared_expert_rank_num = 0 # route and share on same card
-        self.n_shared_experts = config.n_shared_experts
-        self.n_routed_experts = config.n_routed_experts
-        self.experts_per_rank = config.n_routed_experts // self.moe_ep_size
-        self.hccl_comm_dict = kwargs.get("hccl_comm_dict", None)
-        self.experts = FusedMoEGMM(
-            num_experts=config.n_routed_experts,
-            hidden_size=self.hidden_dim,
-            intermediate_size=self.intermediate_size,
-            # when W4A8 is enabled, gmm kernel needs an auxiliary matrix, it will be passed in as a bias
-            bias=True if self.gmm_quant_mode == "w4a8int4" else False,
-            quant_config=config.quant_config,
-            tp_size=self.moe_tp_size,
-            tp_rank=dist.get_rank(self.hccl_comm_dict["moe_tp_group"]) if self.moe_tp_size > 1 else 0,
-            ep_size=self.moe_ep_size,
-            ep_rank=dist.get_rank(self.hccl_comm_dict["moe_ep_group"]) if self.moe_ep_size > 1 else 0,
-            prefix=f"{prefix}.experts",
-        )
-
-        self._init_gate(prefix)
-        if config.n_shared_experts is not None:
-            self.shared_experts = GlmMoeDsaSharedExpert(config, self.runner_settings,
-                                        is_moe_layer=True, prefix=f"{prefix}.shared_experts", **kwargs)
-        self.gmm_int_quant = "a8" in self.gmm_quant_mode and "float" not in self.gmm_quant_mode
-
-        self.dispatch_kwargs = None
-        self.combine_kwargs = None
-        self.dispatch_quant_mode = {
-            "w16a16": 0,
-            "w8a8int8": 2,
-            "w8a8float8": 3,
-            "w8a8mxfloat8": 4,
-        }
-
-    def _init_gate(self, prefix):
-        self.top_k = self.config.num_experts_per_tok
-        self.n_routed_experts = self.config.n_routed_experts
-        self.routed_scaling_factor = self.config.routed_scaling_factor
-        self.scoring_func = self.config.scoring_func
-        self.topk_method = self.config.topk_method
-        self.n_group = self.config.n_group
-        self.topk_group = self.config.topk_group
-        # topk selection algorithm
-        self.norm_topk_prob = self.config.norm_topk_prob
-        self.gate = ReplicatedLinear(self.config.hidden_size,
-                                     self.n_routed_experts,
-                                     bias=False,
-                                     quant_config=None,
-                                     params_dtype=torch.float32,
-                                     prefix=f"{prefix}.gate")
-        self._reset_parameters()
-        if self.topk_method == "noaux_tc":
-            self.gate.e_score_correction_bias = nn.Parameter(
-                torch.empty((self.n_routed_experts), dtype=torch.float32)
-            )
-        else:
-            self.gate.e_score_correction_bias = None
-
-    def _reset_parameters(self) -> None:
-        pass
-
-    def _forward_gate(self, hidden_states):
-        bsz, seq_len, h = hidden_states.shape
-        # compute gating score
-        hidden_states = hidden_states.view(-1, h)
-        logits = self.gate(hidden_states)
-
-        # use fused kernel
-        if self.topk_method == "noaux_tc":
-            topk_weight, topk_idx, _ = torch_npu.npu_moe_gating_top_k(
-                logits,
-                k=self.top_k,
-                bias=self.gate.e_score_correction_bias.float(),
-                k_group=self.topk_group,
-                group_count=self.n_group,
-                group_select_mode=1,
-                renorm=0,       # 0: softmax->topk; 1: topk->softmax
-                norm_type=1,    # 0: softmax; 1: sigmoid
-                routed_scaling_factor=self.routed_scaling_factor,
-                eps=float(1e-20)
-            )
-            return topk_idx, topk_weight, None
-
-        if self.scoring_func == "sigmoid":
-            scores = logits.sigmoid()
-        elif self.scoring_func == "softmax":
-            scores = logits.softmax(dim=-1, dtype=torch.float32)
-        else:
-            raise NotImplementedError(
-                f"insupportable scoring function for MoE gating: {self.scoring_func}"
-            )
-
-        # select top-k experts
-        if self.topk_method == "greedy":
-            topk_weight, topk_idx = torch.topk(
-                scores, k=self.top_k, dim=-1, sorted=False
-            )
-        elif self.topk_method == "group_limited_greedy":
-            group_scores = (
-                scores.view(bsz * seq_len, self.n_group, -1).max(dim=-1).values
-            )  # [n, n_group]
-            group_idx = torch.topk(
-                group_scores, k=self.topk_group, dim=-1, sorted=False
-            )[
-                1
-            ]  # [n, top_k_group]
-            group_mask = torch.zeros_like(group_scores)  # [n, n_group]
-            group_mask.scatter_(1, group_idx, 1)  # [n, n_group]
-            score_mask = (
-                group_mask.unsqueeze(-1)
-                .expand(
-                    bsz * seq_len, self.n_group, self.n_routed_experts // self.n_group
-                )
-                .reshape(bsz * seq_len, -1)
-            )  # [n, e]
-            tmp_scores = scores.masked_fill(~score_mask.bool(), 0.0)  # [n, e]
-            topk_weight, topk_idx = torch.topk(
-                tmp_scores, k=self.top_k, dim=-1, sorted=False
-            )
-        elif self.topk_method == "noaux_tc":
-            assert not self.training
-            scores_for_choice = scores.view(bsz * seq_len, -1) + self.gate.e_score_correction_bias.unsqueeze(0)
-            group_scores = (
-                scores_for_choice.view(bsz * seq_len, self.n_group, -1).topk(2, dim=-1)[0].sum(dim=-1)
-            )  # [n, n_group]
-            group_idx = torch.topk(
-                group_scores, k=self.topk_group, dim=-1, sorted=False
-            )[
-                1
-            ]  # [n, top_k_group]
-            group_mask = one_hot(group_idx, self.n_group)  # [n, n_group]
-            group_mask = torch.sum(group_mask, dim=1)  # [n, n_group]
-            score_mask = (
-                group_mask.unsqueeze(-1)
-                .expand(
-                    bsz * seq_len, self.n_group, self.n_routed_experts // self.n_group
-                )
-                .reshape(bsz * seq_len, -1)
-            )  # [n, e]
-            tmp_scores = scores_for_choice.masked_fill(~score_mask.bool(), 0.0)  # [n, e]
-            _, topk_idx = torch.topk(
-                tmp_scores, k=self.top_k, dim=-1, sorted=False
-            )
-            topk_weight = scores.gather(1, topk_idx)
-        else:
-            raise NotImplementedError(
-                f"insupportable TopK function for MoE gating: {self.topk_method}"
-            )
-
-        # norm gate to sum 1
-        if self.top_k > 1 and self.norm_topk_prob:
-            denominator = topk_weight.sum(dim=-1, keepdim=True) + 1e-20
-            topk_weight = topk_weight / denominator
-        topk_weight = topk_weight * self.routed_scaling_factor # must multiply the scaling factor
-
-        return topk_idx, topk_weight, None
-
-    def set_mc2_kwargs(self):
-        global_rank = dist.get_rank()
-        mc2_group_name = self.hccl_comm_dict.get("moe_ep_group_mc2_name", None)
-        if self.gmm_quant_mode not in self.dispatch_quant_mode:
-            quant_mode = self.dispatch_quant_mode["w16a16"]
-        else:
-            quant_mode = self.dispatch_quant_mode[self.gmm_quant_mode]
-        enable_smooth_scale = quant_mode == self.dispatch_quant_mode["w8a8int8"]
-        self.dispatch_kwargs = {
-                "x_active_mask": None,
-                "expert_shard_type": 0,
-                "shared_expert_rank_num": self.shared_expert_rank_num,
-                "moe_expert_num": self.n_routed_experts,
-                "global_bs": 0,
-                "scales": self.experts.smooth_scale_1 if enable_smooth_scale else None,
-                "quant_mode": quant_mode,
-                "group_ep": mc2_group_name,
-                "ep_world_size": self.moe_ep_size,
-                "ep_rank_id": global_rank // self.moe_tp_size,
-                "group_tp": mc2_group_name,
-                "tp_world_size": self.moe_tp_size,
-                "tp_rank_id": global_rank % self.moe_tp_size,
-            }
-        if quant_mode in (self.dispatch_quant_mode["w8a8float8"], self.dispatch_quant_mode["w8a8mxfloat8"]):
-            self.dispatch_kwargs['y_dtype'] = torch.float8_e4m3fn
-        self.combine_kwargs = {
-                "x_active_mask": None,
-                "expert_shard_type": 0,
-                "shared_expert_rank_num": self.shared_expert_rank_num,
-                "moe_expert_num": self.n_routed_experts,
-                "global_bs": 0,
-                "group_ep": mc2_group_name,
-                "ep_world_size": self.moe_ep_size,
-                "ep_rank_id": global_rank // self.moe_tp_size,
-                "group_tp": mc2_group_name,
-                "tp_world_size": self.moe_tp_size,
-                "tp_rank_id": global_rank % self.moe_tp_size
-            }
-        if self.platform_version != "950":
-            self.dispatch_kwargs["comm_alg"] = "fullmesh_v2"
-
-    def forward(self, hidden_states, is_prefill=False, cur_topk_list=None):
-        if self.n_shared_experts > 0:
-            hidden_states_share = self.forward_shared_expert(hidden_states, self.shared_expert_stream)
-        else:
-            hidden_states_share = None
-        topk_idx, topk_weight, _ = self._forward_gate(hidden_states.float())
-        if self.perfect_eplb:
-            topk_idx = cur_topk_list
-        topk_idx = topk_idx.to(torch.int32)
-        # we convert 2d to 3d, and then 3d back to 2d to adapt fusion pass rule
-        hidden_states_3d = hidden_states.unsqueeze(1)
-        hidden_states = hidden_states_3d.squeeze(1)
-
-        if self.moe_tp_size > 1:
-            # MOE TP
-            return self.moe_infer_tp(hidden_states, topk_idx, topk_weight, hidden_states_share, is_prefill)
-        else:
-            # MOE EP
-            if is_prefill:
-                return self.moe_infer_double_routing(hidden_states, topk_idx, topk_weight, hidden_states_share)
-            else:
-                return self.moe_infer_dispatch_combine(hidden_states, topk_idx, topk_weight, hidden_states_share)
-
-    def forward_shared_expert(self, hidden_states, shared_expert_stream=None):
-        record_stream(self.enable_multi_streams, hidden_states, self.shared_expert_stream, exe_mode=self.exe_mode)
-        record_event(self.enable_multi_streams, self.npu_events, 0, exe_mode=self.exe_mode)
-        with npu_stream_switch(self.enable_multi_streams, shared_expert_stream, exe_mode=self.exe_mode):
-            wait_event(self.enable_multi_streams, self.npu_events, 0, exe_mode=self.exe_mode)
-            # shared_expert use multi streams
-            hidden_states_share = self.shared_experts(hidden_states.view(-1, hidden_states.shape[-1]))
-            record_event(self.enable_multi_streams, self.npu_events, 1, exe_mode=self.exe_mode)
-        return hidden_states_share
-
-    def forward_expert(self, gathered_tokens, tokens_per_expert_group, gathered_pertoken_scale):
-        # reroute
-        hidden_states_ordered_by_experts, gathered_pertoken_scale, gathered_ids_unsort, tokens_per_local_expert = \
-                torch_npu.npu_moe_re_routing(gathered_tokens, tokens_per_expert_group.view(self.moe_ep_size, -1),
-                per_token_scales=gathered_pertoken_scale)
-
-        # compute experts
-        gmm_args = {
-            "x": hidden_states_ordered_by_experts,
-            "expert_tokens": tokens_per_local_expert,
-            "group_list_type": 1,
-        }
-
-        if "a8" in self.gmm_quant_mode:
-            if "a8mxfloat" in self.gmm_quant_mode:
-                # match GMM operator requirement (dim0, dim1)->(dim0, dim1//2, 2)
-                gathered_pertoken_scale = reshape_mx_scale(gathered_pertoken_scale)
-            if "a8float" in self.gmm_quant_mode:
-                gathered_pertoken_scale = None
-            gmm_args.update({"pertoken_scale": gathered_pertoken_scale})
-        hidden_states_ordered_by_experts = self.experts(**gmm_args)
-        # finalize-rerouting
-        new_x = torch.index_select(hidden_states_ordered_by_experts, 0, gathered_ids_unsort.float().argsort().int())
-        return new_x
-
-    def forward_combine_double_routing(self, new_x, expanded_x, input_splits, output_splits):
-        moe_ep_group = self.hccl_comm_dict.get("moe_ep_group", None)
-        gathered_tokens = new_x.new_empty(*expanded_x.shape)
-        dist.all_to_all_single(gathered_tokens, new_x, input_splits, output_splits, group=moe_ep_group)
-        return gathered_tokens
-
-    def forward_finalize_routing(self, hidden_states, gathered_tokens, hidden_states_share, topk_weight,
-                                  expanded_row_idx):
-        batch_size, sequence_length, h = hidden_states.shape
-        # finalize-routing
-        hidden_states = torch_npu.npu_moe_finalize_routing(
-            gathered_tokens, skip1=hidden_states_share, skip2=None, bias=None,
-            scales=topk_weight.to(gathered_tokens.dtype),
-            expanded_src_to_dst_row=expanded_row_idx,
-            export_for_source_row=None, drop_pad_mode=2
-        )
-
-        hidden_states = hidden_states.view(batch_size, sequence_length, h)
-        return hidden_states
-
-    def moe_infer_tp(self, x, topk_ids, topk_weight, hidden_states_share, is_prefill):
-        batch_size, sequence_length, h = x.shape
-        hidden_states = x.view(-1, h)
-        routing_args = {
-            "expert_idx": topk_ids,
-            "active_num": batch_size * sequence_length * self.top_k,
-            "expert_num": self.num_experts,
-            "expert_tokens_num_type": 1,  # 0: cumsum mode(not supported now); 1: count mode
-            "expert_tokens_num_flag": True,
-            "active_expert_range": [0, self.num_experts],
-            "quant_mode": -1
-        }
-        if "a8" in self.gmm_quant_mode:
-            routing_args.update({
-                "scale": self.experts.smooth_scale_1,
-                "expert_tokens_num_type": 2,
-                "quant_mode": 1,
-                "row_idx_type": 0,
-                "drop_pad_mode": 0
-            })
-        expanded_x, expanded_row_idx, tokens_per_expert, pertoken_scale = torch_npu.npu_moe_init_routing_v2(
-            hidden_states, **routing_args
-        )
-
-        moe_args = {"group_list_type": 1}
-        if "a8" in self.gmm_quant_mode:
-            moe_args.update({
-                "group_list_type": 2,
-                "pertoken_scale": pertoken_scale
-            })
-        hidden_states_ordered_by_experts = self.experts(expanded_x, tokens_per_expert, **moe_args)
-        enable_multi_streams = self.enable_multi_streams
-        wait_event(enable_multi_streams and hidden_states_share is not None, self.npu_events, 1, exe_mode=self.exe_mode)
-        hidden_states = torch_npu.npu_moe_finalize_routing(
-            hidden_states_ordered_by_experts,
-            skip1=hidden_states_share.view(-1, h), skip2=None,
-            bias=None,
-            scales=topk_weight.to(hidden_states_ordered_by_experts.dtype),
-            expanded_src_to_dst_row=expanded_row_idx,
-            export_for_source_row=None, drop_pad_mode=2
-        )
-        if self.moe_tp_size > 1:
-            dist.all_reduce(hidden_states, group=self.hccl_comm_dict.get("moe_tp_group"))
-        hidden_states = hidden_states.view(batch_size, -1, self.hidden_dim)
-        return hidden_states
-
-    def dispatch_double_routing(self, tokens_per_expert, expanded_x, pertoken_scale):
-        moe_ep_group = self.hccl_comm_dict.get("moe_ep_group", None)
-        tokens_per_expert_group = tokens_per_expert.new_empty(tokens_per_expert.shape[0])
-        # (total_experts,)->(total_ranks*n_routed_experts_per_rank)
-        dist.all_to_all_single(tokens_per_expert_group, tokens_per_expert, group=moe_ep_group)
-        # combine tensors, do reduceSum and D2H together
-        combine_tokens = torch.stack([tokens_per_expert_group, tokens_per_expert], dim=0)
-        # view: EP, E // EP
-        combine_tokens = combine_tokens.view(2, self.moe_ep_size, -1).sum(2)
-        all_tokens = combine_tokens[0].sum()
-        combine_tokens_cpu = combine_tokens.cpu().tolist()
-        input_splits = combine_tokens_cpu[1]
-        output_splits = combine_tokens_cpu[0]
-        gathered_tokens = expanded_x.new_empty(all_tokens.item(), expanded_x.shape[1])
-        dist.all_to_all_single(gathered_tokens, expanded_x, output_splits, input_splits, group=moe_ep_group)
-
-        gathered_pertoken_scale = None
-        if pertoken_scale is not None:
-            # for w8a8float8, use bf16 routing now
-            if "a8mxfloat" in self.gmm_quant_mode:
-                pertoken_scale = pertoken_scale.view(torch.int8)
-                gathered_pertoken_scale = pertoken_scale.new_empty(gathered_tokens.shape[0], pertoken_scale.shape[1])
-            elif self.gmm_quant_mode == "w8a8int8":
-                gathered_pertoken_scale = pertoken_scale.new_empty(gathered_tokens.shape[0])
-        if "a16" not in self.gmm_quant_mode and "a8float" not in self.gmm_quant_mode:   # bf16 routing when fp8 mode now
-            dist.all_to_all_single(gathered_pertoken_scale, \
-                                   pertoken_scale, output_splits, input_splits, group=moe_ep_group)
-        if "a8mxfloat" in self.gmm_quant_mode:
-            gathered_pertoken_scale = gathered_pertoken_scale.view(torch.float8_e8m0fnu)
-        return tokens_per_expert_group, gathered_tokens, gathered_pertoken_scale, input_splits, output_splits
-
-    def moe_infer_double_routing(self, x, topk_ids, topk_weight, hidden_states_share):
-        """
-        pure ep strategy, for prefill stage mainly, only support eager mode
-        """
-        batch_size, sequence_length, h = x.shape
-        x = x.view(-1, h)
-
-        # -1: non-quant; 1: dynamic quant; 0: static quant
-        # 2: mxfp8 for dst_dtype e5m2; 3: mxfp8 for dst_dtype e4m3;
-        # 4: fp8 for dst_dtype e5m2; 5: fp8 for dst_dtype e4m3
-        # init_routing do not support fp8 now
-        routing_args = {}
-        if "a8mxfloat" in self.gmm_quant_mode:
-            routing_args["quant_mode"] = 3
-        elif "a8int" in self.gmm_quant_mode:
-            routing_args["quant_mode"] = 1
-        else:
-            routing_args["quant_mode"] = -1 # bf16 routing, quant in MoeGmm if necessary
-
-        enable_smooth_scale = "w8a8" in self.gmm_quant_mode and "float8" not in self.gmm_quant_mode
-        expanded_x, expanded_row_idx, tokens_per_expert, pertoken_scale = torch_npu.npu_moe_init_routing_v2(
-            x,
-            expert_idx=topk_ids,
-            active_num=topk_ids.shape[0] * topk_ids.shape[1],
-            scale=self.experts.smooth_scale_1 if enable_smooth_scale else None,
-            expert_num=self.num_experts,
-            expert_tokens_num_type=1,  # 0: cumsum mode(not supported now); 1: count mode
-            expert_tokens_num_flag=True, active_expert_range=[0, self.num_experts],
-            **routing_args
-        )
-
-        tokens_per_expert_group, gathered_tokens, gathered_pertoken_scale, input_splits, output_splits =\
-            self.dispatch_double_routing(tokens_per_expert, expanded_x, pertoken_scale)
-
-        new_x = self.forward_expert(gathered_tokens, tokens_per_expert_group, gathered_pertoken_scale)
-
-        gathered_tokens = self.forward_combine_double_routing(new_x, expanded_x, input_splits, output_splits)
-        wait_event(self.enable_multi_streams and hidden_states_share is not None,
-                   self.npu_events, 1, exe_mode=self.exe_mode)
-        # finalize-routing
-        hidden_states = torch_npu.npu_moe_finalize_routing(
-            gathered_tokens, skip1=hidden_states_share, skip2=None, bias=None,
-            scales=topk_weight.to(gathered_tokens.dtype),
-            expanded_src_to_dst_row=expanded_row_idx,
-            export_for_source_row=None, drop_pad_mode=2
-        )
-
-        return hidden_states.view(batch_size, -1, h)
-
-    def moe_infer_dispatch_combine(self, x, topk_ids, topk_weight, hidden_states_share):
-        """
-        tp+ep mix strategy, for decode stage
-        """
-        batch_size, sequence_length, h = x.shape
-        hidden_states = x.view(-1, h)
-        self.set_mc2_kwargs()
-
-        # moe dispatch
-        dispatch_args = {
-            "x": hidden_states,
-            "expert_ids": topk_ids, # [n*topk]
-            **self.dispatch_kwargs
-        }
-        output = torch_npu.npu_moe_distribute_dispatch_v2(**dispatch_args)
-        expand_x, dynamic_scale, expand_idx, expert_token_num, ep_recv_counts, tp_recv_counts = output[:6]
-
-        # compute experts
-        gmm_args = {
-            "x": expand_x,
-            "expert_tokens": expert_token_num,
-            "group_list_type": 1,
-        }
-
-        if "a8" in self.gmm_quant_mode:
-            if "mxfloat" in self.gmm_quant_mode:
-                dynamic_scale = reshape_mx_scale(dynamic_scale)
-            gmm_args.update({"pertoken_scale": dynamic_scale})
-
-        hidden_states_ordered_by_experts = self.experts(**gmm_args)
-
-        # is_prefill is always false in this branch
-        wait_event(self.enable_multi_streams and hidden_states_share is not None,
-                   self.npu_events, 1, exe_mode=self.exe_mode)
-
-        # moe combine
-        combine_args = {
-            "expand_x": hidden_states_ordered_by_experts,
-            "shared_expert_x": hidden_states_share,
-            "expert_ids": topk_ids,
-            "assist_info_for_combine": expand_idx,
-            "expert_scales": topk_weight.to(torch.float32), # [n*topk]
-            "ep_send_counts": ep_recv_counts,
-            "tp_send_counts": tp_recv_counts,
-            **self.combine_kwargs
-        }
-        hidden_states = torch_npu.npu_moe_distribute_combine_v2(**combine_args)
-
-        hidden_states = hidden_states.view(batch_size, sequence_length, self.hidden_dim)
-        return hidden_states
 
 
 class GlmMoeDsaAttention(nn.Module):
@@ -1643,7 +1157,8 @@ class GlmMoeDsaAttention(nn.Module):
 
 
 class GlmMoeDsaDecoderLayer(nn.Module):
-    def __init__(self, config: GlmMoeDsaConfig, runner_settings: Dict, layer_idx: int, prefix: str, **kwargs):
+    def __init__(self, config: GlmMoeDsaConfig, runner_settings: Dict, layer_idx: int, prefix: str,
+                 infer_config: InferenceConfig, comm_manager: CommManager, **kwargs):
         super().__init__()
         self.layer_idx = layer_idx
         self.runner_settings = runner_settings
@@ -1662,7 +1177,9 @@ class GlmMoeDsaDecoderLayer(nn.Module):
                 layer_idx % config.moe_layer_freq == 0
 
         self.mlp = (
-            GlmMoeDsaMoE(config, self.runner_settings, layer_idx=layer_idx, prefix=f"{prefix}.mlp", **kwargs)
+            MoE(config, infer_config, comm_manager,
+                layer_idx=layer_idx, prefix=f"{prefix}.mlp",
+                **kwargs)
             if self.is_moe
             else GlmMoeDsaMLP(config, self.runner_settings, prefix=f"{prefix}.mlp", **kwargs)
         )
@@ -1718,7 +1235,10 @@ class GlmMoeDsaDecoderLayer(nn.Module):
         # Fully Connected
         hidden_states, residual = self.post_attention_layernorm(hidden_states, residual)
         if self.is_moe:
-            hidden_states = self.mlp(hidden_states, is_prefill=is_prefill, cur_topk_list=cur_topk_list)
+            hidden_states = self.mlp(
+                hidden_states.view(-1, self.hidden_size), is_prefill=is_prefill,
+                cur_topk_list=cur_topk_list,
+            ).view_as(hidden_states)
         else:
             hidden_states = self.mlp(hidden_states)
 
@@ -1763,10 +1283,13 @@ class GlmMoeDsaModel(GlmMoeDsaPreTrainedModel):
         config: GlmMoeDsaConfig
     """
 
-    def __init__(self, config: GlmMoeDsaConfig, runner_settings: Dict, prefix: str, **kwargs):
+    def __init__(self, config: GlmMoeDsaConfig, runner_settings: Dict, prefix: str,
+                 infer_config: InferenceConfig, comm_manager: CommManager, **kwargs):
         super().__init__(config)
         self.config = config
         self.runner_settings = runner_settings
+        self.infer_config = infer_config
+        self.comm_manager = comm_manager
         self.embed_tp_size = self.runner_settings.get("parallel_config").get("embed_tp_size", 1)
         self.embed_dp_size = self.runner_settings.get("parallel_config").get("embed_dp_size", 1)
         self.attn_tp_size = self.runner_settings.get("parallel_config").get("attn_tp_size", 1)
@@ -1803,6 +1326,8 @@ class GlmMoeDsaModel(GlmMoeDsaPreTrainedModel):
                     self.runner_settings,
                     layer_idx,
                     prefix=f"model.layers.{layer_idx}",
+                    infer_config=self.infer_config,
+                    comm_manager=self.comm_manager,
                     **kwargs)
                 for layer_idx in range(config.num_hidden_layers)
             ]
@@ -1945,8 +1470,10 @@ class GlmMoeDsaModel(GlmMoeDsaPreTrainedModel):
 
 
 class GlmMoeDsaModelMTPLayer(GlmMoeDsaModel):
-    def __init__(self, config: GlmMoeDsaConfig, runner_settings: Dict, layer_idx: int, prefix: str, **kwargs):
-        super().__init__(config, runner_settings, prefix=prefix, **kwargs)
+    def __init__(self, config: GlmMoeDsaConfig, runner_settings: Dict, layer_idx: int, prefix: str,
+                 infer_config: InferenceConfig, comm_manager: CommManager, **kwargs):
+        super().__init__(config, runner_settings, prefix=prefix,
+                         infer_config=infer_config, comm_manager=comm_manager, **kwargs)
         self.mtp_start_layer_idx = config.num_hidden_layers
         self.layers = nn.ModuleDict(
             {
@@ -1956,6 +1483,8 @@ class GlmMoeDsaModelMTPLayer(GlmMoeDsaModel):
                     runner_settings,
                     layer_idx,
                     prefix=f"model.layers.{self.mtp_start_layer_idx + i}",
+                    infer_config=self.infer_config,
+                    comm_manager=self.comm_manager,
                     **kwargs)
                 for i in range(config.num_nextn_predict_layers)
         })
@@ -2054,15 +1583,23 @@ class GlmMoeDsaForCausalLM(GlmMoeDsaPreTrainedModel):
         self.rank_offset = int(os.getenv("RANK_OFFSET", "0"))
         self.global_rank = self.local_rank + self.rank_offset
         self.world_size = self.runner_settings.get("world_size", 16)
+        if get_default_group() is not None:
+            self.world_size = dist.get_world_size()
+            self.global_rank = dist.get_rank()
+        # Adapt legacy runner settings once, before constructing any decoder layers.
+        self.infer_config = build_moe_infer_config(self.runner_settings, self.world_size, self.global_rank)
+        self.comm_manager = CommManager(
+            self.infer_config.parallel_config,
+            platform_version=self.infer_config.model_config.platform_version,
+        )
+        self.hccl_comm_dict = self.init_parallel_comm_group()
         kwargs = {
                     "global_rank": self.global_rank,
-                    "is_mtp": is_mtp
+                    "is_mtp": is_mtp,
+                    "infer_config": self.infer_config,
+                    "comm_manager": self.comm_manager,
+                    "hccl_comm_dict": self.hccl_comm_dict,
                 }
-        default_pg = get_default_group()
-        if default_pg is not None:
-            if dist.get_world_size() > 1:
-                self.hccl_comm_dict = self.init_parallel_comm_group()
-                kwargs.update({"hccl_comm_dict": self.hccl_comm_dict})
 
         kwargs.update({
             "shared_expert_stream": create_stream("11", self.exe_mode),
@@ -2213,74 +1750,43 @@ class GlmMoeDsaForCausalLM(GlmMoeDsaPreTrainedModel):
         return cached_decode
 
     def init_parallel_comm_group(self):
-        world_size = dist.get_world_size()
-        global_rank = dist.get_rank()
+        world_size = self.infer_config.parallel_config.world_size
+        comm_manager = self.comm_manager
+        tp_sizes = {
+            "attn_tp_group": self.attn_tp_size,
+            "oproj_tp_group": self.oproj_tp_size,
+            "embed_tp_group": self.embed_tp_size,
+            "lmhead_tp_group": self.lmhead_tp_size,
+            "dense_tp_group": self.dense_tp_size,
+            "moe_tp_group": self.moe_tp_size,
+            "cp_group": self.cp_size,
+        }
+        for name, size in tp_sizes.items():
+            comm_manager.register_group(
+                name, group_num=world_size // size, group_size=size,
+                allow_physical_reuse=name != "oproj_tp_group" or size in (1, world_size),
+            )
 
-        attn_tp_group = init_comm_group(
-            global_rank=global_rank, group_num=self.attn_dp_size, world_size=world_size,
-            group_stride=1, group_name="attn_tp_group")
+        comm_manager.register_group(
+            "moe_ep_group", group_num=self.moe_tp_size, group_size=self.moe_ep_size,
+            group_stride=self.moe_tp_size, allow_physical_reuse=world_size == 1,
+        )
+        is_950 = self.infer_config.model_config.platform_version.is_ascend_950()
+        hccl_buffer_size = calc_moe_hccl_buffer_size(
+            self.runner_settings, self.config, is_full_mesh_v2=not is_950,
+        )
+        # MC2 dispatch/combine must own a communicator separate from prefill EP.
+        comm_manager.register_group(
+            "moe_ep_group_mc2", group_num=self.moe_tp_size, group_size=self.moe_ep_size,
+            group_stride=self.moe_tp_size, return_name=True,
+            hccl_buffer_size=hccl_buffer_size, group_type=3 if is_950 else None,
+            allow_physical_reuse=world_size == 1,
+        )
 
-        oproj_tp_group = init_comm_group(
-            global_rank=global_rank, group_num=world_size // self.oproj_tp_size, world_size=world_size,
-            group_stride=1, group_name="oproj_tp_group")
-
-        if self.embed_tp_size == self.attn_tp_size:
-            embed_tp_group = attn_tp_group
-        else:
-            embed_tp_group = init_comm_group(
-                global_rank=global_rank, group_num=self.embed_dp_size, world_size=world_size,
-                group_stride=1, group_name="embed_tp_group")
-
-        if self.lmhead_tp_size == self.embed_tp_size:
-            lmhead_tp_group = embed_tp_group
-        else:
-            lmhead_tp_group = init_comm_group(
-                global_rank=global_rank, group_num=world_size // self.lmhead_tp_size, world_size=world_size,
-                group_stride=1, group_name="lmhead_tp_group")
-
-        if self.dense_tp_size == self.attn_tp_size:
-            dense_tp_group = attn_tp_group
-        else:
-            dense_tp_group = init_comm_group(
-                global_rank=global_rank, group_num=world_size // self.dense_tp_size, world_size=world_size,
-                group_stride=1, group_name="dense_tp_group")
-
-        if self.moe_tp_size == self.attn_tp_size:
-            moe_tp_group = attn_tp_group
-        else:
-            moe_tp_group = init_comm_group(
-                global_rank=global_rank, group_num=self.moe_dp_size, world_size=world_size,
-                group_stride=1, group_name="moe_tp_group")
-
-        group_type = None if self.platform_version != "950" else 0 # 950 use default group for prefill moe
-        moe_ep_group = init_comm_group(
-            global_rank=global_rank, group_num=self.moe_tp_size, world_size=world_size,
-            group_stride=self.moe_tp_size, group_name="moe_ep_group", group_type=group_type)
-
-        # used for fullmesh v2
-        group_type = None if self.platform_version != "950" else 3 # 950 use aiv group for mc2
-        is_full_mesh_v2 = self.platform_version != "950"
-        hccl_buffer_size = calc_moe_hccl_buffer_size(self.runner_settings, self.config, is_full_mesh_v2=is_full_mesh_v2)
-        moe_ep_group_mc2, moe_ep_group_mc2_name = init_comm_group(
-            global_rank=global_rank, group_num=self.moe_tp_size, world_size=world_size,
-            group_stride=self.moe_tp_size, group_name="moe_ep_group_mc2", return_name=True,
-            hccl_buffer_size=hccl_buffer_size, group_type=group_type)
-
-        cp_group = init_comm_group(
-            global_rank=global_rank, group_num=world_size // self.cp_size, world_size=world_size,
-            group_stride=1, group_name="cp_group")
-
-        hccl_comm_dict = {
-                "default_pg": get_default_group(),
-                "attn_tp_group": attn_tp_group, "embed_tp_group": embed_tp_group,
-                "moe_tp_group": moe_tp_group, "moe_ep_group": moe_ep_group,
-                "moe_ep_group_mc2": moe_ep_group_mc2,
-                "moe_ep_group_mc2_name": moe_ep_group_mc2_name,
-                "lmhead_tp_group": lmhead_tp_group,
-                "dense_tp_group": dense_tp_group,
-                "oproj_tp_group": oproj_tp_group,
-                "cp_group": cp_group
-            }
+        # Keep the legacy interface for attention, embedding and runner consumers.
+        group_names = (*tp_sizes, "default_pg", "moe_ep_group", "moe_ep_group_mc2")
+        hccl_comm_dict = {name: comm_manager.get_group(name) for name in group_names}
+        hccl_comm_dict["moe_ep_group_mc2_name"] = comm_manager.get_group_name("moe_ep_group_mc2")
         return hccl_comm_dict
 
     def forward_lm_head(self, outputs, kv_len, is_prefill=True, prefill_extra_input_dict=None):

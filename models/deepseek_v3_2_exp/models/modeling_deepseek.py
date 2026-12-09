@@ -1075,16 +1075,9 @@ class DeepseekV3DecoderLayer(nn.Module):
                 layer_idx >= config.first_k_dense_replace and \
                 layer_idx % config.moe_layer_freq == 0
 
-        enable_gegraph = self.infer_config.model_config.exe_mode == "ge_graph"
         self.mlp = (
             MoE(config, self.infer_config, self.comm_manager, layer_idx=layer_idx,
-                prefix=f"{prefix}.mlp",
-                **{
-                    **kwargs,
-                    "shared_expert_stream": (
-                        "22" if enable_gegraph else kwargs.get("npugraph_streams", {}).get("shared_expert")
-                    ),
-                })
+                prefix=f"{prefix}.mlp", **kwargs)
             if self.is_moe
             else DeepseekV3DenseMLP(config, self.infer_config, self.comm_manager, prefix=f"{prefix}.mlp", **kwargs)
         )
@@ -1197,6 +1190,10 @@ class DeepseekV3Model(DeepseekV3PreTrainedModel):
                 "indexer_prolog": torch.npu.Stream(),
                 "indexer_weight": torch.npu.Stream(),
             }
+        self.shared_expert_stream = (
+            "22" if model_config.exe_mode == "ge_graph" else self.npugraph_streams.get("shared_expert")
+        )
+        kwargs["shared_expert_stream"] = self.shared_expert_stream
 
         self.pa_max_length = self.infer_config.model_config.custom_params.get(
             "pa_max_length",
@@ -1394,6 +1391,7 @@ class DeepseekV3ModelMTPLayer(DeepseekV3Model):
     def __init__(self, config: DeepseekV3Config, infer_config: InferenceConfig, comm_manager: CommManager,
                  layer_idx: int, prefix: str, **kwargs):
         super().__init__(config, infer_config, comm_manager, prefix=prefix, **kwargs)
+        kwargs["shared_expert_stream"] = self.shared_expert_stream
         self.mtp_start_layer_idx = config.num_hidden_layers
         self.layers = nn.ModuleDict(
             {

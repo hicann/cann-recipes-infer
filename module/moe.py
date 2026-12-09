@@ -89,6 +89,13 @@ class MoE(nn.Module):
         # Tensor parallelism (TP) and expert parallelism (EP) for expert FFNs.
         self.moe_tp_size = parallel_config.moe_tp_size
         self.moe_ep_size = parallel_config.moe_ep_size
+        moe_ep_group_name = (
+            "moe_ep_group_stream1"
+            if self.comm_manager.has_group("moe_ep_group_stream1")
+            else "moe_ep_group"
+        )
+        self.moe_ep_group = self.comm_manager.get_group(moe_ep_group_name) if self.moe_ep_size > 1 else None
+
         self.low_latency_tp = bool(
             self.infer_config.model_config.custom_params.get("low_latency_tp", False)
         )
@@ -345,8 +352,15 @@ class MoE(nn.Module):
         if self.shared_experts is None or self.n_shared_experts <= 0:
             return None
 
-        return self.forward_shared_expert(
-            hidden_states, self.shared_expert_stream, shared_expert_events)
+        main_stream = torch.npu.current_stream() if self.enable_multi_streams else None
+        record_stream(self.enable_multi_streams, hidden_states, self.shared_expert_stream, exe_mode=self.exe_mode)
+        record_event(self.enable_multi_streams, shared_expert_events, 0, exe_mode=self.exe_mode)
+        with npu_stream_switch(self.enable_multi_streams, self.shared_expert_stream, exe_mode=self.exe_mode):
+            wait_event(self.enable_multi_streams, shared_expert_events, 0, exe_mode=self.exe_mode)
+            hidden_states_share = self.shared_experts(hidden_states.view(-1, hidden_states.shape[-1]))
+            record_event(self.enable_multi_streams, shared_expert_events, 1, exe_mode=self.exe_mode)
+            record_stream(self.enable_multi_streams, hidden_states_share, main_stream, exe_mode=self.exe_mode)
+        return hidden_states_share
 
     def _compute_forward_gate(self, hidden_states, input_ids=None, image_mask=None, *, is_prefill=False,
                               gate_topk_fn=None):
@@ -690,20 +704,6 @@ class MoE(nn.Module):
         return self._moe_infer_dispatch_combine(hidden_states, topk_idx, topk_weight, hidden_states_share,
                                                 moe_events, shared_merged_x, pertoken_scale, engram_resource_events)
 
-    def forward_shared_expert(self, hidden_states, shared_expert_stream=None, shared_expert_events=None,
-                              *, input_prepared=False, **kwargs):
-        main_stream = torch.npu.current_stream() if self.enable_multi_streams else None
-        # Track input lifetime and signal readiness unless the caller has already done so.
-        if not input_prepared:
-            record_stream(self.enable_multi_streams, hidden_states, shared_expert_stream, exe_mode=self.exe_mode)
-            record_event(self.enable_multi_streams, shared_expert_events, 0, exe_mode=self.exe_mode)
-        with npu_stream_switch(self.enable_multi_streams, shared_expert_stream, exe_mode=self.exe_mode):
-            wait_event(self.enable_multi_streams, shared_expert_events, 0, exe_mode=self.exe_mode)
-            hidden_states_share = self.shared_experts(hidden_states.view(-1, hidden_states.shape[-1]), **kwargs)
-            record_event(self.enable_multi_streams, shared_expert_events, 1, exe_mode=self.exe_mode)
-            record_stream(self.enable_multi_streams, hidden_states_share, main_stream, exe_mode=self.exe_mode)
-        return hidden_states_share
-
     def forward_expert(self, gathered_tokens, tokens_per_expert_group, gathered_pertoken_scale):
         # reroute
         if "mx" in self.gmm_quant_mode:
@@ -742,21 +742,19 @@ class MoE(nn.Module):
         return new_x
 
     def forward_combine_double_routing(self, new_x, expanded_x, input_splits, output_splits):
-        moe_ep_group = self.comm_manager.get_group("moe_ep_group")
         gathered_tokens = new_x.new_empty(
             (expanded_x.shape[0], new_x.shape[1])
         )
-        dist.all_to_all_single(gathered_tokens, new_x, input_splits, output_splits, group=moe_ep_group)
+        dist.all_to_all_single(gathered_tokens, new_x, input_splits, output_splits, group=self.moe_ep_group)
         return gathered_tokens
 
     def dispatch_double_routing(self, tokens_per_expert, expanded_x, pertoken_scale):
         """
         Dispatch expert tokens and activation scales across EP ranks.
         """
-        moe_ep_group = self.comm_manager.get_group("moe_ep_group")
         tokens_per_expert_group = tokens_per_expert.new_empty(tokens_per_expert.shape[0])
         # (total_experts,)->(total_ranks*n_routed_experts_per_rank)
-        dist.all_to_all_single(tokens_per_expert_group, tokens_per_expert, group=moe_ep_group)
+        dist.all_to_all_single(tokens_per_expert_group, tokens_per_expert, group=self.moe_ep_group)
         # combine tensors, do reduceSum and D2H togather
         combine_tokens = torch.stack([tokens_per_expert_group, tokens_per_expert], dim=0)
         # view: EP, E // EP
@@ -768,10 +766,10 @@ class MoE(nn.Module):
         if "a4mxfloat4" in self.gmm_quant_mode:
             expanded_x = expanded_x.view(torch.float8_e4m3fn)
         gathered_tokens = expanded_x.new_empty(all_tokens.item(), expanded_x.shape[1])
-        dist.all_to_all_single(gathered_tokens, expanded_x, output_splits, input_splits, group=moe_ep_group)
+        dist.all_to_all_single(gathered_tokens, expanded_x, output_splits, input_splits, group=self.moe_ep_group)
 
         gathered_pertoken_scale = self._dispatch_activation_scales(
-            pertoken_scale, gathered_tokens.shape[0], input_splits, output_splits, moe_ep_group
+            pertoken_scale, gathered_tokens.shape[0], input_splits, output_splits, self.moe_ep_group
         )
 
         return tokens_per_expert_group, gathered_tokens, gathered_pertoken_scale, input_splits, output_splits
@@ -915,3 +913,10 @@ class MoE(nn.Module):
         )
 
         return hidden_states
+
+    def forward_shared_expert(self, hidden_states, is_prefill):
+        if self.n_shared_experts > 0:
+            hidden_states_share = self.shared_experts(hidden_states.view(-1, hidden_states.shape[-1]))
+        else:
+            hidden_states_share = None
+        return hidden_states_share

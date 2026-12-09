@@ -488,7 +488,6 @@ class DeepseekV41DSparkProposalLayer(DeepseekV41DecoderLayer):
                                                         self.norm_eps, self.hc_eps)
 
             hidden_states = self.ffn_norm(hidden_states)
-        self.ffn.shared_expert_stream = attn_metadata.get('shared_expert_stream')
         hidden_states = self.ffn(hidden_states,
             is_prefill=False,
             cur_topk_list=cur_topk_list,
@@ -826,6 +825,7 @@ class DeepseekV41DSparkProposalModel(DeepseekV41ForCausalLM):
             "global_rank": self.global_rank,
             "is_mtp": True,
             "comm_manager": self.comm_manager,
+            "shared_expert_stream": self.attention_data.shared_expert_stream,
         }
         if self.decode_megamoe:
             dspark_kwargs.update(megamoe_backend=self.megamoe_backend, enable_decode_megamoe=True)

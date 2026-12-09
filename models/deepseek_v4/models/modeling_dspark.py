@@ -41,11 +41,12 @@ from executor.utils.stream_utils import npu_stream_switch, record_event, record_
 from executor.model_loader.weight_utils import default_weight_loader
 from module.fuse_moe_gmm import FusedMoEGMM
 from module.linear import ColumnParallelLinear, ReplicatedLinear, VocabParallelEmbedding
+from module.moe import MoE
 
 from .modules.separate_mla import reduce_separate_mla_output
 from .configuration_deepseek import DeepseekV3Config
 from .modeling_deepseek import (Attention, DeepseekV3ForCausalLM,
-                                DeepseekV3Model, DeepseekV3MoE)
+                                DeepseekV3Model)
 from .modules import DeepseekV3RMSNorm
 from .modules.registry import OpKernel
 
@@ -610,12 +611,20 @@ class DeepseekV4DSparkProposalLayer(nn.Module):
             dspark_stage_idx=stage_idx,
             **child_kwargs,
         )
-        self.ffn = DeepseekV3MoE(
+        self.ffn = MoE(
             config,
             self.infer_config,
             comm_manager=kwargs.get("comm_manager"),
             prefix=f"{self.prefix}.ffn",
             layer_idx=layer_idx,
+            gate_kwargs={
+                "params_dtype": (
+                    torch.bfloat16
+                    if self.infer_config.model_config.platform_version == PlatformVersion.ASCEND_950
+                    else torch.float32
+                ),
+                "use_hash_routing": True,
+            },
             **child_kwargs,
         )
         self.attn_norm = DeepseekV3RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
@@ -722,8 +731,8 @@ class DeepseekV4DSparkProposalLayer(nn.Module):
             hidden_states.reshape(-1, hidden_states.shape[-1]),
             is_prefill=False,
             cur_topk_list=cur_topk_list,
+            gate_topk_fn=OpKernel.gate_topk,
             input_ids=input_ids,
-            shared_expert_stream=attn_metadata.get('shared_expert_stream', None),
         )
         hidden_states = hidden_states.reshape(*ffn_output_shape[:-1], hidden_states.shape[-1])
         hidden_states = OpKernel.hc_post(hidden_states, residual, post, comb)
@@ -836,6 +845,7 @@ class DeepseekV4DSparkProposalModel(DeepseekV3ForCausalLM):
             "global_rank": self.global_rank,
             "is_mtp": True,
             "comm_manager": self.comm_manager,
+            "shared_expert_stream": self.attention_data.shared_expert_stream,
             "events": self.events,
         }
         self.mtp = nn.ModuleList([
