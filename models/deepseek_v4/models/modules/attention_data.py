@@ -773,6 +773,11 @@ class AttnMetaData(nn.Module):
         else:
             self._add_compressed_seq_metadata(attn_metadata)
 
+        if not is_prefill and self.infer_config.model_config.custom_params.get("enable_fused_mlaprolog", False):
+            slot_mapping = attn_metadata["slot_mapping"].copy()
+            slot_mapping["win_kv"] = slot_mapping["win_kv"].to(torch.int32).contiguous()
+            attn_metadata["slot_mapping"] = slot_mapping
+
         return attn_metadata
 
     def _add_compressed_seq_metadata(self, attn_metadata):

@@ -193,6 +193,17 @@ class Attention(nn.Module):
         self.moe_ep_size = self.infer_config.parallel_config.moe_ep_size
         self.world_size = self.infer_config.parallel_config.world_size
         self.enable_pypto = self.infer_config.model_config.custom_params.get("enable_pypto", False)
+        self.enable_fused_mlaprolog = self.infer_config.model_config.custom_params.get(
+            "enable_fused_mlaprolog", False
+        )
+        if self.enable_fused_mlaprolog and not self.low_latency_tp:
+            raise ValueError("enable_fused_mlaprolog=True requires low_latency_tp=True")
+        self.mla_prolog_m = self.infer_config.speculative_config.num_speculative_tokens + 1
+        if self.enable_fused_mlaprolog:
+            if self.mla_prolog_m not in (4, 8):
+                raise ValueError(f"Fused MLA prologue requires M to be 4 or 8, got {self.mla_prolog_m}")
+            if self.mla_tp_size not in (4, 8):
+                raise ValueError(f"Fused MLA prologue requires MLA TP size to be 4 or 8, got {self.mla_tp_size}")
         # enable_global_multi_streams: global multistream, to wait for attention kernel metadata
         self.enable_global_multi_streams = \
             self.infer_config.model_config.custom_params.get("enable_multi_streams", False)
@@ -937,6 +948,33 @@ class Attention(nn.Module):
             self.update_win_kv(kv, attn_metadata["slot_mapping"]["win_kv"], self.win_kv)
         return q, qr, qr_scale, x
 
+    def mla_prolog_fused_decode(self, x: torch.Tensor, attn_metadata: Dict):
+        cos_sin = attn_metadata["cos_sin"]
+        cos, sin = cos_sin["c1a"] if self.compress_ratio == 1 else cos_sin["comp"]
+        win_kv_slot_mapping = attn_metadata["slot_mapping"]["win_kv"]
+        fused_inputs = {
+            "x": x,
+            "wqa": self.wq_a.weight.view(torch.uint8),
+            "wqa_scale": self.wq_a.weight_scale,
+            "wkv": self.wkv.weight.view(torch.uint8),
+            "wkv_scale": self.wkv.weight_scale,
+            "wqb": self.wq_b.weight.view(torch.uint8),
+            "wqb_scale": self.wq_b.weight_scale,
+            "q_gamma": self.q_norm.weight,
+            "qb_gamma": self.q_b_norm.weight,
+            "kv_gamma": self.kv_norm.weight,
+            "cos": cos,
+            "sin": sin,
+            "slot_mapping": win_kv_slot_mapping,
+            "kv_cache": self.win_kv,
+            "m": self.mla_prolog_m,
+            "tp": self.mla_tp_size,
+        }
+        q, qr, qr_scale = torch.ops.cann_ops_transformer.mla_prologue_mxfp8_tp4(**fused_inputs)
+        q = q.view(-1, self.num_heads_per_rank, self.head_dim)
+        qr = qr.view(torch.float8_e4m3fn)
+        return q, qr, qr_scale, x
+
     def mla_prolog(
         self,
         x: torch.Tensor,
@@ -948,6 +986,9 @@ class Attention(nn.Module):
             return self.mla_prolog_pypto(x, attn_metadata, is_prefill, **kwargs)
         elif is_prefill:
             return self.mla_prolog_prefill(x, attn_metadata, is_prefill, **kwargs)
+        elif self.enable_fused_mlaprolog:
+            import cann_ops_transformer_mla_mxfp8  # noqa: F401
+            return self.mla_prolog_fused_decode(x, attn_metadata)
         else:
             return self.mla_prolog_decode(x, attn_metadata, is_prefill, **kwargs)
 
@@ -2239,6 +2280,8 @@ class DeepseekV3ForCausalLM(DeepseekV3PreTrainedModel):
             is_wq_b_transpose = self.config.num_attention_heads * self.config.head_dim > MATMUL_MAX_AXIS_VALUE
             is_weight_nz = False if "compressor" in module_name or (is_wq_b_transpose and "attn.wq_b" in module_name) \
                                  else enable_weight_nz
+            if module_name.endswith((".attn.wq_a", ".attn.wkv", ".attn.wq_b")):
+                is_weight_nz = True
             is_transpose = False if "compressor" in module_name else True
             if isinstance(quant_method, QuantizeMethodBase):
                 quant_method.process_weights_after_loading(
