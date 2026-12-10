@@ -22,14 +22,14 @@ from dataclasses import dataclass
 from typing import List, Optional
 
 import torch
-import torch.nn.functional as F
 from torch import nn
 
 import torch_npu
 
 import cann_ops_transformer
-from recipes_ops.cannbot_dsl.flash_kda import flash_kda as _flash_kda_impl
-from recipes_ops.cannbot_dsl.fused_recurrent_kda import (
+from ops.flash_kda import flash_kda as _flash_kda_impl
+from ops.flash_kda_metadata import flash_kda_metadata as _flash_kda_metadata_impl
+from ops.fused_recurrent_kda_snapshot import (
     fused_recurrent_kda_op as _recurrent_kda_impl,
 )
 
@@ -76,7 +76,6 @@ class Glm53KdaAttention(nn.Module):
     """KDA linear attention layer with framework-managed Mamba state caches."""
 
     CONV_PROJ = ("q", "k", "v")
-    CHUNK_SIZE = 64
 
     def __init__(self, config: Glm53Config, infer_config: InferenceConfig,
                  comm_manager: CommManager, layer_idx: int, prefix: str = "", **kwargs):
@@ -283,56 +282,55 @@ class Glm53KdaAttention(nn.Module):
     # ---- prefill ---------------------------------------------------------
     def _forward_prefill(self, qkv, raw_decay, raw_beta, forward_metadata,
                          step_metadata) -> torch.Tensor:
-        batch_size = len(step_metadata.query_boundaries) - 1
+        cu_seqlens = step_metadata.query_start_loc.to(dtype=torch.int32).contiguous()
+        batch_size = cu_seqlens.numel() - 1
         state_ids = self._state_block_ids(forward_metadata, batch_size)
 
         q, k, v = self._conv_prefill(qkv, state_ids, step_metadata)  # 3 x [T, C] silu'd
+        shape = (q.shape[0], self.num_heads, self.head_dim)
+        q, k, v = q.view(shape), k.view(shape), v.view(shape)
 
-        outputs = []
-        final_states = []
-        for r, (start, end) in enumerate(zip(step_metadata.query_boundaries,
-                                             step_metadata.query_boundaries[1:])):
-            shape = (1, end - start, self.num_heads, self.head_dim)
-            q_r = q[start:end].view(shape)
-            k_r = k[start:end].view(shape)
-            v_r = v[start:end].view(shape)
-            out, state = self._prefill_flash_kda(
-                q_r, k_r, v_r,
-                raw_decay[start:end].unsqueeze(0),
-                raw_beta[start:end].unsqueeze(0))
-            outputs.append(out[0])
-            final_states.append(state[0])  # flash_kda emits the fused layout
-
-        states = torch.stack(final_states).to(self.recurrent_state_cache.dtype)
+        out, final_state = self._prefill_flash_kda(
+            q, k, v, raw_decay, raw_beta, cu_seqlens)
         torch_npu.npu_scatter_nd_update_(
-            self.recurrent_state_cache, state_ids.view(-1, 1).long(), states)
-        return torch.cat(outputs, dim=0)  # [T, H, D]
-
-    def _prefill_flash_kda(self, q, k, v, raw_decay, raw_beta):
-        """One-request flash_kda call (fuses l2norm + gate activation + beta
-        sigmoid; consumes RAW decay [1,L,H,D] / beta [1,L,H])."""
-        tokens = q.shape[1]
-        pad_len = (-tokens) % self.CHUNK_SIZE
-        if pad_len:
-            q, k, v = (F.pad(t, (0, 0, 0, 0, 0, pad_len)) for t in (q, k, v))
-            raw_decay = F.pad(raw_decay, (0, 0, 0, 0, 0, pad_len), value=float("-inf"))
-            raw_beta = F.pad(raw_beta, (0, 0, 0, pad_len), value=float("-inf"))
-        q, k, v, g, b = (t.contiguous() for t in (q, k, v, raw_decay, raw_beta))
-        initial_state = torch.zeros(
-            1, self.num_heads, self.head_dim, self.head_dim,
-            dtype=torch.float32, device=q.device)
-        out, state = _flash_kda_impl(
-            q, k, v, g=g, beta=b,
-            scale=1.0 / math.sqrt(self.head_dim),
-            initial_state=initial_state,
-            A_log=self.a_log.data,
-            dt_bias=self.dt_bias.view(self.num_heads, self.head_dim),
-            lower_bound=self.lower_bound,
-            layout_qkv="BSND",
+            self.recurrent_state_cache,
+            state_ids.view(-1, 1).long(),
+            final_state.to(self.recurrent_state_cache.dtype),
         )
-        if pad_len:
-            out = out[:, :tokens].contiguous()
-        return out, state
+        return out  # [T, H, D]
+
+    def _prefill_flash_kda(self, q, k, v, raw_decay, raw_beta, cu_seqlens):
+        """Packed TND flash_kda call (fuses l2norm + gate activation + beta
+        sigmoid; consumes RAW decay [T,H,D] / beta [T,H])."""
+        q, k, v, g, b = (t.contiguous() for t in (q, k, v, raw_decay, raw_beta))
+        batch_size = cu_seqlens.numel() - 1
+        initial_state = torch.zeros(
+            batch_size, self.num_heads, self.head_dim, self.head_dim,
+            dtype=torch.float32, device=q.device)
+        with torch.inference_mode():
+            metadata = _flash_kda_metadata_impl(
+                cu_seqlens=cu_seqlens,
+                batch_size=batch_size,
+                nheads_qk=q.shape[1],
+                nheads_v=v.shape[1],
+                seqlens=q.shape[0],
+                headdim_qk=q.shape[-1],
+                headdim_v=v.shape[-1],
+                layout="TND",
+            )
+            out, final_state, _ = _flash_kda_impl(
+                q, k, v, g, b,
+                metadata=metadata,
+                initial_state=initial_state,
+                A_log=self.a_log.data,
+                dt_bias=self.dt_bias.view(self.num_heads, self.head_dim),
+                cu_seqlens=cu_seqlens,
+                scale=1.0 / math.sqrt(self.head_dim),
+                lower_bound=self.lower_bound,
+                layout="TND",
+                output_final_state=True,
+            )
+        return out, final_state
 
     def _conv_prefill(self, qkv, state_ids, step_metadata) -> list:
         """qkv: list of three [T, C] raw projections -> three silu'd [T, C]."""

@@ -11,4 +11,4 @@ compressed-tensors==0.6.0
 tiktoken==0.13.0
 einops==0.8.1
 torchao==0.15.0
-cannbot-dsl==0.0.3
+ninja==1.13.0
