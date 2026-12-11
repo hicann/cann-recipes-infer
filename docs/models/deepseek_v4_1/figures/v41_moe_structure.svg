@@ -1,0 +1,36 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="840" height="540" viewBox="0 0 840 540"><defs><marker id="a" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0 0 L10 5 L0 10" fill="#4c5063"/></marker></defs><rect width="100%" height="100%" fill="white"/><g font-family="Arial, Microsoft YaHei, sans-serif" fill="#292b37">
+<rect x="25" y="90" width="350" height="285" rx="9" fill="#fbfdf9" stroke="#686978" stroke-dasharray="7 5"/>
+<rect x="425" y="90" width="390" height="285" rx="9" fill="#fbfdf9" stroke="#686978" stroke-dasharray="7 5"/>
+<text x="200" y="119" text-anchor="middle" font-size="17">共享专家 · 每个 token 均执行</text>
+<text x="620" y="119" text-anchor="middle" font-size="17">路由专家 · 每个 token 选择 6 个专家</text>
+<rect x="255" y="10" width="330" height="40" fill="#edf2fc" stroke="#616474"/>
+<text x="420.0" y="36.0" text-anchor="middle" font-size="17">HC Pre → RMSNorm  ·  x [T, 5120]</text>
+<polyline points="420,50 420,68 200,68 200,143" fill="none" stroke="#4c5063" stroke-width="1.5" marker-end="url(#a)"/>
+<polyline points="420,68 620,68 620,143" fill="none" stroke="#4c5063" stroke-width="1.5" marker-end="url(#a)"/>
+<rect x="55" y="146" width="290" height="40" fill="#ffe0cc" stroke="#616474"/>
+<text x="200.0" y="172.0" text-anchor="middle" font-size="17">Gate / Up 投影  ·  5120 → 2304</text>
+<rect x="55" y="226" width="290" height="40" fill="#ffdbda" stroke="#616474"/>
+<text x="200.0" y="252.0" text-anchor="middle" font-size="17">Clamp → SwiGLU</text>
+<rect x="55" y="306" width="290" height="40" fill="#ffe0cc" stroke="#616474"/>
+<text x="200.0" y="332.0" text-anchor="middle" font-size="17">Down 投影  ·  2304 → 5120</text>
+<rect x="450" y="146" width="340" height="40" fill="#edf2fc" stroke="#616474"/>
+<text x="620.0" y="172.0" text-anchor="middle" font-size="17">Router → 校正偏置选 Top-6</text>
+<rect x="450" y="200" width="340" height="40" fill="#fff5e6" stroke="#616474"/>
+<text x="620.0" y="226.0" text-anchor="middle" font-size="17">按专家分组 token</text>
+<rect x="450" y="254" width="340" height="40" fill="#ffe0cc" stroke="#616474"/>
+<text x="620.0" y="280.0" text-anchor="middle" font-size="17">Gate / Up GMM → SwiGLU → Down GMM</text>
+<rect x="450" y="308" width="340" height="40" fill="#fff5e6" stroke="#616474"/>
+<text x="620.0" y="334.0" text-anchor="middle" font-size="17">按路由权重加权并恢复 token 顺序</text>
+<polyline points="200,186 200,224" fill="none" stroke="#4c5063" stroke-width="1.5" marker-end="url(#a)"/>
+<polyline points="200,266 200,304" fill="none" stroke="#4c5063" stroke-width="1.5" marker-end="url(#a)"/>
+<polyline points="620,186 620,198" fill="none" stroke="#4c5063" stroke-width="1.5" marker-end="url(#a)"/>
+<polyline points="620,240 620,252" fill="none" stroke="#4c5063" stroke-width="1.5" marker-end="url(#a)"/>
+<polyline points="620,294 620,306" fill="none" stroke="#4c5063" stroke-width="1.5" marker-end="url(#a)"/>
+<polyline points="200,346 200,420 273,420" fill="none" stroke="#4c5063" stroke-width="1.5" marker-end="url(#a)"/>
+<polyline points="620,348 620,420 567,420" fill="none" stroke="#4c5063" stroke-width="1.5" marker-end="url(#a)"/>
+<rect x="275" y="400" width="290" height="40" fill="#ffe0cc" stroke="#616474"/>
+<text x="420.0" y="426.0" text-anchor="middle" font-size="17">两路输出相加  ·  y [T, 5120]</text>
+<polyline points="420,440 420,469" fill="none" stroke="#4c5063" stroke-width="1.5" marker-end="url(#a)"/>
+<rect x="275" y="472" width="290" height="40" fill="#edf2fc" stroke="#616474"/>
+<text x="420.0" y="498.0" text-anchor="middle" font-size="17">HC Post</text>
+</g></svg>

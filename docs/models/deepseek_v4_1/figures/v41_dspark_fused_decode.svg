@@ -1,0 +1,19 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="940" height="225" viewBox="0 0 940 225"><defs><marker id="a" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0 0 L10 5 L0 10" fill="#4c5063"/></marker></defs><rect width="100%" height="100%" fill="white"/><g font-family="Arial, Microsoft YaHei, sans-serif" fill="#292b37">
+<rect x="18" y="65" width="904" height="92" rx="9" fill="#fbfdf9" stroke="#686978" stroke-dasharray="7 5"/>
+<text x="470" y="91" text-anchor="middle" font-size="17">NPU  ·  一次 Decode 图回放</text>
+<rect x="38" y="104" width="164" height="40" fill="#edf2fc" stroke="#616474"/>
+<text x="120.0" y="130.0" text-anchor="middle" font-size="17">Target 前向</text>
+<rect x="238" y="104" width="173" height="40" fill="#fff5e6" stroke="#616474"/>
+<text x="324.5" y="130.0" text-anchor="middle" font-size="17">拒绝采样</text>
+<rect x="449" y="104" width="183" height="40" fill="#ffe0cc" stroke="#616474"/>
+<text x="540.5" y="130.0" text-anchor="middle" font-size="17">准备 Draft 输入</text>
+<rect x="670" y="104" width="230" height="40" fill="#ffdbda" stroke="#616474"/>
+<text x="785.0" y="130.0" text-anchor="middle" font-size="17">DSpark 提案与置信度</text>
+<polyline points="202,124 235,124" fill="none" stroke="#4c5063" stroke-width="1.5" marker-end="url(#a)"/>
+<polyline points="411,124 446,124" fill="none" stroke="#4c5063" stroke-width="1.5" marker-end="url(#a)"/>
+<polyline points="632,124 667,124" fill="none" stroke="#4c5063" stroke-width="1.5" marker-end="url(#a)"/>
+<text x="165" y="28" text-anchor="middle" font-size="17">图外准备旧提案、采样参数与随机数</text>
+<polyline points="120,38 120,101" fill="none" stroke="#4c5063" stroke-width="1.5" marker-end="url(#a)"/>
+<polyline points="785,144 785,180" fill="none" stroke="#4c5063" stroke-width="1.5" marker-end="url(#a)"/>
+<text x="740" y="207" text-anchor="middle" font-size="17">图外提交本轮输出，保存下一轮提案及其概率</text>
+</g></svg>

@@ -1,16 +1,16 @@
 # DeepSeek-V4.1 极低时延场景技术报告
 
-本文针对Ascend 950平台，部署DeepSeek-V4.1 Flash模型Global Batch Size为1（GBS=1）的单请求场景，说明并行部署、Attention/MoE 算子和设备侧调度等低时延优化方案，叠加Dspark投机推理取得Decode 2ms量级的等效时延。
+本文针对Ascend 950平台，部署DeepSeek-V4.1 Flash模型Global Batch Size为1（GBS=1）的单请求场景，说明并行部署、Attention/MoE 算子和设备侧调度等低时延优化方案，叠加Dspark投机推理取得Decode 1.82ms量级的等效时延。
 
 与大Batch的高吞吐场景相比，低时延场景Decode的计算量更小，优化重点在于减少权重搬运，降低算子启动、通信头开销等固有耗时。
 
 ## Highlights
-- 针对GBS=1场景的Tp部署方式，包括Attention局部Tp和MOE Tp；
-- 针对DSv4系列模型的Attention异构分卡部署，充分利用模型结构内的独立数据通路，取得并行收益；
-- 针对Tp场景的融合算子优化，MOE模块支持稀疏Group List通路，MLA融合算子优化；
-- 针对单机场景的通信策略，高效CCU AllReduce；
-- 框架特性优化：Npugraph EX、多流、Superkernel、预取。
 
+- 针对GBS=1场景的Tp部署方式，包括Attention Q Head Tp和MOE Tp；
+- 针对DSv4系列模型的Attention异构分卡部署，充分利用模型结构内的独立数据通路，取得并行收益；
+- 针对Tp场景的融合算子优化，MOE模块支持稀疏Group List通路，Attention按层类型接入Mega-MLA、Mega-Full-Index、Mega-ReIndex、Mega-Compress，以及MLA Prolog和Attention Epilog，减少Kernel启动和中间结果搬运；
+- 针对单机场景的通信策略，高效CCU AllReduce；
+- 框架特性优化：Target、验证和DSpark Draft共用一张Npugraph EX图，减少图下发和小算子耗时。
 
 ## Outline
 
@@ -39,8 +39,10 @@ DeepSeek-V4.1的Attention路径由压缩、索引、稀疏注意力和输出投�
 Indexer的输出决定SFA的访存范围，Compressor的输出KV则作为后续Attention阶段的输入。部署设计需要基于数据依赖识别 Compressor、Indexer和MLA Prolog之间的并行窗口；同时在多`stream`并发的片段要注意错开不同流上算子消耗的资源，减少并行争抢带来的劣化。
 
 <p align="center">
-  <img src="./figures/deepseek_v4_attention_module.png" width="60%" alt="attn_structure">
+  <img src="./figures/v41_network_structure.jpg" width="100%" alt="DeepSeek V4.1 网络结构及四类 Attention 路径">
 </p>
+
+上图左侧为论文架构，右侧展开Attention的四类路径。从上到下依次为滑窗注意力（Win Attn）、生成压缩KV和索引的CSA2 Full、复用Cache并重新打分的ReIndex，以及直接复用压缩KV和索引的 ReUse。
 
 ### MoE
 
@@ -49,7 +51,7 @@ MoE模块包含共享专家和路由专家。路由分支依次经过Router、To
 MoE路径的优化重点是减少无效专家处理、使专家权重分片与执行`rank`对齐，并采用适合低Token数的Grouped MatMul输入格式。共享专家沿本地残差路径计算，与路由专家并行计算，最后与路由专家的局部结果在既定通信点汇合。
 
 <p align="center">
-  <img src="./figures/deepseek_v4_moe_module.png" width="60%" alt="moe_structure">
+  <img src="./figures/v41_moe_structure.svg" width="60%" alt="共享专家与路由专家的并行计算及输出汇合">
 </p>
 
 ### DSpark
@@ -66,21 +68,19 @@ DeepSeek-V4.1 Flash的[DSpark方案](./deepseek_v4.1_flash_cann_tech_report.md#d
 
 **Q Head Tp切分**
 
-在`low_latency_tp`场景下，面向单请求GBS=1场景，Attention模块对Q Head做局部Tp切分。具体计算流程中，`q_a`不变，从`q_b`开始，Prolog与SFA（Sparse Flash Attention）按Q Head做Tp并行；LI和压缩KV保持原有计算方式和数据布局，不进行TP切分。
+在支持本地`head`输入的 Mega-MLA 路径上，Q-A投影生成各`head`共用的低秩表示。从Q-B开始，对Query Head做Tp并行切分，各`rank`只计算本地`head`的投影和注意力，避免重复计算完整Query。Indexer与压缩KV不参与Tp切分，依然进行全量计算。
 
-Epilog/O-Projection延用前序Q Head的切分，在同一TP域内完成局部计算，再通过`all_reduce`通信汇合结果。相较Dp场景下做局部O Projection Tp并行，Tp场景的并行方案只需要在O Projection可以省略一次通信，只在结束后做一次`all_reduce`。
-
-TODO: 当前低时延路径已临时回退为 Q-B 全量计算，待 FA 支持 TP 分片 head 输入后恢复切分（见 Future Plan）。
+Tp切分的范围覆盖Q-B, SFA, O-projection。其中O-A切分在Batch轴，O-B切分在累加轴。在O-proj计算结束后，各`rank`通过一次`all_reduce`汇合局部结果。
 
 **Prolog异构分卡部署**
 
-在全局 TP 的基础上，Prolog利用模型结构中固有的Prolog、LI和Compressor多条独立数据通路进行异构分卡部署：一半NPU作为 MLA Worker，执行MLA Prolog、Compressor CSA、SFA 和O Projection计算；其余NPU作为Indexer Worker，执行Compressor LI、LI权重路径和索引计算。MLA Worker和Indexer Worker两两结对。Indexer Worker 生成 `topk_indices` 后将其通过`send\recv`点对点通信传递给结队的MLA Worker，由MLA Worker执行SFA和后续输出路径；利用CANN的多流能力，MLA Worker并行执行自身的计算和与LI Worker之间的通信，使得通信开销可以被掩盖。
+在全局TP的基础上，Prolog利用模型结构中固有的Prolog、LI和Compressor多条独立数据通路进行异构分卡部署：一半NPU作为 MLA Worker，执行MLA Prolog、Compressor CSA、SFA 和O Projection计算；其余NPU作为Indexer Worker，执行Compressor LI、LI权重路径和索引计算。MLA Worker和Indexer Worker两两结对。Indexer Worker生成 `topk_indices` 后将其通过`send\recv`点对点通信传递给结队的MLA Worker，由MLA Worker执行SFA和后续输出路径；利用CANN的多流能力，MLA Worker并行执行自身的计算和与LI Worker之间的通信，使得通信开销可以被掩盖。
 
 <p align="center">
   <img src="./figures/attention_deployment_strategy.png" width="70%" alt="attn_deploy">
 </p>
 
-上图上半部分展示全局GBS=1 TP：Prolog/SFA按Q Head切分，Epilog延续相同分片，Expert TP负责后续MoE。下半部分展示 Prolog 异构分卡：MLA Worker与Indexer Worker分别执行对应链路，并通过Top-K索引传递完成协同。
+上图上半部分展示全局GBS=1 TP：Prolog/SFA/O-proj按Q Head做Tp切分，MoE做Expert TP部署。下半部分展示 Prolog 异构分卡：MLA Worker与Indexer Worker分别执行对应链路，并通过Top-K索引传递完成协同。
 
 ### MoE 部署策略
 
@@ -107,10 +107,9 @@ GBS=1 场景下，每个专家接收的Token数较少，本实践使能了稀疏
 | 模块名称 | Tp Size | 作用 |
 | --- | ---: | --- |
 | `world_size` | `8` | 全局参与计算的Rank数 |
-| `q_tp_size` | `1` | Q Head的并行度，影响`q_b`和FA |
-| `li_tp_size` | `1` | Indexer/Compressor的Tp度 |
-| `o_proj_tp_size` | `4` | O Projection的Tp度 |
-| `moe_tp_size` | `8` | MOE计算的Tp度 |
+| `attn_tp_size` | `8`或者`4` | 共享层按全TP域并行，异构源层在4个`mla_rank`间并行 |
+| `o_proj_tp_size` | `8`或者`4` | 共享层按全TP域并行，异构源层在4个`mla_rank`间并行 |
+| `moe_tp_size` | `8` | MOE模块的Tp并行度 |
 
 
 仓库中的统一配置入口为 [`low_latency_tp 8 卡 YAML 配置`](../../../models/deepseek_v4_1/config/deepseek_v4_1_flash_rank_8_1bs_tp_multimodal.yaml)。
@@ -118,11 +117,33 @@ GBS=1 场景下，每个专家接收的Token数较少，本实践使能了稀疏
 ## 算子优化
 
 
-### 稀疏 Grouplist
+### Attention 融合算子
 
-稀疏 Grouplist 使用二维格式描述 `expert_id` 和Token数，将有效专家排在前部，尾部保留无效或零 Token 项，Grouped MatMul 只处理有效专家。在Token数量较少的极低时延场景，可以减少空专家的冗余遍历，降低Scalar开销。与固定长度专家表相比，该方式还减少专家边界解析和本地专家重排。
+Attention的融合边界由层类型和跨卡依赖决定。例如，索引源层需要先把索引交给MLA Rank，共享层则可直接复用已有索引。下图红色虚线框标出各段计算，中央箭头标出跨`rank`传递的KV和索引。
 
-### Cache 亲和的专家权重切分
+![源层与共享层的分卡部署，以及Attention模块各融合算子的输入输出边界](./figures/megakernel_deployment.png)
+
+| 算子 | 融合范围与输出 |
+| --- | --- |
+| MegaMLA | 包括MLA Prolog与SFA计算；适用在共享层，压缩KV和索引由对应源层提供，直接做为Mega算子的输入。 |
+| MegaCompress | 融合KV、Gate投影、压缩组Pooling和RMSNorm，更新历史状态，并将压缩表示经 RoPE、量化后写入压缩 KV Cache。 |
+| MegaFullIndex | L20层融合Indexer的Q、逐头权重和K投影、向量后处理及索引打分。更新Index K Cache，输出当前层的 Top-512 和后续层复用的候选块。 |
+| MegaReIndex | L24、L28、L32、L36复用L20的Index K和候选掩码，融合本层Query与权重的计算、候选打分、逐头归约和Top-K选择，刷新本层的注意力索引。 |
+| Attention Epilog | 接收SFA输出的本地`head`分片，融合逆RoPE与WoA、WoB计算。 |
+
+### MoE 融合算子
+
+完成Top-K选择路由专家后，按专家对`token`分组，依次执行Gate/Up GMM、SwiGLU和Down GMM。针对GBS=1的小`token`场景，对两次GMM的输入格式、量化精度和权重分片进行了优化。
+
+#### MoE A4W4 量化
+
+路由专家的Grouped MatMul使用4 bit激活和4 bit权重。原A8W4路径需要在Vector上将4 bit权重反量化到8 bit，再交给 Cube做A8W8矩阵乘。Ascend 950的Cube支持直接执行A4W4，使用A4W4量化省去了在Vector反量化权重的步骤，降低了算子流水掩盖的难度，从而拿到性能收益。
+
+#### 稀疏 Grouplist
+
+稀疏Grouplist使用二维格式描述 `expert_id` 和Token数，将有效专家排在前部，尾部保留无效或零Token项，Grouped MatMul只处理有效专家。在Token数量较少的极低时延场景，可以减少空专家的冗余遍历，降低Scalar开销。与固定长度专家表相比，该方式还减少专家边界解析和本地专家重排。
+
+#### Cache 亲和的专家权重切分
 
 专家权重切分时，让不同`rank`成对上下对齐权重Shape，使切分后的Shape对齐64等亲和搬运的Shape（与自定义swiglu算子的尾部约束一致），在搬运Bound的场景获取更低的计算时延。
 
@@ -138,9 +159,9 @@ GBS=1 场景下，每个专家接收的Token数较少，本实践使能了稀疏
 
 ### CCU 展开 AllReduce
 
-CCU 展开 AllReduce 将重复的通信任务描述下沉到设备侧，由一次模板提交展开多个底层通信 Task，减少 CPU/SQE 提交开销。Ascend 950 的 HCCL 通信组支持 `hccl_op_expansion_mode=5`，实际启用状态由平台版本和通信组初始化逻辑共同决定。
+CCU展开AllReduce将重复的通信任务描述下沉到设备侧，由一次模板提交展开多个底层通信Task，减少CPU/SQE 提交开销。Ascend 950 的 HCCL 通信组支持 `hccl_op_expansion_mode=5`，实际启用状态由平台版本和通信组初始化逻辑共同决定。
 
-典型执行流程为：CPU 提交 CCU 指令模板，STARS 提交一次 CCU SQE，CCU 根据运行参数展开多个通信 Task，随后由 UBC 完成底层数据搬运和规约。该机制减少任务组织和队列提交次数，但不减少跨卡数据传输量。部署时需要结合通信组初始化参数检查 `hccl_op_expansion_mode`，并通过通信 Profiling 确认设备侧展开已生效。
+典型执行流程为：CPU 提交CCU指令模板，STARS提交一次CCU SQE，CCU根据运行参数展开多个通信Task，随后由UBC完成底层数据搬运和规约。该机制减少任务组织和队列提交次数，但不减少跨卡数据传输量。部署时需要结合通信组初始化参数检查 `hccl_op_expansion_mode`，并通过通信Profiling 确认设备侧展开已生效。
 
 <p align="center">
   <img src="./figures/deepseek_v4_allreduce_ccu.png" width="50%" alt="allreduce_ccu">
@@ -148,11 +169,20 @@ CCU 展开 AllReduce 将重复的通信任务描述下沉到设备侧，由一�
 
 ### Npugraph Ex图
 
-`npugraph_ex` 捕获稳定的Decode图并在后续Step回放，避免Host逐算子下发。固定的算子拓扑、Cache地址和通信域有利于复用编译结果；首次运行仍包含编译开销，输入 guard 变化也可能触发重新编译，因此性能评估需要区分冷启动与稳定Decode。
+`npugraph_ex` 捕获稳定的Decode图并在后续Step回放，避免Host逐算子下发。固定的算子拓扑、Cache地址和通信域有利于复用编译结果；首次运行仍包含编译开销，输入`guard`变化也可能触发重新编译，因此性能评估需要区分冷启动与稳定Decode。
+
+### Target 与 Draft 共用一张 Decode 图
+
+在八卡单请求配置中，启用 `speculative_config.enable_dspark_fused_decode` 后，`npugraph_ex` 将主模型执行、Draft Token Verify、Draft输入准备及Draft模型执行编为同一张Decode图。原先Host需要在两张图之间处理接受结果、准备输入并下发Draft图。在裸模型耗时统计时，会引入Draft图下发的Host开销、以及不同`rank`间Host执行抖动导致的首次通信缓慢开销。现在个Step下发一张图的优化可以省略这些开销。
+
+![DSpark单请求Decode的图内执行顺序与图外状态交接](./figures/v41_dspark_fused_decode.svg)
+
+单请求路径还优化了Sampling与Markov Head计算两个图内片对，减少算子个数，提升每个Step一张图策略的收益。
+
 
 ### 多流与控核
 
-多流通过事件依赖将无直接数据依赖的 MLA、Indexer、Compressor 和共享专家阶段调度到独立 Stream，并在 SFA、O-Projection 或 MoE 汇合前建立同步关系。多流收益取决于计算和核资源是否形成有效重叠；如果并发分支同时占满 Cube/Vector 核，执行时间线仍可能串行或产生拖尾。
+多流通过事件依赖将无直接数据依赖的MLA、Indexer、Compressor和共享专家阶段调度到独立Stream，并在SFA、O-Projection或MoE汇合前建立同步关系。多流收益取决于计算和核资源是否形成有效重叠；如果并发分支同时占满 Cube/Vector 核，执行时间线仍可能串行或产生拖尾。
 
 配置关系如下：
 
@@ -165,37 +195,13 @@ CCU 展开 AllReduce 将重复的通信任务描述下沉到设备侧，由一�
 
 ## Benchmark
 
+| 平台 | 卡数 | GBS | 输入长度 | MoE 量化 | 投机配置 | 平均步长（token/轮） | 等效 TPOT（ms/token） |
+| --- | ---: | ---: | ---: | --- | --- | ---: | ---: |
+| Ascend 950 | 8 | 1 | 8192 | A4W4 | DSpark5 | 5.1 | **1.82** |
 
-| Global Batch Size | Chips | DSpark | DataType | Seq Length | TPOT (ms) |
-| ----------------- | ---------|----------  | ----- | ----------------- |----------------- |
-| 1   | 8  | 7   | Hybrid MXFP8-MXFP4    | 8192     | 2.48      |
-
-> 注：性能数据基于DSpark7采集，平均步长5.7，用户可按照数据集实际接受率自行折算benchmark性能。
+>注：性能数据基于DSpark5采集，平均步长5.1，用户可按照数据集实际接受率自行折算benchmark性能。
 
 ## Future Plan
-
-### MLA Prolog 融合
-
-MLA Prolog对量化、Q/KV投影、Norm、RoPE和后处理进行统一编排，减少中间张量落地、Kernel启动和同步边界。Ascend 950路径进一步采用Q/QR与KV的MPMD并发、Q-B片上后处理、按`head`流水，以及KV后处理与压缩Cache写入融合，以缩短矩阵乘和Cache写入之间的等待。
-
-主要融合点包括：
-
-- Q/QR 路径与KV路径使用不同的核资源并行推进；
-- Q-B投影和后处理尽量在片上完成，减少中间结果回写；
-- 按Attention Head形成流水，使当前Head的后处理与后续Head的投影重叠；
-- RMSNorm、RoPE/量化后的KV 后处理直接写入压缩Cache布局，减少中间`buffer`；
-- 在满足数据依赖的计算窗口内，为后续矩阵乘准备片上权重数据。
-
-算子融合面向算子内部数据流和核间调度，框架层权重预取面向算子之间的数据搬运，两者的性能收益应分别通过 Profiling 验证。
-
-<p align="center">
-  <img src="./figures/deepseek_v4_mla_prolog_fusion.png" width="85%" alt="mla_fusion_deploy">
-</p>
-
-
-### Q Head 切分
-
-当前 Q-B 在各 MLA rank 全量复制计算。待 FA 支持 TP 分片 head 输入后，可将 Q-B 按 head 切分、FA 仅计算本 rank 的 head 分片，消除跨 rank 的重复计算；需一并评估 Q 与 attn_sink 跨 rank 聚合引入的通信与同步开销，仅在净收益为正时启用。
 
 ### SuperKernel
 
@@ -208,7 +214,3 @@ SuperKernel通过合并Decode/MTP `scope`内的小算子，减少Kernel调度边
 ### Slot Mapping 批量构造
 
 增加Decode图内批量计算KV Cache管理使用的`slot_mappping`映射，减少逐Token构造映射产生的框架开销和小粒度计算。该优化仅调整映射生成方式，不改变 `block_table`、物理 slot、KV Cache 寻址关系、Cache布局或Attention 计算语义。
-
-### A4W4 MoE
-
-后续根据精度测评的结果，将在DSv4.1 Flash模型使能A4W4量化。A8W4量化模式需要在Vector侧对权重反量化到8 Bit、再在Cube进行A8W8计算。Ascend 950支持A4W4的Cube运算，因此MOE A4W4量化可以减少GMM运算中Vector的反量化开销。
