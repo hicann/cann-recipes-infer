@@ -62,6 +62,8 @@ Attention 部分沿用了 V4 的 SWA（滑窗注意力，`sliding_window=128`）
 
 mHC（[Manifold-Constrained Hyper-Connections (Xie et al., 2026)](https://arxiv.org/abs/2512.24880)）把传统残差连接的单一隐藏流扩展为多路残差流。DeepSeek-V4 的 mHC 用三个顺序执行的 kernel 完成「残差更新 + 输入混合 + 系数预测」，激活内存流量是理想下界的 2 倍。DeepSeek-V4.1 引入了 Single-Pass mHC：把输入混合系数**错位一个 block**（每个 block 消费上一个 block 产出的混合系数），消除了系数预测与输入混合之间的数据依赖，从而单次遍历即可完成上述三步；部署侧进一步融合为单 kernel 的 Mega-mHC，把激活内存流量再减半。本模型配置 `hc_mult=4`、`hidden_size=5120`。
 
+Mega-mHC 融合前一子层 Post、当前子层 Pre 与 RMSNorm：层内合并 Attention Post 与 FFN 前处理，跨层将 FFN Post 延迟到下一层 Attention 前处理。遇到 Engram、隐藏状态采集、CED Prefill 尾部或模型末层时，先完成 Post，保留完整残差边界。
+
 <p align="center">
   <img src="figures/model_block.png" width="60%" alt="mHC 结构">
 </p>
@@ -146,23 +148,26 @@ KV Cache 按三种精度持久化存储：压缩 KV（FP4，4 源层）、index 
 - **MLAProlog**：融合 Query、KV 投影与滑窗 KV Cache 写入；
 - **IndexerProlog + LightningIndexer**：融合 indexer 的 Q/K 投影、量化与候选检索；
 - **Compressor 与 KV Cache 写回**：融合压缩计算与量化写回；
-- **SparseAttention**：融合 SWA 与压缩稀疏两路 KV 的混合注意力。
+- **Mixed Quant Sparse Flash MLA**（`mixed_quant_sparse_flash_mla`）：融合 SWA 与压缩稀疏两路 KV 的混合注意力；
+- **Mega MLA V2**（`mega_mla_v2`）：复用 `mixed_quant_sparse_flash_mla_v2` 输出的连续压缩 KV，融合 Decode Reuse 层的 MLA 前处理、Attention 与输出投影；
+- **Mega-mHC**：融合相邻子层之间的 mHC Post、Pre 与 RMSNorm；
+- **Mega Attention BNN**（`mega_attention_dsl_bnn`）：融合主模型 DP Decode Reuse 层的 mHC、Attention 与 FFN 前处理。
 
 根据 CSA2 的三种层（Full / Reindex / Reuse），Attention 的计算流程分为三种，融合算子的组合也相应不同。三种层均保留各自的 SWA 计算（MLAProlog + 滑窗 Cache），计算流程图如下：
 
-- **Full 层**：走完整链路——MLAProlog（Q/KV 投影 + 滑窗 Cache 写入）→ Compressor（压缩 KV）+ IndexerProlog/LightningIndexer（indexer K 与候选检索）→ SparseAttention；
+- **Full 层**：走完整链路——MLAProlog（Q/KV 投影 + 滑窗 Cache 写入）→ Compressor（压缩 KV）+ IndexerProlog/LightningIndexer（indexer K 与候选检索）→ `mixed_quant_sparse_flash_mla`；
 
 <p align="center">
   <img src="figures/fusion_kernel_full.jpg" width="60%" alt="fusion_kernel_full">
 </p>
 
-- **Reindex 层**：复用前层的压缩 KV 与 indexer K，只重跑 IndexerProlog/LightningIndexer（用自己的 Q 重打分）+ SparseAttention；
+- **Reindex 层**：复用前层的压缩 KV 与 indexer K，只重跑 IndexerProlog/LightningIndexer（用自己的 Q 重打分）+ `mixed_quant_sparse_flash_mla`；
 
 <p align="center">
   <img src="figures/fusion_kernel_reindex.jpg" width="60%" alt="fusion_kernel_reindex">
 </p>
 
-- **Reuse 层**：直接复用最近的 Top-K 索引，仅执行 SparseAttention。
+- **Reuse 层**：复用前层的压缩 KV 与最近的 Top-K 索引，保留本层的 Query 投影、滑窗 KV Cache 更新、`mixed_quant_sparse_flash_mla` 与输出投影。
 
 <p align="center">
   <img src="figures/fusion_kernel_reuse.jpg" width="60%" alt="fusion_kernel_reuse">

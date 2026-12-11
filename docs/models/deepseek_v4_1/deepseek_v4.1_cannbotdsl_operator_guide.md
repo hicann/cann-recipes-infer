@@ -1,6 +1,6 @@
 # NPU DeepSeek-V4.1 CANNBot-DSL 融合算子优化
 
-面向 DeepSeek-V4.1 架构，本次在 Ascend 950 上使用 CANNBot-DSL 实现了 `mixed_quant_sparse_flash_mla`、`engram_gate`、`attn_prologue`、`indexer_prologue_qw`、`indexer_prologue_k`、`quant_lightning_indexer`、`quant_sparse_lightning_indexer` 和 `attn_epilogue` 八个算子。在模型逐层计算中，启用 Engram 的层首先执行残差门控；Attention 前处理生成 Query 并更新原始 KV Cache，两个 Indexer Prologue 生成索引 Query、Key 和打分权重，QLI/QSLI 按层配置选择压缩 KV 位置。SMLA 根据原始窗口和可选的压缩位置读取 KV 并计算 Attention，Attention Epilogue 对结果执行 inverse RoPE 和输出矩阵乘。各算子通过 CANNBot-DSL 指定数据布局与 Buffer 复用方式，安排计算和搬运流水，减少中间结果搬运与计算等待。
+面向 DeepSeek-V4.1 架构，本次在 Ascend 950 上使用 CANNBot-DSL 实现了 `mixed_quant_sparse_flash_mla`、`engram_gate`、`attn_prologue`、`indexer_prologue_qw`、`indexer_prologue_k`、`quant_lightning_indexer`、`quant_sparse_lightning_indexer`、`attn_epilogue`、`mixed_quant_sparse_flash_mla_v2`、`mega_mla_v2` 和 `mega_attention_dsl_bnn` 等融合算子。在模型逐层计算中，启用 Engram 的层首先执行残差门控；Attention 前处理生成 Query 并更新原始 KV Cache，两个 Indexer Prologue 生成索引 Query、Key 和打分权重，QLI/QSLI 按层配置选择压缩 KV 位置。SMLA 根据原始窗口和可选的压缩位置读取 KV 并计算 Attention，Attention Epilogue 对结果执行 inverse RoPE 和输出矩阵乘。Decode Reuse 层进一步复用连续压缩 KV，融合 Attention 前后处理；DP 路径还可将两侧的 mHC 处理纳入融合范围。各算子通过 CANNBot-DSL 指定数据布局与 Buffer 复用方式，安排计算和搬运流水，减少中间结果搬运与计算等待。
 
 ## Highlights
 
@@ -9,11 +9,14 @@
 - 融合 Cube 与 Vector 计算，通过片上数据交接减少流水等待。
 - 原生支持混合量化 SMLA，并优化稀疏 KV 的寻址与搬运。
 - 原生支持 QLI 与 QSLI，优化量化打分、分页读取和 TopK。
+- 原生支持 `mixed_quant_sparse_flash_mla_v2` 与 `mega_mla_v2`，复用源层输出的连续压缩 KV，融合 Reuse 层的 MLA 前处理、Attention 与输出投影。
+- 原生支持 `mega_attention_dsl_bnn`，融合 DP Decode Reuse 层的 mHC 与 Attention，减少算子调度和中间数据搬运。
 
 ## Outline
 
 - [CANNBot-DSL 的关键能力](#cannbot-dsl-的关键能力)
 - [DeepSeek-V4.1 Attention 整体结构](#deepseek-v41-attention-整体结构)
+  - [Decode 融合与跨层复用](#decode-融合与跨层复用)
 - [Mixed Quant Sparse Flash MLA](#mixed-quant-sparse-flash-mla)
   - [计算流程](#计算流程)
   - [Tiling 设计](#tiling-设计)
@@ -88,6 +91,22 @@ CANNBot-DSL 基于协程模型，以 Tensor、Layout、Buffer 和 Channel 作为
 `attn_prologue` 生成 Attention Query 并更新原始 KV Cache。模型 Compressor 形成压缩 Latent，`indexer_prologue_qw` 生成索引 Query 和打分权重，`indexer_prologue_k` 生成索引 K。索引源层使用 QLI 在可见压缩位置中选择 TopK；启用候选块时，后续指定层使用 QSLI 在候选范围内重新选择。压缩 KV 和索引结果可供后续层复用。
 
 `mixed_quant_sparse_flash_mla` 读取滑窗原始 KV 与选中的压缩 KV，两路分数使用同一归一化分母；`attn_epilogue` 对结果执行 inverse RoPE 和输出矩阵乘。
+
+### Decode 融合与跨层复用
+
+Decode 的 Reuse 层复用源层的压缩 KV 与 Top-K 索引，可以进一步合并 Attention 前后处理及 mHC 计算。
+
+| 算子 | 融合范围与输出 |
+| --- | --- |
+| `mixed_quant_sparse_flash_mla_v2` | 源层计算混合稀疏 Attention，同时将 Top-K 对应的压缩 KV 收集为连续布局，输出量化数据、scale 和有效长度，供后续 Reuse 层使用。 |
+| `mega_mla_v2` | Reuse 层融合 Query 与原始 KV 投影、归一化、RoPE、滑窗 Cache 更新、混合稀疏 Attention、inverse RoPE 和两级输出投影，输出 BF16 结果。mHC 与 MoE 在算子外执行。 |
+| `mega_attention_dsl_bnn` | DP Reuse 层融合前一子层 Post、Attention Pre 与 RMSNorm、Attention 前处理、混合稀疏 Attention 与输出投影，以及 Attention Post、FFN Pre 与 RMSNorm，输出直接交给 MoE。 |
+
+`mixed_quant_sparse_flash_mla_v2` 通过 `return_gathered_cmp_kv=True` 输出连续压缩 KV，保留量化数据与 scale 的打包布局。后续 `mega_mla_v2` 直接复用，避免重复按页表和稀疏索引收集相同记录；压缩 KV 源层或索引源层变化后，重新生成复用数据。有效长度受因果可见范围约束，padding 行不计入有效数据。
+
+`mega_attention_dsl_bnn` 复用源层的压缩 KV 与索引，将上一子层的 Post 延迟到本层融合执行。遇到 Engram、隐藏状态采集或模型末尾时，先完成 Post。该路径要求 Attention 与输出投影 TP 度均为 1，关闭 `low_latency_tp`，并与 Mega-mHC 互斥。
+
+两条融合路径均用于主模型 Decode，采用 MXFP8 投影权重。权重布局在加载后准备，每步的 RoPE、滑窗范围与 Cache 位置等公共元数据由各层复用，预热在抓图前完成。Mega MLA V2 支持 Attention DP 与低时延 TP，当前要求 `cp_size=1`、滑窗页大小为 128、`rms_norm_eps=1e-20`，且包含 padding 的 Query 行数为正偶数；其余输入保留原有 Attention 路径。
 
 ## Mixed Quant Sparse Flash MLA
 
