@@ -1,0 +1,82 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!--
+    Copyright (c) 2026 Huawei Technologies Co., Ltd.
+
+    Licensed under the Apache License, Version 2.0 (the "License");
+    you may not use this file except in compliance with the License.
+    You may obtain a copy of the License at
+
+        http://www.apache.org/licenses/LICENSE-2.0
+
+    Unless required by applicable law or agreed to in writing, software
+    distributed under the License is distributed on an "AS IS" BASIS,
+    WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+    See the License for the specific language governing permissions and
+    limitations under the License.
+-->
+<configuration>
+    <oatconfig>
+        <licensefile>/LICENSE</licensefile>
+        <policylist>
+            <policy name="projectPolicy" desc="Compliance policy for cann-recipes-infer">
+                <policyitem type="license" name="Apache-2.0" path=".*" rule="may"
+                    group="defaultGroup" filefilter="defaultPolicyFilter"
+                    desc="Repository source files use the Apache License 2.0"/>
+                <policyitem type="copyright" name="Huawei Technologies Co., Ltd." path=".*" rule="may"
+                    group="defaultGroup" filefilter="copyrightPolicyFilter"
+                    desc="Huawei-authored source files use the repository copyright header"/>
+                <policyitem type="filetype" name="!binary" path=".*" rule="must"
+                    group="defaultGroup" filefilter="binaryFileTypePolicyFilter"
+                    desc="Reject undeclared binary files"/>
+                <policyitem type="filetype" name="!archive" path=".*" rule="must"
+                    group="defaultGroup" filefilter="binaryFileTypePolicyFilter"
+                    desc="Reject undeclared archive files"/>
+            </policy>
+        </policylist>
+        <filefilterlist>
+            <filefilter name="defaultPolicyFilter" desc="Files exempt from source license header checks">
+                <filteritem type="filename" name="*.md"
+                    desc="Rendered documentation is covered by the repository-level LICENSE"/>
+                <filteritem type="filename" name="*.json"
+                    desc="JSON metadata and generated indexes do not support comments"/>
+                <filteritem type="filename" name="*.yaml|*.yml|*.toml|*.ini|*.cfg|*.conf"
+                    desc="Project configuration files do not require a source license header"/>
+                <filteritem type="filename" name="requirements.txt|requirements-*.txt"
+                    desc="Python dependency manifests do not require a source license header"/>
+                <filteritem type="filename" name="*.png|*.jpg|*.jpeg|*.webp|*.svg"
+                    desc="Documentation media assets do not carry source license headers"/>
+            </filefilter>
+            <filefilter name="copyrightPolicyFilter" desc="Files that cannot carry a source copyright header">
+                <filteritem type="filename" name="*.md"
+                    desc="Rendered documentation is covered by the repository-level LICENSE"/>
+                <filteritem type="filename" name="*.json"
+                    desc="JSON metadata and generated indexes do not support comments"/>
+                <filteritem type="filename" name="*.png|*.jpg|*.jpeg|*.webp|*.svg"
+                    desc="Documentation media assets do not carry source copyright headers"/>
+            </filefilter>
+            <filefilter name="binaryFileTypePolicyFilter" desc="Declared documentation media assets">
+                <filteritem type="filename" name="*.png|*.jpg|*.jpeg|*.webp|*.svg"
+                    desc="Images are expected binary or media files in this repository"/>
+            </filefilter>
+        </filefilterlist>
+        <licensematcherlist>
+            <licensematcher name="Apache-2.0" desc="Apache License 2.0 source header">
+                <licensetext name="
+                    Licensed under the Apache License, Version 2.0 (the &quot;License&quot;);
+                    you may not use this file except in compliance with the License.
+                    You may obtain a copy of the License at
+
+                        http://www.apache.org/licenses/LICENSE-2.0
+
+                    Unless required by applicable law or agreed to in writing, software
+                    distributed under the License is distributed on an &quot;AS IS&quot; BASIS,
+                    WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+                    See the License for the specific language governing permissions and
+                    limitations under the License.
+                " desc="Standard Apache License 2.0 header"/>
+                <licensetext name="SPDX-License-Identifier: Apache-2.0"
+                    desc="SPDX Apache License 2.0 identifier"/>
+            </licensematcher>
+        </licensematcherlist>
+    </oatconfig>
+</configuration>

@@ -20,3 +20,11 @@ repos:
       - id: detect-private-key
       - id: debug-statements
       - id: no-commit-to-branch
+
+  # OAT 合规性检查 (Open Source Audit Tool)
+  - repo: https://gitcode.com/HiAgent/compliance
+    rev: 33e200a7437359a31b13faf983e7571a62914734  # v1.0.6
+    hooks:
+      - id: oat-check
+        stages: [pre-commit]
+        verbose: true
