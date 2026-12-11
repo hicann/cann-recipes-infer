@@ -23,7 +23,7 @@
 # OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 # SOFTWARE.
 
-from typing import Iterable, Optional, Tuple, Set
+from typing import Iterable, Optional, Set, Tuple
 import torch
 import npugraph_ex
 from torch import nn
@@ -40,8 +40,12 @@ from module.fuse_moe_gmm import FusedMoEGMM
 from module.utils import get_moe_num_chunks
 from executor.model_loader.weight_utils import default_weight_loader
 from executor.core.config import InferenceConfig, CommManager
+from executor.utils.common_utils import process_infer_time
+from executor.utils.forward_metadata import set_forward_metadata
+from executor.utils.profiler_context import ProfilerPhase
 from module.quantization import QuantizeMethodBase
 from module.quantization.compressed_tensors.compressed_tensors_moe_gmm import CompressedTensorW8A8Int8MoEGMMMethod
+from models.longcat_flash.afd import LongcatFlashAfdEngine
 
 from .configuration_longcat_flash import LongcatFlashConfig
 from .modeling_longcat_flash import LongcatFlashMoE, _calc_longcat_moe_mc2_hccl_buffer_size
@@ -86,8 +90,6 @@ def init_afd_parallel_comm_group(
     """
     parallel_config = infer_config.parallel_config
     world_size = parallel_config.world_size
-    if world_size % 2 != 0:
-        raise ValueError(f"AFD is only supported when world_size % 2 == 0, but now {world_size=}.")
     comm_manager.register_group(
         name="attn_tp_group",
         subgroups=_build_afd_subgroups(world_size, parallel_config.attn_tp_size),
@@ -296,6 +298,8 @@ class FFNModel(PreTrainedModel):
 
 
 class FFNForCausalLM(PreTrainedModel, GenerationMixin):
+    requires_global_timing_barrier = False
+
     def __init__(self, config, infer_config: InferenceConfig, comm_manager: CommManager, is_mtp=False,
                  prefix: str = ""):
         super().__init__(config)
@@ -470,3 +474,106 @@ class FFNForCausalLM(PreTrainedModel, GenerationMixin):
                     weight_loader(param, loaded_weight)
             loaded_params.add(name)
         return loaded_params
+
+
+class LongcatFlashFfnEngine(LongcatFlashAfdEngine):
+    """Execution engine for the LongCat AFD FFN-only rank."""
+
+    def __init__(self, infer_config):
+        self.enable_draft_worker = False
+        super().__init__(infer_config)
+        self.produces_results = False
+        self.phase_leader_enabled = False
+        self.enable_mm_encode = False
+
+    def init_model(self):
+        self.init(LongcatFlashConfig, FFNForCausalLM)
+
+    def _build_model_inputs(self, input_ids, is_prefill, **kwargs):
+        """Adapt the shared warm-up inputs to the FFN peer protocol."""
+        num_tokens = input_ids.numel()
+        if not is_prefill:
+            num_tokens *= self.next_n + 1
+        return self._build_peer_inputs(num_tokens, is_prefill, is_warm_up=True)
+
+    def _build_peer_inputs(self, num_tokens, is_prefill, is_warm_up=False):
+        model_inputs = self.main_worker.model.build_afd_inputs(
+            num_tokens,
+            is_prefill,
+            dtype=self.main_worker.dtype,
+            device=self.device,
+        )
+        model_inputs["is_warm_up"] = is_warm_up
+        return model_inputs
+
+    def forward_batch(self, batch, prefill_rounds=1):
+        batch.build_tensors_from_requests()
+        self.profiler.set_status(ProfilerPhase.PREFILL if batch.is_prefill else ProfilerPhase.DECODE)
+        decode_q_len = 1 if self.next_n == 0 else self.next_n + 1
+        if batch.is_prefill:
+            input_num_tokens = batch.total_tokens
+        else:
+            # Match the Attention side's padded decode send shape.
+            input_num_tokens = self.infer_config.scheduler_config.batch_size_per_dp_rank * decode_q_len
+
+        model_inputs = self._build_peer_inputs(
+            input_num_tokens,
+            batch.is_prefill,
+        )
+        _, infer_time_main = self.main_worker.inference(model_inputs, is_prefill=batch.is_prefill)
+
+        actual_batch = len(batch.requests)
+        if batch.is_prefill:
+            set_forward_metadata(kv_len=batch.seq_lens.to(self.device) - 1)
+            next_tokens = torch.zeros((actual_batch, 1), dtype=torch.long, device=self.device)
+        else:
+            kv_len = torch.tensor(
+                [request.computed_len + 1 for request in batch.requests],
+                dtype=torch.long,
+                device=self.device,
+            )
+            set_forward_metadata(kv_len=kv_len)
+            next_tokens = torch.zeros((actual_batch, 1), dtype=torch.long, device=self.device)
+
+        next_tokens_by_request = batch.update_requests_from_batch(
+            batch.is_prefill,
+            next_tokens,
+            infer_time_main,
+        )
+        self.profiler.step()
+        return {
+            "next_tokens": next_tokens_by_request,
+            "logits": None,
+            "inference_time": infer_time_main,
+            "inference_time_main": infer_time_main,
+            "inference_times_draft": [],
+            "inference_times_mtp": [],
+        }
+
+    def generate_offline(self, owner, prompts, sampling_params=None, batch_size=None):
+        """Drive FFN only; reuse OfflineInference's shared phase coordination."""
+        scheduler = owner.scheduler
+        scheduler.reset()
+        if self.mm_embedding_store is not None:
+            self.mm_embedding_store.clear()
+        prompts = [
+            [{"role": "user", "content": p}] if isinstance(p, str) else p
+            for p in prompts
+        ]
+        request_ids = scheduler.add_batch_requests(prompts[0], len(prompts))
+        if not request_ids:
+            return [], None, []
+        while True:
+            phase = owner._negotiate_phase()
+            if phase is None:
+                break
+            local_has_work = owner._has_phase_work(phase)
+            did_run = scheduler.run_step(self, phase=phase)
+            if owner._sync_phase_stall(phase, local_has_work and not did_run):
+                break
+        request = scheduler.running_requests.get(request_ids[0]) or scheduler.finished_requests.get(request_ids[0])
+        infer_time = request.infer_time if request is not None else []
+        decode_infer_time = infer_time[1:] if len(infer_time) > 1 else []
+        logger.info("%s ffn average inference time cost is %.2f ms", self.main_worker.model_name,
+                    process_infer_time(decode_infer_time, len(decode_infer_time)) * 1000)
+        return [], None, infer_time

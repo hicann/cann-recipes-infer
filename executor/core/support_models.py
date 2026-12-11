@@ -176,3 +176,27 @@ def load_speculative_model_classes(name: str, speculative_method: str):
             f"failed to load speculative method {speculative_method!r} "
             f"for {name!r}: {e}"
         ) from e
+
+
+def apply_model_parallel_config(config):
+    if config.model_config.custom_params.get("enable_afd", False):
+        from models.longcat_flash.afd import apply_parallel_config
+        apply_parallel_config(config)
+
+
+def get_model_prompt_dp_rank(config, global_rank: int) -> int:
+    if config.model_config.custom_params.get("enable_afd", False):
+        from models.longcat_flash.afd import get_prompt_dp_rank
+        return get_prompt_dp_rank(config, global_rank)
+    return global_rank // config.parallel_config.attn_tp_size
+
+
+def create_model_offline_engine(config):
+    """Create the model-specific engine, falling back to the standard engine."""
+    if config.model_config.custom_params.get("enable_afd", False):
+        from models.longcat_flash.afd import create_offline_engine
+        engine = create_offline_engine(config)
+        if engine is not None:
+            return engine
+    from executor.core.engine import ExecutionEngine
+    return ExecutionEngine(config)

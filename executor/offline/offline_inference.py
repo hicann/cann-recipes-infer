@@ -21,12 +21,13 @@ import logging
 import torch
 
 from executor.core.config import InferenceConfig
-from executor.core.forward_data_info import SamplingParams
-from executor.core.engine import ExecutionEngine
+from executor.core.forward_data_info import GenerationOutput, Request, SamplingParams
 from executor.core.scheduler import Scheduler
-from executor.core.forward_data_info import GenerationOutput, Request
-from executor.core.support_models import load_model_classes, load_speculative_model_classes
-from executor.utils.common_utils import process_infer_time
+from executor.core.support_models import (
+    create_model_offline_engine,
+    load_model_classes,
+    load_speculative_model_classes,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -60,18 +61,12 @@ class OfflineInference:
         self.infer_config = infer_config
 
         # Initialize execution engine
-        self.engine = ExecutionEngine(self.infer_config)
+        self.engine = create_model_offline_engine(self.infer_config)
         self._load_model()
-        self.enable_afd = self.infer_config.model_config.custom_params.get("enable_afd", False)
-        self.enable_offline_afd_phase_sync = (
-            self.enable_afd
-            and self.infer_config.disagg_config.disaggregation_mode == "NONE"
-        )
         self._compute_parallel_ranks()
 
-        # Match LongCat AFD's 1:1 FFN/Attention rank layout.
         self.engine.comm_manager.init_cpu_groups(
-            enable_afd=self.enable_offline_afd_phase_sync
+            group_config=self.engine.cpu_group_config,
         )
 
         # Initialize scheduler with engine's tokenizer
@@ -93,48 +88,35 @@ class OfflineInference:
         self.group_size = self.tp_size * self.cp_size
         self.dp_size = pc.cp_prefill_dp_size if self.cp_size > 1 else pc.attn_dp_size
 
-        logical_rank = self.global_rank
-        if self.enable_offline_afd_phase_sync:
-            logical_rank %= self.world_size // 2
+        logical_rank_size = self.engine.logical_rank_size
+        logical_rank = (
+            self.global_rank % logical_rank_size
+            if logical_rank_size is not None
+            else self.global_rank
+        )
         self.dp_rank = logical_rank // self.group_size
         self.cp_rank = (logical_rank % self.group_size) // self.tp_size
         self.tp_rank = logical_rank % self.tp_size
         self.is_dp_leader = logical_rank % self.group_size == 0
-        self.is_phase_leader = (
-            self.is_dp_leader
-            and (
-                not self.enable_offline_afd_phase_sync
-                or not self.engine.is_afd_ffn_rank
-            )
-        )
+        self.is_phase_leader = self.is_dp_leader and self.engine.phase_leader_enabled
 
     def _load_model(self) -> None:
         """Load model based on configuration."""
-        model_name = self.infer_config.model_config.model_name
-        # AFD FFN-only ranks load the FFN variant registered as "<model_name>_ffn".
-        if self.engine.is_afd_ffn_rank:
-            model_name = f"{model_name}_ffn"
-
-        model_config_cls = load_model_classes(model_name)
-        if len(model_config_cls) == 2:
-            model_class, config_class = model_config_cls
+        init_model = getattr(self.engine, "init_model", None)
+        if init_model is not None:
+            init_model()
         else:
-            model_class, _, config_class = model_config_cls
-        speculative_config = self.infer_config.speculative_config
-        if not speculative_config.enabled:
-            draft_model_class = None
-            draft_config_class = None
-        else:
-            draft_model_class, draft_config_class = load_speculative_model_classes(
-                model_name,
-                speculative_config.method,
-            )
-        self.engine.init(
-            config_class,
-            model_class,
-            draft_model_class,
-            draft_config_class,
-        )
+            model_name = self.infer_config.model_config.model_name
+            model_classes = load_model_classes(model_name)
+            if len(model_classes) == 2:
+                model_class, config_class = model_classes
+            else:
+                model_class, _, config_class = model_classes
+            spec = self.infer_config.speculative_config
+            draft_class = draft_config_class = None
+            if spec.enabled and self.engine.enable_draft_worker:
+                draft_class, draft_config_class = load_speculative_model_classes(model_name, spec.method)
+            self.engine.init(config_class, model_class, draft_class, draft_config_class)
         self.engine.warm_up()
 
     def generate(
@@ -165,8 +147,10 @@ class OfflineInference:
                 "no prompts on this rank; returning early. If other DP ranks have work, "
                 "phase negotiation will stall.")
             return [], None, []
-        if self.engine.is_afd_ffn_rank:
-            return self._generate_afd_ffn(prompts)
+        # Only model-specific execution (e.g. LongCat FFN) bypasses standard generation.
+        generate_offline = getattr(self.engine, "generate_offline", None)
+        if generate_offline is not None:
+            return generate_offline(self, prompts, sampling_params, batch_size)
 
         # Reset scheduler for new batch
         self.scheduler.reset()
@@ -391,56 +375,18 @@ class OfflineInference:
 
     def _broadcast_group(self, obj):
         """Broadcast a phase or request payload within the local CPU group."""
-        if self.group_size == 1 and not self.enable_offline_afd_phase_sync:
+        group = self.engine.comm_manager.get_group("tp_cpu_group")
+        if group is None:
             return obj
 
         obj_list = [obj]
-        source = self.dp_rank * self.group_size
-        if self.enable_offline_afd_phase_sync:
-            source += self.world_size // 2
+        source = self.dp_rank * self.group_size + self.engine.phase_source_offset
         torch.distributed.broadcast_object_list(
             obj_list,
             src=source,
-            group=self.engine.comm_manager.get_group("tp_cpu_group"),
+            group=group,
         )
         return obj_list[0]
-
-    def _generate_afd_ffn(self, prompts: List[str]) -> tuple[List[GenerationOutput], Optional[dict], List[float]]:
-        self.scheduler.reset()
-        if self.engine.mm_embedding_store is not None:
-            self.engine.mm_embedding_store.clear()
-        prompts = [
-            [{"role": "user", "content": p}] if isinstance(p, str) else p
-            for p in prompts
-        ]
-        request_ids = self.scheduler.add_batch_requests(prompts[0], len(prompts))
-        if not request_ids:
-            return [], None, []
-
-        while True:
-            phase = self._negotiate_phase()
-            if phase is None:
-                break
-
-            local_has_work = self._has_phase_work(phase)
-            did_run = self.scheduler.run_step(self.engine, phase=phase)
-            if self._sync_phase_stall(phase, local_has_work and not did_run):
-                break
-
-        request = None if not request_ids else (
-            self.scheduler.running_requests.get(request_ids[0])
-            or self.scheduler.finished_requests.get(request_ids[0])
-        )
-        infer_time = request.infer_time if request is not None else []
-
-        decode_infer_time = infer_time[1:] if infer_time and len(infer_time) > 1 else []
-        avg_decode_time = process_infer_time(decode_infer_time, len(decode_infer_time))
-        logger.info(
-            "%s ffn average inference time cost is %.2f ms",
-            self.engine.main_worker.model_name,
-            avg_decode_time * 1000,
-        )
-        return [], None, infer_time
 
     def get_valid_output(self, request: Request) -> List[int]:
         if request.valid_output_len is not None:

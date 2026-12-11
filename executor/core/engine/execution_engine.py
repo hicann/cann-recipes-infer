@@ -71,8 +71,6 @@ class ExecutionEngine:
         self.enable_prefill_skip = infer_config.model_config.custom_params.get("enable_prefill_skip", False)
         if type(self.enable_prefill_skip) is not bool:
             raise ValueError("enable_prefill_skip must be a YAML boolean")
-        if self.enable_prefill_skip and infer_config.model_config.custom_params.get("enable_afd", False):
-            raise ValueError("enable_prefill_skip cannot be used with enable_afd")
         self.force_eplb = bool(infer_config.model_config.force_eplb)
         if self.enable_prefill_skip and self.is_online:
             raise ValueError("enable_prefill_skip only supports offline inference.")
@@ -97,16 +95,22 @@ class ExecutionEngine:
         self.local_rank = self.infer_config.parallel_config.local_rank
         self.global_rank = self.infer_config.parallel_config.global_rank
         self.world_size = self.infer_config.parallel_config.world_size
-        custom_params = self.infer_config.model_config.custom_params
         self.enable_fused_decode = speculative_config.enable_drafter_fused_decode
-        self.enable_afd = custom_params.get("enable_afd", False)
-        self.is_afd_ffn_rank = self.enable_afd and self.global_rank < self.world_size // 2
         self._init_device()
+
+        # AFD configuration
+        self.produces_results = True
+        # Subclasses may disable draft creation before calling this initializer.
+        self.enable_draft_worker = getattr(self, "enable_draft_worker", True)
+        self.phase_leader_enabled = True
+        self.logical_rank_size = None
+        self.phase_source_offset = 0
+        self.cpu_group_config = None
 
         # Initialize workers
         self.main_worker = ModelWorker(self.infer_config, self.device)
         self.draft_worker = None
-        if self.next_n > 0 and not self.is_afd_ffn_rank:
+        if self.next_n > 0 and self.enable_draft_worker:
             if speculative_config.method == MTPWorker.method:
                 worker_cls = MTPWorker
             elif speculative_config.method == DSparkWorker.method:
@@ -216,7 +220,6 @@ class ExecutionEngine:
         )
         self.enable_mm_encode = (
             self.mm_processor is not None
-            and not self.is_afd_ffn_rank
             and self.infer_config.disagg_config.disaggregation_mode != "DECODE"
         )
         if self.enable_mm_encode:
@@ -775,11 +778,10 @@ class ExecutionEngine:
 
         # 1. Get warm-up shape info from config
         prefill_batch_size, decode_batch_size, seq_len = self._get_warmup_shape()
-        warmup_role = "AFD FFN" if self.is_afd_ffn_rank else "Main"
 
         if self.infer_config.disagg_config.disaggregation_mode in ["NONE", "PREFILL"]:
             # 2. Execute ONE prefill step with dummy inputs (packed sequence format)
-            logger.info("Warm-up [%s]: executing model prefill step...", warmup_role)
+            logger.info("Warm-up: executing model prefill step...")
             dummy_seq_lens = torch.tensor([seq_len] * prefill_batch_size, dtype=torch.long, device=self.device)
             if not hasattr(self.hf_config, "vocab_size") or self.hf_config.vocab_size is None:
                 raise ValueError(
@@ -816,13 +818,9 @@ class ExecutionEngine:
                         MMEncodeBatch(requests=[warmup_request]),
                         profile=False,
                     )
-            if self.is_afd_ffn_rank:
-                num_tokens = prefill_batch_size * seq_len
-                model_inputs = self._build_afd_ffn_inputs(num_tokens, is_prefill=True, is_warm_up=True)
-            else:
-                model_inputs = self._build_model_inputs(dummy_input_ids, is_prefill=True, seq_lens=dummy_seq_lens)
-                if warmup_request is not None:
-                    model_inputs["visual_embeddings"] = self.mm_embedding_store.pop_many([-1])
+            model_inputs = self._build_model_inputs(dummy_input_ids, is_prefill=True, seq_lens=dummy_seq_lens)
+            if warmup_request is not None:
+                model_inputs["visual_embeddings"] = self.mm_embedding_store.pop_many([-1])
             set_forward_metadata(is_warm_up=True)
             model_inputs["forward_metadata"] = get_forward_metadata()
             output, _ = self.main_worker.inference(model_inputs, is_prefill=True)
@@ -846,11 +844,9 @@ class ExecutionEngine:
             )
             set_forward_metadata(kv_len=dummy_kv_len, is_warm_up=True)
             worker = self.draft_worker
-            # AFD FFN ranks do not own a draft worker, but still process the
-            # main model's full speculative verification block.
             decode_q_len = self.next_n + 1
 
-            logger.info("Warm-up [%s]: executing model decode step...", warmup_role)
+            logger.info("Warm-up: executing model decode step...")
             dummy_input_ids = torch.randint(
                 0,
                 self.hf_config.vocab_size,
@@ -867,23 +863,16 @@ class ExecutionEngine:
                 )
                 self.main_worker.compile_model(decode_q_len=compile_q_len)
 
-            if self.is_afd_ffn_rank:
-                model_inputs = self._build_afd_ffn_inputs(
-                    decode_batch_size * decode_q_len,
-                    is_prefill=False,
-                    is_warm_up=True,
-                )
-            else:
-                warmup_batch = (
-                    worker.build_main_warmup_batch(dummy_input_ids)
-                    if worker
-                    else None
-                )
-                model_inputs = self._build_model_inputs(
-                    dummy_input_ids,
-                    is_prefill=False,
-                    batch=warmup_batch,
-                )
+            warmup_batch = (
+                worker.build_main_warmup_batch(dummy_input_ids)
+                if worker
+                else None
+            )
+            model_inputs = self._build_model_inputs(
+                dummy_input_ids,
+                is_prefill=False,
+                batch=warmup_batch,
+            )
 
             if self.enable_fused_decode:
                 logger.info("Warm-up [%s]: executing fused decode...", worker.method)
@@ -896,16 +885,6 @@ class ExecutionEngine:
 
         set_forward_metadata(is_warm_up=False)
         logger.info("Warm-up completed successfully.")
-
-    def _build_afd_ffn_inputs(self, num_tokens: int, is_prefill: bool, is_warm_up: bool = False) -> Dict:
-        model_inputs = self.main_worker.model.build_afd_inputs(
-            num_tokens,
-            is_prefill,
-            dtype=self.main_worker.dtype,
-            device=self.device,
-        )
-        model_inputs["is_warm_up"] = is_warm_up
-        return model_inputs
 
     def encode_mm_batch(self, batch: MMEncodeBatch, profile: bool = True) -> Dict[str, Any]:
         """Encode one multimodal batch and store per-request visual embeddings."""
@@ -945,9 +924,6 @@ class ExecutionEngine:
                 - "inference_time_fused": Combined target, verification and proposal time for fused decode.
         """
         batch.build_tensors_from_requests()
-        if self.is_afd_ffn_rank:
-            return self._forward_afd_ffn_batch(batch)
-
         self.profiler.set_status(ProfilerPhase.PREFILL if batch.is_prefill else ProfilerPhase.DECODE)
         # count_for_timing controls the post-profiling decode average latency,
         # rather than timing every model execution.
@@ -1143,45 +1119,6 @@ class ExecutionEngine:
             result["prefill_infer_times"] = round_infer_times
         return result
 
-    def _forward_afd_ffn_batch(self, batch: Batch) -> Dict[str, Any]:
-        self.profiler.set_status(ProfilerPhase.PREFILL if batch.is_prefill else ProfilerPhase.DECODE)
-        decode_q_len = 1 if self.next_n == 0 else self.next_n + 1
-        if batch.is_prefill:
-            input_num_tokens = batch.total_tokens
-        else:
-            # Match the Attention side's padded decode send shape.
-            input_num_tokens = self.infer_config.scheduler_config.batch_size_per_dp_rank * decode_q_len
-
-        model_inputs = self._build_afd_ffn_inputs(
-            input_num_tokens,
-            batch.is_prefill,
-        )
-        _, infer_time_main = self.main_worker.inference(model_inputs, is_prefill=batch.is_prefill)
-
-        actual_batch = len(batch.requests)
-        if batch.is_prefill:
-            set_forward_metadata(kv_len=batch.seq_lens.to(self.device) - 1)
-            next_tokens = torch.zeros((actual_batch, 1), dtype=torch.long, device=self.device)
-        else:
-            kv_len = torch.tensor(
-                [request.computed_len + 1 for request in batch.requests],
-                dtype=torch.long,
-                device=self.device,
-            )
-            set_forward_metadata(kv_len=kv_len)
-            next_tokens = torch.zeros((actual_batch, 1), dtype=torch.long, device=self.device)
-
-        next_tokens_by_request = batch.update_requests_from_batch(
-            batch.is_prefill,
-            next_tokens,
-            infer_time_main,
-        )
-        self.profiler.step()
-        return {
-            "next_tokens": next_tokens_by_request,
-            "logits": None,
-            "inference_time": infer_time_main,
-            "inference_time_main": [infer_time_main],
-            "inference_times_draft": [],
-            "inference_times_mtp": [],
-        }
+    def on_prefill_cache_allocation_failure(self, request, scheduled_tokens):
+        """Standard offline batches may stop admission when the cache is full."""
+        return None

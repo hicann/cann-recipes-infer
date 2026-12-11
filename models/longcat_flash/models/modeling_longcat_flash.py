@@ -1794,6 +1794,7 @@ class LongcatFlashForCausalLM(LongcatFlashPreTrainedModel):
         self.num_experts_per_tok = config.moe_topk
         self.force_eplb = self.infer_config.model_config.force_eplb
         self.enable_afd = custom_params.get("enable_afd", False)
+        self.requires_global_timing_barrier = not self.enable_afd
         self.is_mtp = is_mtp
         self.lmhead_tp_size = self.infer_config.parallel_config.lmhead_tp_size
         self.moe_ep_size = self.infer_config.parallel_config.moe_ep_size
@@ -1830,19 +1831,15 @@ class LongcatFlashForCausalLM(LongcatFlashPreTrainedModel):
         enable_superkernel = custom_params.get("enable_superkernel", False)
         enable_prefetch = custom_params.get("enable_prefetch", False)
         moe_chunk_max_len = custom_params.get("moe_chunk_max_len", 65536)
-        enable_afd = custom_params.get("enable_afd", False)
         next_n = self.infer_config.model_config.next_n
         attn_tp_size = self.infer_config.parallel_config.attn_tp_size
         o_proj_tp_size = self.infer_config.parallel_config.o_proj_tp_size
         cp_size = self.infer_config.parallel_config.cp_size
-        world_size = self.infer_config.parallel_config.world_size
 
         if exe_mode not in ["eager", "ge_graph", "npugraph_ex"]:
             raise ValueError(f"{exe_mode=} does not supported!")
         if moe_chunk_max_len <= 0:
             raise ValueError(f"{moe_chunk_max_len=} should be a positive integer.")
-        if enable_afd and world_size % 2 != 0:
-            raise ValueError(f"AFD is only supported when world_size % 2 == 0, but now {world_size=}.")
         if cp_size != 1:
             raise ValueError(f"LongCat-Flash does not support cp_size > 1, got {cp_size}.")
         if attn_tp_size > 1 and attn_tp_size != o_proj_tp_size:

@@ -135,7 +135,6 @@ class ModelWorker:
         self.enable_static_kernel = self.infer_config.model_config.enable_static_kernel
         self.use_pretrained_model = self.infer_config.model_config.with_ckpt
         self.enable_cache_compile = self.infer_config.model_config.enable_cache_compile
-        self.enable_afd = self.infer_config.model_config.custom_params.get("enable_afd", False)
 
         # Model Components
         self.device = device
@@ -376,7 +375,7 @@ class ModelWorker:
                     f"be one of {supported_quantization}.")
 
     def _barrier_before_timing(self) -> None:
-        if self.enable_afd:
+        if not getattr(self.model, "requires_global_timing_barrier", True):
             return
         if self.infer_config.parallel_config.world_size <= 1:
             return

@@ -24,6 +24,7 @@ from executor.utils.data_utils import generate_default_prompt, load_longbench_da
 from executor.utils.common_utils import process_infer_time
 from executor.utils.logging_config import setup_logging
 from executor.core.forward_data_info import SamplingParams
+from executor.core.support_models import get_model_prompt_dp_rank
 
 logger = logging.getLogger(__name__)
 
@@ -67,12 +68,7 @@ def preprocess_prompts_for_scheduler(prompts, tokenizer, scheduler_config, data_
 
 
 def _get_prompt_dp_rank(config, global_rank):
-    parallel_config = config.parallel_config
-    if config.model_config.custom_params.get("enable_afd", False):
-        ffn_world_size = parallel_config.world_size // 2
-        global_rank = global_rank % ffn_world_size
-
-    return global_rank // parallel_config.attn_tp_size
+    return get_model_prompt_dp_rank(config, global_rank)
 
 
 def log_results(results, speculative_stats, infer_time, model_name, speculative_config: SpeculativeConfig,
@@ -309,7 +305,7 @@ def main():
     )
     results, speculative_stats, infer_time = llm.generate(
         prompts=prompts, sampling_params=sampling_params, batch_size=batch_size)
-    if llm.engine.is_afd_ffn_rank:
+    if not llm.engine.produces_results:
         return
     log_results(
         results,

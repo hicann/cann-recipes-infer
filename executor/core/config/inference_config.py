@@ -32,6 +32,8 @@ from typing import Literal
 import torch
 import torch_npu  # noqa: F401  # Registers torch.npu device APIs.
 
+from executor.core.support_models import apply_model_parallel_config
+
 
 # Default profiling windows: decode skips the first 3 steps and profiles the next 3;
 # prefill and multimodal encoding each profile one scheduler step.
@@ -697,9 +699,8 @@ class InferenceConfig:
                 "model_config.profiler_config.mm_encode requires max_mm_encode_tokens for nondefault windows"
             )
 
+        apply_model_parallel_config(infer_config)
         attn_dp_size = infer_config.parallel_config.attn_dp_size
-        if infer_config.model_config.custom_params.get("enable_afd", False):
-            attn_dp_size = infer_config._update_afd_parallel_config()
         infer_config.scheduler_config.batch_size_per_dp_rank = \
             infer_config.scheduler_config.batch_size // attn_dp_size
         owner_group_size = infer_config.parallel_config.offline_prefill_dp_group_size
@@ -762,28 +763,6 @@ class InferenceConfig:
                 f"mega_cmp_decode_strategy must be one of {self.MEGA_MLA_CMP_DECODE_STRATEGIES}, "
                 f"got {cmp_decode_strategy!r}"
             )
-
-    def _update_afd_parallel_config(self):
-        parallel_config = self.parallel_config
-        if parallel_config.cp_size != 1:
-            raise ValueError(
-                f"AFD does not support cp_size > 1, got {parallel_config.cp_size}."
-            )
-        world_size = parallel_config.world_size
-        if world_size % 2 != 0:
-            raise ValueError(f"AFD requires even world_size, got {world_size}.")
-
-        afd_world_size = world_size // 2
-        for name in ("attn_tp_size", "moe_tp_size", "embed_tp_size", "lmhead_tp_size", "dense_tp_size",
-                     "o_proj_tp_size"):
-            size = getattr(parallel_config, name)
-            if afd_world_size % size != 0:
-                raise ValueError(f"AFD effective world_size={afd_world_size} not divisible by {name}={size}.")
-
-        parallel_config.attn_dp_size = afd_world_size // parallel_config.attn_tp_size
-        parallel_config.moe_ep_size = afd_world_size // parallel_config.moe_tp_size
-        parallel_config.embed_dp_size = afd_world_size // parallel_config.embed_tp_size
-        return afd_world_size // parallel_config.attn_tp_size
 
     def validate(self, hf_config=None):
         """Validate all configuration sections."""
