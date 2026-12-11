@@ -151,10 +151,9 @@ class DSparkAttention(Attention):
         )
         return tensor
 
-    def _project_dspark_kv(self, x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor):
-        kv = self.wkv(x)
+    def norm_rope_kv(self, kv, rope):
         kv = self.kv_norm(kv).view(-1, 1, self.head_dim)
-        return self._apply_win_rope(kv, (cos, sin))
+        return self._apply_win_rope(kv, rope)
 
     def _project_dspark_q(self, x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor):
         # The shared quantization path consumes packed [tokens, hidden] inputs.
@@ -201,35 +200,20 @@ class DSparkAttention(Attention):
     def forward(
         self,
         x: torch.Tensor,
-        main_x: torch.Tensor,
         attn_metadata: Optional[Dict] = None,
         kv_cache: Optional[KVCache] = None,
-        **kwargs,
     ):
-        is_prefill = kwargs.get("is_prefill", False)
-        cos_sin = attn_metadata["cos_sin"]
-        if is_prefill:
-            # Prefill only seeds the proposal cache; token proposals start in decode.
-            cos, sin = cos_sin["win"]
-            main_kv = self._project_dspark_kv(main_x, cos, sin)
-            cache_slots = attn_metadata["dspark_prefill_slot_mapping"]
-            self.update_win_kv(main_kv, cache_slots, kv_cache.win_kv)
-            return x
-
         rope_slices = attn_metadata["dspark_rope_slices"]
-        main_cos, main_sin = rope_slices["main"]
-        draft_cos, draft_sin = rope_slices["draft"]
+        draft_rope = rope_slices["draft"]
 
-        main_kv = self._project_dspark_kv(main_x, main_cos, main_sin)
         pa_inputs = attn_metadata["dspark_pa_inputs"]
-        self.update_win_kv(main_kv, pa_inputs["main_slot_mapping"], kv_cache.win_kv)
         if self.attn_prologue_backend is None:
-            q = self._project_dspark_q(x, draft_cos, draft_sin)
-            draft_kv = self._project_dspark_kv(x, draft_cos, draft_sin)
+            q = self._project_dspark_q(x, *draft_rope)
+            draft_kv = self.norm_rope_kv(self.wkv(x), draft_rope)
             self.update_win_kv(draft_kv, pa_inputs["draft_slot_mapping"], kv_cache.win_kv)
         else:
             _, q = self.attn_prologue_backend.run(
-                x, draft_cos, draft_sin, pa_inputs["draft_slot_mapping"], kv_cache.win_kv,
+                x, *draft_rope, pa_inputs["draft_slot_mapping"], kv_cache.win_kv,
                 rope_slices["prologue_rope"])
 
         attn_output = self.sparse_attn(q, kv_cache.win_kv, None, None, attn_metadata, False)
@@ -279,7 +263,7 @@ class DSparkMarkovHead(nn.Module):
             config.dspark_markov_rank,
             config.vocab_size,
             bias=False,
-            params_dtype=torch.float32,
+            params_dtype=torch.bfloat16,
             quant_config=None,
             tp_size=self.markov_lmhead_tp_size,
             tp_rank=(comm_manager.get_rank("markov_lmhead_tp_group")
@@ -299,17 +283,19 @@ class DSparkMarkovHead(nn.Module):
         if self.attn_dp_size == 1 or self.markov_lmhead_tp_size == 1:
             markov_hidden = markov_embed
         else:
-            markov_hidden = torch.empty_like(markov_embed).repeat(self.markov_lmhead_tp_size, 1)
+            markov_hidden = markov_embed.new_empty(
+                self.markov_lmhead_tp_size * markov_embed.size(0), markov_embed.size(1)
+            )
             dist.all_gather_into_tensor(
                 markov_hidden,
                 markov_embed,
                 group=self.comm_manager.get_group("markov_lmhead_tp_group"),
             )
 
-        logits = self.markov_w2(markov_hidden.float())
+        logits = torch.mm(markov_hidden, self.markov_w2.weight, out_dtype=torch.float32)
         if self.markov_lmhead_tp_size > 1:
             if self.attn_dp_size == 1:
-                gathered_logits = torch.empty_like(logits).repeat(self.markov_lmhead_tp_size, 1)
+                gathered_logits = logits.new_empty(self.markov_lmhead_tp_size * logits.size(0), logits.size(1))
                 dist.all_gather_into_tensor(
                     gathered_logits,
                     logits,
@@ -425,21 +411,9 @@ class DeepseekV41DSparkProposalLayer(DeepseekV41DecoderLayer):
         x = self.embed(draft_ids)
         return x.unsqueeze(2).repeat(1, 1, self.hc_mult, 1), main_x
 
-    def prefill_main_cache(self, main_x: torch.Tensor,
-                           attn_metadata: Optional[Dict] = None,
-                           kv_cache: Optional[KVCache] = None):
-        self.attn(
-            x=main_x,
-            main_x=main_x,
-            attn_metadata=attn_metadata,
-            is_prefill=True,
-            kv_cache=kv_cache,
-        )
-
     def forward(
         self,
         hidden_states: torch.Tensor,
-        main_x: torch.Tensor,
         pre_mix: torch.Tensor,
         attn_metadata: Optional[Dict] = None,
         kv_cache: Optional[KVCache] = None,
@@ -468,9 +442,7 @@ class DeepseekV41DSparkProposalLayer(DeepseekV41DecoderLayer):
             hidden_states = self.attn_norm(hidden_states)
         hidden_states = self.attn(
             x=hidden_states,
-            main_x=main_x,
             attn_metadata=attn_metadata,
-            is_prefill=False,
             kv_cache=kv_cache,
         )
         if self.enable_mega_mhc:
@@ -510,31 +482,31 @@ class DeepseekV41DSparkProposalLayer(DeepseekV41DecoderLayer):
         sampling_context: DSparkSamplingContext,
     ):
         """Generate the block autoregressively with Markov bias and confidence."""
-        output_ids = input_ids.new_empty(input_ids.size(0), self.dspark_block_size + 1)
-        output_ids[:, 0] = input_ids
+        tokens = [input_ids]
         markov_embeds = []
+        probabilities = []
         all_greedy = sampling_context.params.get("all_greedy", False)
         if not all_greedy and sampling_context.noise is None:
             raise ValueError("Random DSpark proposal sampling requires exponential noise.")
-        # Each Markov step consumes its FP32 LM-head logits once. Reuse that storage for verification.
-        draft_probs = logits.float()
-        for idx in range(self.dspark_block_size):
-            logits_bias, markov_embed = self.markov_head(output_ids[:, idx])
-            logits[:, idx].add_(logits_bias.float())
-            markov_embeds.append(markov_embed)
+        for step in range(self.dspark_block_size):
+            bias, embedding = self.markov_head(tokens[-1])
+            scores = logits[:, step] + bias
+            markov_embeds.append(embedding)
             if all_greedy:
-                token = logits[:, idx].argmax(dim=-1)
+                token = scores.argmax(dim=-1)
             else:
-                token, step_probs = _sample_draft_token(
-                    logits[:, idx], sampling_context.params, sampling_context.noise[:, idx],
-                )
-                draft_probs[:, idx].copy_(step_probs)
-            output_ids[:, idx + 1] = token
-        markov_embed = torch.stack(markov_embeds, dim=1)
-        confidence = self.confidence_head(confidence_hidden, markov_embed)
+                token, probs = _sample_draft_token(scores, sampling_context.params, sampling_context.noise[:, step])
+                probabilities.append(probs)
+            tokens.append(token)
+
+        output_ids = torch.stack(tokens, dim=1)
+        confidence = self.confidence_head(confidence_hidden, torch.stack(markov_embeds, dim=1))
         if all_greedy:
-            draft_probs.zero_().scatter_(-1, output_ids[:, 1:, None], 1.0)
-        return output_ids, confidence, draft_probs
+            draft_probs = torch.zeros_like(logits)
+            draft_probs.scatter_(-1, output_ids[:, 1:, None], 1.0)
+        else:
+            draft_probs = torch.stack(probabilities, dim=1)
+        return output_ids.to(input_ids.dtype), confidence, draft_probs
 
 
 class DeepseekV41DSparkModel(DeepseekV41Model):
@@ -579,6 +551,15 @@ class DeepseekV41DSparkModel(DeepseekV41Model):
             for stage_idx in range(config.n_mtp_layers)
         }
         self._init_model_cache_layout()
+
+    def update_main_cache(self, main_x, rope, slots):
+        main_x = main_x.view(-1, main_x.size(-1))
+        keys = self.main_kv_proj(main_x).view(-1, len(self.layers), self.config.head_dim)
+        keys = keys.transpose(0, 1).contiguous()
+        for i, layer in enumerate(self.layers):
+            attn = layer.attn
+            key = attn.norm_rope_kv(keys[i], rope)
+            attn.update_win_kv(key, slots, self.kv_cache[i].win_kv)
 
     def _init_model_cache_layout(self):
         """Register one framework-managed sliding-window cache per MTP stage.
@@ -655,7 +636,7 @@ class DeepseekV41DSparkModel(DeepseekV41Model):
                     )
         cos_sin = self.generate_cos_sin(
             attn_metadata,
-            torch.cat([main_x, hidden_states], dim=1),
+            hidden_states,
             True
         )
         attn_metadata["cos_sin"] = cos_sin
@@ -669,7 +650,6 @@ class DeepseekV41DSparkModel(DeepseekV41Model):
         draft_neg_sin = _slice_rope_tensor(
             cos_sin["win_neg_sin"], batch_size, total_len, main_len, total_len)
         attn_metadata["dspark_rope_slices"] = {
-            "main": (main_cos, main_sin),
             "draft": (draft_cos, draft_sin),
             "draft_neg_sin": draft_neg_sin,
             "prologue_rope": {},
@@ -677,9 +657,7 @@ class DeepseekV41DSparkModel(DeepseekV41Model):
         if self.use_attn_epilogue:
             attn_metadata["dspark_epilogue_rope"] = tuple(
                 value.reshape(-1, 64).float().contiguous() for value in (draft_cos, draft_sin))
-        # mhc init one-hot pre_mix
-        # MHC, attention, and MoE consume packed [T, H] rows.
-        main_x = main_x.reshape(-1, main_x.shape[-1])
+        self.update_main_cache(main_x, (main_cos, main_sin), attn_metadata["dspark_pa_inputs"]["main_slot_mapping"])
         hidden_states = hidden_states.reshape(-1, hidden_states.shape[-1])
         draft_input_ids = draft_input_ids.reshape(-1)
         if image_mask is not None:
@@ -691,7 +669,6 @@ class DeepseekV41DSparkModel(DeepseekV41Model):
             is_last_layer = stage_idx == len(self.layers) - 1
             hidden_states, pre_mix = layer(
                 hidden_states,
-                main_x=main_x,
                 pre_mix=pre_mix,
                 attn_metadata=attn_metadata,
                 kv_cache=self.kv_cache[stage_idx],
@@ -709,13 +686,7 @@ class DeepseekV41DSparkModel(DeepseekV41Model):
     def prefill_update_cache(self, main_hidden: torch.Tensor, attn_metadata: dict, **kwargs):
         main_x = self.layers[0].project_main_hidden(main_hidden)
         cos_sin = self.generate_cos_sin(attn_metadata, main_x, is_mtp=True)
-        attn_metadata.update({'cos_sin': cos_sin})
-        for stage_idx, layer in enumerate(self.layers):
-            _ = layer.prefill_main_cache(
-                main_x,
-                attn_metadata=attn_metadata,
-                kv_cache=self.kv_cache[stage_idx],
-            )
+        self.update_main_cache(main_x, cos_sin["win"], attn_metadata["dspark_prefill_slot_mapping"])
 
 
 class DeepseekV41DSparkProposalModel(DeepseekV41ForCausalLM):
@@ -839,6 +810,22 @@ class DeepseekV41DSparkProposalModel(DeepseekV41ForCausalLM):
             self.top_k = config.dspark_n_activated_experts
             self.num_experts_per_tok = config.dspark_n_activated_experts
             self.num_experts = config.dspark_n_routed_experts
+
+    def process_weights_after_loading(self):
+        projections = [layer.attn.wkv for layer in self.model.layers]
+        first = projections[0]
+        # Pack checkpoint rows before transpose/NZ conversion; allocate only the concatenated parameters.
+        with torch.device("meta"):
+            packed = ReplicatedLinear(
+                first.input_size, first.output_size * len(projections),
+                params_dtype=first.params_dtype, quant_config=self.config.quant_config,
+                prefix=f"{self.model.layers[0].prefix}.attn.wkv",
+            )
+        for name, _ in packed.named_parameters(recurse=False):
+            rows = [getattr(proj, name).detach() for proj in projections]
+            setattr(packed, name, nn.Parameter(torch.cat(rows, dim=0), requires_grad=False))
+        self.model.main_kv_proj = packed
+        super().process_weights_after_loading()
 
     def get_cache_info(
             self,

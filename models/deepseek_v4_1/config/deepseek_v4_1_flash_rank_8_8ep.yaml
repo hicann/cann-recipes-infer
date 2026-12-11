@@ -14,6 +14,8 @@ model_config:
   custom_params:
     kernel_config:
       engram: ascendc
+      attn_prologue: ascendc
+      attn_epilogue: ascendc
       mega_mlav2: ascendc
       mega_mla: native
       # Options: ascendc (indexer_prologue_qw fused op) or native (original op chain).
