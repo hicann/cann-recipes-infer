@@ -280,7 +280,7 @@ class MoE(nn.Module):
         if self.platform_version != PlatformVersion.ASCEND_950:
             self.dispatch_kwargs["comm_alg"] = "fullmesh_v2"
 
-    def _get_shared_expert_gate_up_proj(self, hidden_states, topk_idx, shared_expert_events):
+    def _get_shared_expert_gate_up_proj(self, hidden_states, shared_expert_events):
         shared_merged_x = None
         pertoken_scale = None
 
@@ -293,9 +293,7 @@ class MoE(nn.Module):
             record_event(self.enable_multi_streams, shared_expert_events, 0, exe_mode=self.exe_mode)
 
         with npu_stream_switch(self.enable_multi_streams, self.shared_expert_stream, exe_mode=self.exe_mode):
-            if self.enable_gegraph:
-                hidden_states = npu_wait_tensor(self.enable_multi_streams, hidden_states, topk_idx)
-            else:
+            if not self.enable_gegraph:
                 wait_event(self.enable_multi_streams, shared_expert_events, 0, exe_mode=self.exe_mode)
 
             shared_merged_x, pertoken_scale = self.shared_experts.forward_gate_up(
@@ -655,18 +653,7 @@ class MoE(nn.Module):
         return out_hidden
 
     def forward(self, hidden_states, is_prefill=False, cur_topk_list=None, *, gate_topk_fn=None, **kwargs):
-        # 1. gate
-        input_ids = kwargs.get("input_ids")
-        image_mask = kwargs.get("image_mask")
-        topk_idx, topk_weight, _ = self._compute_forward_gate(
-            hidden_states, input_ids=input_ids, image_mask=image_mask, is_prefill=is_prefill,
-            gate_topk_fn=gate_topk_fn,
-        )
-        if self.force_eplb:
-            topk_idx = cur_topk_list
-        topk_idx = topk_idx.to(torch.int32)
-
-        # 2. Shared expert computation and gate/up projection
+        # 1. Shared experts
         is_tp_path = self.low_latency_tp or self.moe_tp_size > 1
         use_megamoe = self.enable_prefill_megamoe if is_prefill else self.enable_decode_megamoe
         moe_events = kwargs.get("moe_events") or {}
@@ -676,10 +663,21 @@ class MoE(nn.Module):
         if is_tp_path or not use_megamoe:
             if self.enable_multi_streams and not is_prefill:
                 shared_merged_x, pertoken_scale = self._get_shared_expert_gate_up_proj(
-                    hidden_states, topk_idx, shared_expert_events)
+                    hidden_states, shared_expert_events)
             else:
                 hidden_states_share = self._prepare_hidden_states_share(
                     hidden_states, shared_expert_events)
+
+        # 2. gate
+        input_ids = kwargs.get("input_ids")
+        image_mask = kwargs.get("image_mask")
+        topk_idx, topk_weight, _ = self._compute_forward_gate(
+            hidden_states, input_ids=input_ids, image_mask=image_mask, is_prefill=is_prefill,
+            gate_topk_fn=gate_topk_fn,
+        )
+        if self.force_eplb:
+            topk_idx = cur_topk_list
+        topk_idx = topk_idx.to(torch.int32)
 
         # 3. Dispatch tokens for expert computation
         # MOE TP
