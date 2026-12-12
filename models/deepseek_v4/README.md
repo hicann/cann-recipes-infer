@@ -275,6 +275,7 @@ docker exec -it cann_recipes_infer bash
   | `enable_pypto` | bool | `false` | 启用 PyPTO 算子路径；当前与 `enable_limit_core` 互斥。 |
   | `moe_chunk_max_len` | int | `65536` | MoE token 分发的最大 chunk 长度，用于长序列 prefill 场景规避 OOM。 |
   | `low_latency_tp` | bool | `false` | 启用低时延推理模式，适用于单请求、小 batch size 的部署场景。 |
+  | `enable_fused_mlaprolog` | bool | `false` | 在 Ascend 950 上为 DeepSeek-V4-Flash 的 MXFP8 Attention 投影启用 Decode MLA Prologue 融合算子。要求 `low_latency_tp: true`，依赖安装见[下节](#安装并启用融合-mla-prologue)。 |
   | `enable_prefill_skip` | bool | `false` | 跳过 dsv4 prefill 阶段的 decoder 计算，用于 decode 性能 profiling；开启后输出无语义，MTP/DSpark 使用占位 hidden states，仅用于测试。 |
 
   > **使用限制**：`enable_prefill_skip` 支持 DeepSeek-V4 离线推理的 DSpark 场景。开启后prefill会跳过计算阶段，模型输出不具备语义，不能用于真实文本生成、精度评测或在线 PD 场景；其他场景需完成验证后再开启。MTP/DSpark 仅保留接口占位数据，不代表投机推理结果正确。
@@ -289,6 +290,77 @@ docker exec -it cann_recipes_infer bash
 低时延 TP 通过 MLA / LI 分卡及 Attention、O-Projection 的 TP 切分降低推理时延，适用于低 batch size 的推理场景。该功能默认关闭，仅支持 Ascend 950 离线推理（`disaggregation_mode="NONE"`），不支持 `enable_pypto=True`。
 
 启用时在 `model_config.custom_params` 中设置 `low_latency_tp: True`，并在 `parallel_config` 中显式设置 `attn_tp_size = o_proj_tp_size = moe_tp_size = embed_tp_size = lmhead_tp_size = world_size > 1`、`cp_size = 1`，卡数须为偶数。普通推理和 DSpark 的 4 卡示例见下方启动命令。
+
+#### 安装并启用融合 MLA Prologue
+
+在运行推理的 Linux AArch64 容器和 Python 环境中构建两个包：`.run` 包提供 Ascend 950 算子实现，wheel 提供 infer 调用的三返回值 PyTorch 接口。以下命令使用 CANN 9.3.0 环境和[算子 PR !15632](https://gitcode.com/cann/ops-transformer/pull/15632) 对应的源码版本。
+
+**获取源码和依赖**
+
+```bash
+source /usr/local/Ascend/cann/bin/setenv.bash
+git clone --depth 1 https://gitcode.com/cann/ops-transformer.git
+cd ops-transformer
+git fetch --depth 1 origin refs/merge-requests/15632/head
+git checkout --detach c8d173a76f0dd8a34a98b64b987c6c0b5796aed9
+
+mkdir -p third_party
+git clone https://atomgit.com/cann/ops-tensor.git third_party/ops-tensor
+git -C third_party/ops-tensor checkout fb30752ed5524744cee0cd21f26db5d52e54b6e4
+git -C third_party/ops-tensor submodule update --init --recursive
+```
+
+**构建并安装两个包**
+
+在上述 `ops-transformer` 根目录执行。`.run` 构建期间也会调用 pip 安装构建依赖，请提前配置可访问的 Python 包索引。若使用备有依赖 wheel 的离线环境，可先设置 `PIP_NO_INDEX=1` 和 `PIP_FIND_LINKS` 指向本地 wheel 目录。
+
+```bash
+# Ascend 950 算子包
+bash build.sh --pkg --experimental --soc=ascend950 --ops=mla_prologue_mxfp8_tp4
+sh build_out/cann-ops-transformer-custom_linux-aarch64.run \
+  --quiet --install-path="${ASCEND_HOME_PATH}/opp"
+
+# 单算子 wheel；vendor_name 决定 infer 导入的 Python 包名
+python3 -m pip install build setuptools wheel
+bash build.sh --torch_extension --experimental --ops=mla_prologue_mxfp8_tp4 --vendor_name=mla_mxfp8
+python3 -m pip install --no-deps --force-reinstall build_out/cann_ops_transformer_mla_mxfp8-1.0.0-py3-none-any.whl
+```
+
+**加载算子环境**
+
+显式指定安装目录后，`.run` 安装器会在该目录下生成 `vendors/custom_transformer/bin/set_env.bash`。在当前终端加载该脚本，设置 `ASCEND_CUSTOM_OPP_PATH` 和 `LD_LIBRARY_PATH`，再执行安装检查。
+
+```bash
+source "${ASCEND_HOME_PATH}/opp/vendors/custom_transformer/bin/set_env.bash"
+```
+
+使用 `executor/scripts/infer.sh` 启动推理时，将 [executor/scripts/set_env.sh](../../executor/scripts/set_env.sh) 中的 `cann_path` 设为构建时使用的 CANN 路径，例如 `/usr/local/Ascend/cann`。启动脚本随后会加载[模型环境脚本](set_env.sh)，其中已包含上述 `source` 命令。若使用其他绝对路径作为 `--install-path`，请将上述命令、模型环境脚本中对应的 `source` 命令和下方 `nm` 命令中的 `${ASCEND_HOME_PATH}/opp` 替换为该路径。
+
+**检查安装**
+
+```bash
+nm -D --defined-only "${ASCEND_HOME_PATH}/opp/vendors/custom_transformer/op_api/lib/libcust_opapi.so" \
+  | grep aclnnMlaPrologueMxfp8Tp4
+python3 -c 'import torch, cann_ops_transformer, cann_ops_transformer_mla_mxfp8; print(torch.ops.cann_ops_transformer.mla_prologue_mxfp8_tp4.default._schema)'
+```
+
+第一条命令应列出 `aclnnMlaPrologueMxfp8Tp4` 和 `aclnnMlaPrologueMxfp8Tp4GetWorkspaceSize`。第二条命令打印的签名应以 `-> (Tensor, Tensor, Tensor)` 结尾。
+
+**启用融合 Decode**
+
+在单请求 Decode 场景下，启用融合 MLA Prologue 需要同时满足以下条件。
+
+- **Token 数 `M`**：主模型本轮处理 1 个输入 token 和 `num_speculative_tokens` 个草稿 token，因此 `M = 1 + num_speculative_tokens`。算子支持 `M=4`（MTP3）和 `M=8`（MTP7）。
+- **MLA 张量并行度 `MLA TP`**：在本文的低时延 TP 配置下，`MLA TP = world_size / 2`。算子支持 `MLA TP=4`（8 卡）和 `MLA TP=8`（16 卡）。上文的 4 卡示例对应 `MLA TP=2`，无法启用该算子。
+
+满足以上条件后，在 `model_config.custom_params` 中启用以下两个开关。
+
+```yaml
+model_config:
+  custom_params:
+    low_latency_tp: true
+    enable_fused_mlaprolog: true
+```
 
 ### DSpark投机推理配置
 
