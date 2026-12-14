@@ -489,6 +489,30 @@ class MultiHeadEmbedding(VocabParallelEmbedding):
         del self.weight
         self._engram_offloaded = True
 
+    def prefetch_offloaded(self, input_ids):
+        """Start an offloaded lookup; defer its wait until the result is needed."""
+        shape = input_ids.reshape(-1, input_ids.shape[-1]).shape
+        wait_callable = self.engram_buffer.engram_fetch(
+            input_ids.reshape(-1).to(torch.int32)
+        )
+
+        def finish():
+            output = wait_callable()
+            if isinstance(output, tuple):
+                fetched, fetched_sf = output
+                sf = (
+                    (fetched_sf.view(torch.uint8).to(torch.int32) << 23)
+                    .view(torch.float32)
+                )
+                output = (
+                    fetched.to(torch.float32)
+                    .unflatten(-1, (-1, self._mxfp8_block_size))
+                    * sf.unsqueeze(-1)
+                ).flatten(-2).to(torch.bfloat16)
+            return output.view(*shape, self.embedding_dim)
+
+        return finish
+
     def forward(
         self, input_ids: torch.Tensor, is_prefill: bool = False
     ) -> torch.Tensor:
@@ -528,23 +552,7 @@ class MultiHeadEmbedding(VocabParallelEmbedding):
             flat_input_ids = gathered
 
         if self.engram_offload:
-            shape = flat_input_ids.shape
-            wait_callable = self.engram_buffer.engram_fetch(
-                flat_input_ids.reshape(-1).to(torch.int32)
-            )
-            output = wait_callable()
-            if isinstance(output, tuple):
-                fetched, fetched_sf = output
-                sf = (
-                    (fetched_sf.view(torch.uint8).to(torch.int32) << 23)
-                    .view(torch.float32)
-                )
-                output = (
-                    fetched.to(torch.float32)
-                    .unflatten(-1, (-1, self._mxfp8_block_size))
-                    * sf.unsqueeze(-1)
-                ).flatten(-2).to(torch.bfloat16)
-            return output.view(*shape, self.embedding_dim)
+            return self.prefetch_offloaded(flat_input_ids)()
         if self.engram_tp_group is None or self.engram_tp_size == 1:
             return (
                 super()
@@ -606,6 +614,20 @@ class Engram(nn.Module):
         self.q_weight = nn.Parameter(torch.ones(config.hc_mult, self.hidden_size))
         self.k_weight = nn.Parameter(torch.ones(config.hc_mult, self.hidden_size))
         self.clamp_value = 1e-6
+        self.register_buffer("_inference_gate_weight", None, persistent=False)
+        self.register_load_state_dict_post_hook(self._invalidate_inference_weights)
+
+    def _invalidate_inference_weights(self, module, incompatible_keys):
+        # Reloads invalidate the cache; use current weights until it is rebuilt.
+        # In-place updates need explicit preparation; captured graphs need recapture.
+        self._inference_gate_weight = None
+
+    @torch.no_grad()
+    def prepare_inference_weights(self):
+        """Cache fixed FP32 weights before warm-up/capture to avoid MegaMoE Cast contention.
+        Rebuild after weight updates and recapture graphs before inference.
+        """
+        self._inference_gate_weight = self.q_weight.float() * self.k_weight.float()
 
     def precompute_embeddings(self, engram_hash, is_prefill=False):
         """Stage 1: embedding lookup — does not depend on hidden_states."""
@@ -640,7 +662,10 @@ class Engram(nn.Module):
                 self.k_weight.to(torch.bfloat16),
             )
             return kv, weight_fused
-        weight = self.q_weight.float() * self.k_weight.float()
+        weight = self._inference_gate_weight
+        if weight is None:
+            # Standalone callers that do not use the model loading lifecycle.
+            weight = self.q_weight.float() * self.k_weight.float()
         if self.engram_kernel == "ascendc":
             kv = kv.to(torch.bfloat16)
         key, value = kv.split([self.hc_mult * self.hidden_size, self.hidden_size], dim=-1)

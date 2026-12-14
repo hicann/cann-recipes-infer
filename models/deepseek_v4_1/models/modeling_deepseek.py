@@ -83,6 +83,12 @@ from .modules.op_impls.mhc import make_identity_pre_mix, hc_pre_mix
 from .modules.op_impls.mega_mhc import _mega_mhc_input
 logger = logging.get_logger(__name__)
 
+# Profiled for Engram consumers at layers 1/14: launch after layer 2 mHC,
+# finish after layer 4 mHC, covering fetch latency with intermediate compute.
+# These offsets are a scheduling choice, not a universal optimum.
+_ENGRAM_LATE_FETCH_OFFSET = 1
+_ENGRAM_LATE_WAIT_OFFSET = 3
+
 HADAMARD_SIZE = 128
 MATMUL_MAX_AXIS_VALUE = 65535
 
@@ -1009,31 +1015,8 @@ class DeepseekV41DecoderLayer(nn.Module):
             self.engram = Engram(config, self.infer_config, layer_idx, engram_layout, f"{prefix}.engram",
                                  self.comm_manager)
 
-    def forward(
-        self,
-        hidden_states: torch.Tensor,
-        pre_mix: torch.Tensor,
-        attn_metadata: Optional[Dict] = None,
-        past_residual: Optional[torch.Tensor] = None,
-        is_prefill: Optional[bool] = False,
-        cur_topk_list: Optional[torch.Tensor] = None,
-        input_ids: Optional[torch.Tensor] = None,
-        image_mask: Optional[torch.Tensor] = None,
-        prefill_moe_global_chunks: Optional[int] = None,
-        kv_cache: Optional[KVCache] = None,
-        engram_hashes: Optional[torch.Tensor] = None,
-        engram_precomputed=None,
-        engram_resource_events=None,
-        next_layer_is_engram: bool = False,
-        is_last_layer: bool = True,
-        **kwargs,
-    ) -> Tuple[torch.FloatTensor]:
-        if self.engram is not None and (engram_hashes is not None or engram_precomputed is not None):
-            engram_metadata = attn_metadata.get("engram", {})
-            hidden_states = self.engram(
-                hidden_states, engram_hashes, is_prefill=is_prefill,
-                engram_metadata=engram_metadata, image_mask=image_mask,
-                precomputed=engram_precomputed)
+    def _prepare_attention_inputs(self, hidden_states, pre_mix):
+        """Prepare mHC/norm on the main stream before attention."""
         if isinstance(pre_mix, tuple):
             # Use the mega_mhc operator before attention, excluding Engram layers.
             prev_residual, prev_post, prev_comb, prev_pre = pre_mix
@@ -1049,6 +1032,37 @@ class DeepseekV41DecoderLayer(nn.Module):
                                                             self.norm_eps, self.hc_eps)
 
             hidden_states = self.attn_norm(hidden_states)
+        return hidden_states, residual, post, comb, attn_pre
+
+    def forward(
+        self,
+        hidden_states: torch.Tensor,
+        pre_mix: torch.Tensor,
+        attn_metadata: Optional[Dict] = None,
+        past_residual: Optional[torch.Tensor] = None,
+        is_prefill: Optional[bool] = False,
+        cur_topk_list: Optional[torch.Tensor] = None,
+        input_ids: Optional[torch.Tensor] = None,
+        image_mask: Optional[torch.Tensor] = None,
+        prefill_moe_global_chunks: Optional[int] = None,
+        kv_cache: Optional[KVCache] = None,
+        engram_hashes: Optional[torch.Tensor] = None,
+        engram_precomputed=None,
+        engram_resource_events=None,
+        prepared_attention_inputs=None,
+        next_layer_is_engram: bool = False,
+        is_last_layer: bool = True,
+        **kwargs,
+    ) -> Tuple[torch.FloatTensor]:
+        if self.engram is not None and (engram_hashes is not None or engram_precomputed is not None):
+            engram_metadata = attn_metadata.get("engram", {})
+            hidden_states = self.engram(
+                hidden_states, engram_hashes, is_prefill=is_prefill,
+                engram_metadata=engram_metadata, image_mask=image_mask,
+                precomputed=engram_precomputed)
+        if prepared_attention_inputs is None:
+            prepared_attention_inputs = self._prepare_attention_inputs(hidden_states, pre_mix)
+        hidden_states, residual, post, comb, attn_pre = prepared_attention_inputs
         hidden_states = self.attn(
             x=hidden_states,
             attn_metadata=attn_metadata,
@@ -1184,27 +1198,32 @@ class DeepseekV41Model(DeepseekV41PreTrainedModel):
         custom_params = self.infer_config.model_config.custom_params
         self.engram_tp_size = int(custom_params.get("engram_tp_size", 1))
         self.enable_engram_offload = bool(custom_params.get("enable_engram_offload", False))
-        self.enable_engram_multi_stream = bool(
-            custom_params.get("enable_engram_multi_stream", self.enable_multi_streams)
-        )
         exe_mode = self.infer_config.model_config.exe_mode
         self.engram_stream = None
         self.engram_layer_ids = ()
         self.engram_ready_events = ()
+        self.engram_late_start_events = ()
+        self.engram_start_events = ()
+        self.engram_late_finish_events = ()
         self.engram_resource_events = None
-        if self.enable_engram_multi_stream and self.with_engram:
+        if self.enable_multi_streams and self.with_engram:
             self.engram_stream = create_stream("engram_precompute", exe_mode)
             self.engram_layer_ids = tuple(
                 self.engram_layout.layer_ids if self.engram_layout else ())
             self.engram_ready_events = tuple(
-                create_event(exe_mode, True) for _ in self.engram_layer_ids)
+                create_event(exe_mode, self.enable_multi_streams) for _ in self.engram_layer_ids)
+            self.engram_late_start_events = (create_event(exe_mode, self.enable_multi_streams),)
+            self.engram_start_events = (create_event(exe_mode, self.enable_multi_streams),)
+            self.engram_late_finish_events = (create_event(exe_mode, self.enable_multi_streams),)
             # Resource events gate Cube/Vector overlap on Layer-0 (ev[5] =
             # post-GroupedMM boundary, consumed by the wkv wait on the side
             # stream).  Eager only.
-            if exe_mode not in ("ge_graph", "npugraph_ex"):
+            if exe_mode == "eager":
                 self.engram_resource_events = tuple(
-                    create_event(exe_mode, True) for _ in range(6)
+                    create_event(exe_mode, self.enable_multi_streams) for _ in range(6)
                 )
+
+        self._init_engram_schedule()
 
         # mhc
         self.hc_mult = config.hc_mult
@@ -1560,6 +1579,31 @@ class DeepseekV41Model(DeepseekV41PreTrainedModel):
             hashes = select_cp_segments(hashes.squeeze(0), attn_metadata["cp_metadata"]).unsqueeze(0)
         return hashes
 
+    def _init_engram_schedule(self):
+        """Validate the two-layer layout once; single-stream needs no overlap schedule."""
+        self.engram_prefetch_layer = None
+        self.engram_fetch_wait_layer = None
+        if not (self.enable_multi_streams and self.with_engram):
+            return
+        if len(self.engram_layer_ids) != 2:
+            raise ValueError("Engram multi-stream requires exactly two Engram layers")
+        early, late = self.engram_layer_ids
+        finish = early + _ENGRAM_LATE_WAIT_OFFSET
+        if not (0 < early < finish < late < len(self.layers)):
+            raise ValueError("Engram multi-stream requires layer 0 before early and late after the wait layer")
+        if any(layer.engram is not None for i, layer in enumerate(self.layers)
+               if i not in self.engram_layer_ids):
+            raise ValueError("Engram multi-stream requires only the two configured Engram layers")
+        if any(self.layers[i].engram is None for i in self.engram_layer_ids):
+            raise ValueError("Configured Engram layers must contain Engram modules")
+        self.engram_prefetch_layer = early + _ENGRAM_LATE_FETCH_OFFSET
+        self.engram_fetch_wait_layer = finish
+        logger.info(
+            "Engram multi-stream: launch_layer=%s, prefill_offload_wait_layer=%s; "
+            "decode and resident embeddings finish at the launch layer",
+            self.engram_prefetch_layer, self.engram_fetch_wait_layer,
+        )
+
     def _schedule_engram_multistream(self, input_ids, is_prefill, exe_mode, attn_metadata,
                                      prefix_input_ids=None, ngram_shift_mask=None):
         """Submit hash (Stage 0) + embedding (Stage 1) for the early engram
@@ -1577,19 +1621,20 @@ class DeepseekV41Model(DeepseekV41PreTrainedModel):
             engram_hashes: hash tensor computed on the side stream; needed
                            for late-layer submission; None if disabled.
         """
-        if not (self.enable_engram_multi_stream and self.with_engram):
+        if not (self.enable_multi_streams and self.with_engram):
             return {}, None, None
 
-        early = self.engram_layer_ids[0] if self.engram_layer_ids else None
-        if (early is None or early >= len(self.layers)
-                or getattr(self.layers[early], "engram", None) is None):
-            return {}, None, None
+        early = self.engram_layer_ids[0]
 
         # Mutable result table populated by the decoder layer loop.
         pending = {}
         side_pending = {'stage': 'init'}
 
-        with npu_stream_switch(True, self.engram_stream, exe_mode=exe_mode):
+        # Prefill starts after Layer-0 mHC/norm, which needs all Vector cores.
+        # Record before switching streams so graph replay retains the ordering.
+        record_event(self.enable_multi_streams, self.engram_start_events, 0, exe_mode)
+        with npu_stream_switch(self.enable_multi_streams, self.engram_stream, exe_mode=exe_mode):
+            wait_event(self.enable_multi_streams, self.engram_start_events, 0, exe_mode)
             engram_hashes = self.compute_engram_hashes(
                 input_ids, is_prefill, attn_metadata,
                 prefix_input_ids=prefix_input_ids,
@@ -1602,33 +1647,33 @@ class DeepseekV41Model(DeepseekV41PreTrainedModel):
             side_pending['embeddings'] = embeddings
             side_pending['stage'] = 'embeddings_done'
 
-        record_stream(True, embeddings, self.engram_stream, exe_mode)
+        record_stream(self.enable_multi_streams, embeddings, self.engram_stream, exe_mode)
 
         return pending, side_pending, engram_hashes
 
     def _submit_late_engram(self, engram_hashes, is_prefill, exe_mode):
-        """Submit the late engram layer after the early layer's gating is done.
-
-        Called from the layer loop once the early engram consumer has returned.
-        No resource gating is needed — the late precompute overlaps with the
-        intermediate decoder layers (2..N-2), which provide enough mixed
-        Cube/Vector work to avoid contention.
-        """
-        if len(self.engram_layer_ids) < 2:
-            return None
-        late = self.engram_layer_ids[-1]
-        if (late >= len(self.layers)
-                or getattr(self.layers[late], "engram", None) is None):
-            return None
-        late_layer = self.layers[late]
-        late_idx = len(self.engram_layer_ids) - 1
-        with npu_stream_switch(True, self.engram_stream, exe_mode=exe_mode):
+        late_layer = self.layers[self.engram_layer_ids[-1]]
+        record_event(self.enable_multi_streams, self.engram_late_start_events, 0, exe_mode)
+        with npu_stream_switch(self.enable_multi_streams, self.engram_stream, exe_mode=exe_mode):
+            wait_event(self.enable_multi_streams, self.engram_late_start_events, 0, exe_mode)
             layer_hash_index = late_layer.engram.layer_hash_index
             layer_engram_hash = engram_hashes[:, :, layer_hash_index, :]
-            kv = late_layer.engram.precompute(layer_engram_hash, is_prefill=is_prefill)
-            record_event(True, self.engram_ready_events, late_idx, exe_mode)
+            if late_layer.engram.multi_head_embedding.engram_offload:
+                return late_layer.engram.multi_head_embedding.prefetch_offloaded(layer_engram_hash)
+            embeddings = late_layer.engram.precompute_embeddings(layer_engram_hash, is_prefill=is_prefill)
+        return lambda: embeddings
+
+    def _finish_late_engram(self, finish, is_prefill, exe_mode):
+        late_layer = self.layers[self.engram_layer_ids[-1]]
+        record_event(self.enable_multi_streams, self.engram_late_finish_events, 0, exe_mode)
+        with npu_stream_switch(self.enable_multi_streams, self.engram_stream, exe_mode=exe_mode):
+            wait_event(self.enable_multi_streams, self.engram_late_finish_events, 0, exe_mode)
+            embeddings = finish().reshape(
+                -1, late_layer.engram.multi_head_embedding.embedding_dim * late_layer.engram.n_hash_cols)
+            kv = late_layer.engram.precompute_kv(embeddings, is_prefill=is_prefill)
+            record_event(self.enable_multi_streams, self.engram_ready_events, 1, exe_mode)
         for tensor in kv:
-            record_stream(True, tensor, self.engram_stream, exe_mode)
+            record_stream(self.enable_multi_streams, tensor, self.engram_stream, exe_mode)
         return kv
 
     def _wait_engram_ready(self, decoder_layer, pending_engram, exe_mode):
@@ -1638,18 +1683,19 @@ class DeepseekV41Model(DeepseekV41PreTrainedModel):
         if precomputed is None:
             return
         if layer_idx in self.engram_layer_ids:
-            wait_event(True, self.engram_ready_events,
+            wait_event(self.enable_multi_streams, self.engram_ready_events,
                        self.engram_layer_ids.index(layer_idx), exe_mode)
 
     def _run_decoder_layer(self, decoder_layer, hidden_states, pre_mix, attn_metadata,
                            residual, is_prefill, cur_topk_list, input_ids, image_mask,
                            prefill_moe_global_chunks,
                            engram_hashes, pending_engram, exe_mode,
-                           engram_side_pending=None, next_layer_is_engram=False, is_last_layer=True):
+                           engram_side_pending=None, next_layer_is_engram=False, is_last_layer=True,
+                           prepared_attention_inputs=None):
         """Invoke one decoder layer with appropriate engram arguments."""
         layer_idx = decoder_layer.layer_idx
         consumes_engram = getattr(decoder_layer, "engram", None) is not None
-        use_engram_ms = self.enable_engram_multi_stream and self.with_engram
+        use_engram_ms = self.enable_multi_streams and self.with_engram
 
         current_precomputed = pending_engram.get(layer_idx) if consumes_engram else None
         layer_engram_hashes = None
@@ -1679,6 +1725,7 @@ class DeepseekV41Model(DeepseekV41PreTrainedModel):
             engram_hashes=layer_engram_hashes,
             engram_precomputed=current_precomputed,
             engram_resource_events=resource_events,
+            prepared_attention_inputs=prepared_attention_inputs,
         )
         self.shared_idx = kv_cache.shared_idx
 
@@ -1692,25 +1739,15 @@ class DeepseekV41Model(DeepseekV41PreTrainedModel):
                 and engram_side_pending.get('stage') == 'embeddings_done'
                 and early is not None):
             early_layer = self.layers[early]
-            with npu_stream_switch(True, self.engram_stream, exe_mode=exe_mode):
+            with npu_stream_switch(self.enable_multi_streams, self.engram_stream, exe_mode=exe_mode):
                 wait_event(self.engram_resource_events is not None,
                            self.engram_resource_events, 5, exe_mode)
                 kv = early_layer.engram.precompute_kv(
                     engram_side_pending['embeddings'], is_prefill=is_prefill)
-                record_event(True, self.engram_ready_events, 0, exe_mode)
+                record_event(self.enable_multi_streams, self.engram_ready_events, 0, exe_mode)
             for tensor in kv:
-                record_stream(True, tensor, self.engram_stream, exe_mode)
+                record_stream(self.enable_multi_streams, tensor, self.engram_stream, exe_mode)
             pending_engram[early] = kv
-
-        # After the early engram layer's gating completes on the main stream,
-        # submit the late engram layer to the same side stream.  By this point
-        # the early precompute is already consumed, so the late precompute
-        # cannot block the early ready event.
-        if use_engram_ms and layer_idx == early and len(self.engram_layer_ids) > 1:
-            late_result = self._submit_late_engram(
-                engram_hashes, is_prefill, exe_mode)
-            if late_result is not None:
-                pending_engram[self.engram_layer_ids[-1]] = late_result
 
         return hidden_states, pre_mix
 
@@ -1890,6 +1927,13 @@ class DeepseekV41Model(DeepseekV41PreTrainedModel):
         # --- Engram multi-stream scheduling ---
         # Multistream: hash + embedding on side stream; wkv after Layer-0.
         # Non-multistream: hash on main stream.
+        prepared_attention_inputs = None
+        use_engram_ms = self.enable_multi_streams and self.with_engram
+        if is_prefill and use_engram_ms:
+            # Start the full-core initial mHC before EngramFetch can occupy
+            # all Vector cores. Engram still overlaps Layer-0 attention/MoE.
+            prepared_attention_inputs = self.layers[0]._prepare_attention_inputs(
+                hidden_states, pre_mix)
         pending_engram, side_pending, engram_hashes = self._schedule_engram_multistream(
             full_input_ids, is_prefill, exe_mode, attn_metadata,
             prefix_input_ids=prefix_input_ids,
@@ -1900,6 +1944,11 @@ class DeepseekV41Model(DeepseekV41PreTrainedModel):
                 prefix_input_ids=prefix_input_ids,
                 ngram_shift_mask=ngram_shift_mask)
 
+        late_wait_layer = self.engram_prefetch_layer
+        if use_engram_ms and is_prefill and self.enable_engram_offload:
+            # Keep fetch/dequant away from the intervening full-core mHC calls.
+            late_wait_layer = self.engram_fetch_wait_layer
+        late_fetch_finish = None
         for layer_idx, decoder_layer in enumerate(self.layers):
             # if enable ced_prefill_tail, need to add one Post calculate for boundary layer.
             needs_full_residual = (layer_idx in self.collect_layer_ids or
@@ -1921,6 +1970,15 @@ class DeepseekV41Model(DeepseekV41PreTrainedModel):
             # collect hidden states for dspark
             if layer_idx in self.collect_layer_ids:
                 collected_hidden_states.append(hidden_states.mean(dim=1))
+            if use_engram_ms:
+                if is_prefill and layer_idx in (self.engram_prefetch_layer, late_wait_layer):
+                    prepared_attention_inputs = decoder_layer._prepare_attention_inputs(hidden_states, pre_mix)
+                if layer_idx == self.engram_prefetch_layer:
+                    late_fetch_finish = self._submit_late_engram(engram_hashes, is_prefill, exe_mode)
+                if layer_idx == late_wait_layer:
+                    pending_engram[self.engram_layer_ids[-1]] = self._finish_late_engram(
+                        late_fetch_finish, is_prefill, exe_mode)
+                    late_fetch_finish = None
             self._wait_engram_ready(decoder_layer, pending_engram, exe_mode)
             is_last_layer = layer_idx == len(self.layers) - 1
             next_layer_is_engram = (
@@ -1932,7 +1990,9 @@ class DeepseekV41Model(DeepseekV41PreTrainedModel):
                 prefill_moe_global_chunks,
                 engram_hashes, pending_engram, exe_mode,
                 engram_side_pending=side_pending,
-                next_layer_is_engram=next_layer_is_engram, is_last_layer=is_last_layer)
+                next_layer_is_engram=next_layer_is_engram, is_last_layer=is_last_layer,
+                prepared_attention_inputs=prepared_attention_inputs)
+            prepared_attention_inputs = None
             pending_engram.pop(layer_idx, None)
         self.shared_idx = None
 
@@ -2423,6 +2483,12 @@ class DeepseekV41ForCausalLM(DeepseekV41PreTrainedModel):
                     group=self.comm_manager.get_group("moe_ep_group"),
                 )
                 module.smooth_scale_1.data = all_experts_smooth_scale
+
+        # Engram gate weights are fixed; keep their casts/product out of the
+        # inference streams, particularly when they overlap persistent MegaMoE.
+        for module in self.modules():
+            if isinstance(module, Engram):
+                module.prepare_inference_weights()
 
         self._initialize_attention_projections()
 
