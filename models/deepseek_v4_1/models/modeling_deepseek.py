@@ -950,7 +950,7 @@ class DeepseekV41DecoderLayer(nn.Module):
         layer_idx: int = 0,
         prefix: str = "",
         engram_layout: EngramLayout = None,
-        is_mtp: bool = False,
+        is_dspark: bool = False,
         enable_mega_mhc: bool = False,
         **kwargs,
     ):
@@ -959,7 +959,7 @@ class DeepseekV41DecoderLayer(nn.Module):
         self.infer_config = infer_config
         self.comm_manager = comm_manager
         self.hidden_size = config.hidden_size
-        if not is_mtp:
+        if not is_dspark:
             self.attn = Attention(
                 config=config,
                 infer_config=self.infer_config,
@@ -980,7 +980,7 @@ class DeepseekV41DecoderLayer(nn.Module):
             self.comm_manager,
             layer_idx=layer_idx,
             prefix=f"{prefix}.mlp",
-            mc2_group_name="dspark_moe_ep_group_mc2" if is_mtp else "moe_ep_group_mc2",
+            mc2_group_name="dspark_moe_ep_group_mc2" if is_dspark else "moe_ep_group_mc2",
             n_routed_experts=n_routed_experts,
             num_experts_per_tok=num_experts_per_tok,
             gate_kwargs={"params_dtype": torch.bfloat16},
@@ -1510,7 +1510,7 @@ class DeepseekV41Model(DeepseekV41PreTrainedModel):
         cos_sin["c1a"] = cos_sin["comp"]
         attn_metadata["cos_sin"] = cos_sin
 
-    def generate_cos_sin(self, attn_metadata, hidden_states, is_mtp=False):
+    def generate_cos_sin(self, attn_metadata, hidden_states, is_dspark=False):
         # WIN uses base RoPE; C2A/C1A Attention and Indexer use comp.
         # C1A Compressor uses per-token comp; C2A Compressor uses group positions in c2a.
         position_ids = attn_metadata["position_ids"]
@@ -1519,7 +1519,7 @@ class DeepseekV41Model(DeepseekV41PreTrainedModel):
             "win": self.rotary_emb(hidden_states, position_ids, kv_len, self.max_position_embeddings),
         }
         cos_sin.update({"win_neg_sin": -cos_sin["win"][1]})
-        if is_mtp:
+        if is_dspark:
             return cos_sin
 
         position_ids_c = attn_metadata["position_ids_c"]
@@ -2020,13 +2020,13 @@ class DeepseekV41ForCausalLM(DeepseekV41PreTrainedModel):
         infer_config: InferenceConfig,
         comm_manager: CommManager = None,
         prefix: str = "",
-        is_mtp: bool = False
+        is_dspark: bool = False
     ):
         super().__init__(config)
         self.config = config
         self.infer_config = infer_config
         self.comm_manager = comm_manager
-        self.is_mtp = is_mtp
+        self.is_dspark = is_dspark
         self.input_max_len = self.infer_config.data_config.input_truncated_len
         self.platform_version = self.infer_config.model_config.platform_version
         self.get_parallel_settings()
@@ -2048,15 +2048,15 @@ class DeepseekV41ForCausalLM(DeepseekV41PreTrainedModel):
         )
         self.disagg_mode = self.infer_config.disagg_config.disaggregation_mode
         mode = get_megamoe_mode(infer_config)
-        # DSpark passes is_mtp=True when constructing its draft model.
+        # DSpark passes is_dspark=True when constructing its draft model.
         self.prefill_megamoe = (
-            not is_mtp and self.disagg_mode != "DECODE" and mode in ("ascendc", "prefill_ascendc", "deepgemm")
+            not is_dspark and self.disagg_mode != "DECODE" and mode in ("ascendc", "prefill_ascendc", "deepgemm")
         )
         # DSpark also runs a Decode proposal immediately after target Prefill on a P worker.
-        runs_decode = is_mtp or self.disagg_mode != "PREFILL"
+        runs_decode = is_dspark or self.disagg_mode != "PREFILL"
         self.decode_megamoe = runs_decode and mode in ("ascendc", "decode_ascendc")
         self.li_cache_quant_mode = config.quant_config.li_cache_quant_mode
-        self.attention_data = AttnMetaData(self.config, comm_manager, self.infer_config, is_mtp)
+        self.attention_data = AttnMetaData(self.config, comm_manager, self.infer_config, is_dspark)
 
         self.enable_static_kernel = self.infer_config.model_config.enable_static_kernel
         self.enable_npugraph_ex = self.infer_config.model_config.exe_mode == "npugraph_ex"
@@ -2083,7 +2083,7 @@ class DeepseekV41ForCausalLM(DeepseekV41PreTrainedModel):
             "global_rank": self.global_rank,
             "shared_expert_stream": self.attention_data.shared_expert_stream,
         }
-        if not self.is_mtp:
+        if not self.is_dspark:
             self.with_engram = True
         else:
             self.with_engram = False
@@ -2104,10 +2104,11 @@ class DeepseekV41ForCausalLM(DeepseekV41PreTrainedModel):
                 max_tokens = get_max_local_prefill_tokens(infer_config, config.sliding_window)
             if self.decode_megamoe:
                 tokens_per_request = (
-                    config.dspark_block_size if is_mtp else 1 + infer_config.speculative_config.num_speculative_tokens
+                    config.dspark_block_size
+                    if is_dspark else 1 + infer_config.speculative_config.num_speculative_tokens
                 )
                 max_decode_batch = self.batch_size_per_rank
-                if is_mtp and self.cp_size > 1 and self.disagg_mode != "DECODE":
+                if is_dspark and self.cp_size > 1 and self.disagg_mode != "DECODE":
                     # CP Prefill proposes a draft block for the whole mini-batch before DP slicing.
                     max_decode_batch = max(max_decode_batch, infer_config.scheduler_config.cp_mini_batch)
                 max_tokens = max(max_tokens, max_decode_batch * tokens_per_request)
@@ -2120,12 +2121,12 @@ class DeepseekV41ForCausalLM(DeepseekV41PreTrainedModel):
                 enable_prefill_megamoe=self.prefill_megamoe,
                 enable_decode_megamoe=self.decode_megamoe,
             )
-        if not is_mtp:
+        if not is_dspark:
             self.model = DeepseekV41Model(config, self.infer_config, self.comm_manager, prefix, **kwargs)
 
         self.vocab_size = config.vocab_size
         self.rope_head_dim = config.qk_rope_head_dim
-        if not is_mtp:
+        if not is_dspark:
             self.lm_head = ColumnParallelLinear(
                 input_size=config.hidden_size,
                 output_size=config.vocab_size,
@@ -2507,8 +2508,8 @@ class DeepseekV41ForCausalLM(DeepseekV41PreTrainedModel):
                     group=self.comm_manager.get_group(module.attn_group_name),
                 )
 
-        # Skip draft model instances (e.g. DSpark passes is_mtp=True and has no shared compressed layers).
-        if not self.is_mtp and use_mega_kernel(self.infer_config, "mega_mla"):
+        # Skip draft model instances (e.g. DSpark passes is_dspark=True and has no shared compressed layers).
+        if not self.is_dspark and use_mega_kernel(self.infer_config, "mega_mla"):
             self._initialize_mega_mla()
 
         if self.megamoe_backend is not None:
@@ -2527,10 +2528,10 @@ class DeepseekV41ForCausalLM(DeepseekV41PreTrainedModel):
         mega_mlav2 = kernel_config.get("mega_mlav2", "native")
         if mega_mlav2 not in ("native", "ascendc"):
             raise ValueError("kernel_config.mega_mlav2 must be native or ascendc")
-        if mega_mlav2 == "ascendc" and not self.is_mtp:
+        if mega_mlav2 == "ascendc" and not self.is_dspark:
             from .modules.mega_mlav2 import initialize_mega_mla_v2
             initialize_mega_mla_v2(self)
-        elif not self.is_mtp:
+        elif not self.is_dspark:
             self._initialize_mega_modules()
 
     @staticmethod
@@ -2873,7 +2874,7 @@ class DeepseekV41ForCausalLM(DeepseekV41PreTrainedModel):
         attn_metadata["kernel_metadata"]["c1a_qli_candidate_metadata"] = qli_candidate_metadata
         record_stream(enable_metadata_multi_streams, qli_candidate_metadata, main_stream)
 
-        if self.attention_data.use_mega_reindex and not self.is_mtp and not attn_metadata["is_prefill"]:
+        if self.attention_data.use_mega_reindex and not self.is_dspark and not attn_metadata["is_prefill"]:
             return
 
         candidate_lengths = torch.div(
@@ -2961,7 +2962,7 @@ class DeepseekV41ForCausalLM(DeepseekV41PreTrainedModel):
         attn_metadata.update({"metadata_event": self.metadata_event})
         model_inputs["attn_metadata"] = attn_metadata
         model_inputs.pop("batch", None)
-        if (not is_prefill and not self.is_mtp and getattr(self.model, "decode_backend_warmups", None)
+        if (not is_prefill and not self.is_dspark and getattr(self.model, "decode_backend_warmups", None)
                 and self.infer_config.model_config.exe_mode == "npugraph_ex"
                 and model_inputs["forward_metadata"].is_warm_up):
             warmup_decode(self, model_inputs)
@@ -3243,7 +3244,7 @@ class DeepseekV41ForCausalLM(DeepseekV41PreTrainedModel):
             from .modules.attn_prologue import AttnPrologueBackend
         if use_epilogue:
             from .modules.attn_epilogue import AttnEpilogueBackend
-        role = "draft" if self.is_mtp else "target"
+        role = "draft" if self.is_dspark else "target"
 
         for layer in self.model.layers:
             attention = layer.attn

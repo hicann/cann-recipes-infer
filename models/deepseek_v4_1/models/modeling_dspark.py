@@ -685,7 +685,7 @@ class DeepseekV41DSparkModel(DeepseekV41Model):
 
     def prefill_update_cache(self, main_hidden: torch.Tensor, attn_metadata: dict, **kwargs):
         main_x = self.layers[0].project_main_hidden(main_hidden)
-        cos_sin = self.generate_cos_sin(attn_metadata, main_x, is_mtp=True)
+        cos_sin = self.generate_cos_sin(attn_metadata, main_x, is_dspark=True)
         self.update_main_cache(main_x, cos_sin["win"], attn_metadata["dspark_prefill_slot_mapping"])
 
 
@@ -781,7 +781,7 @@ class DeepseekV41DSparkProposalModel(DeepseekV41ForCausalLM):
             )
 
     def __init__(self, config: DeepseekV41Config, infer_config: InferenceConfig, **kwargs):
-        super().__init__(config, infer_config, comm_manager=kwargs.get("comm_manager"), is_mtp=True)
+        super().__init__(config, infer_config, comm_manager=kwargs.get("comm_manager"), is_dspark=True)
         self.dspark_block_size = config.dspark_block_size
         self.dspark_target_layer_ids = config.dspark_target_layer_ids
         self.dspark_noise_token_id = config.dspark_noise_token_id
@@ -794,7 +794,7 @@ class DeepseekV41DSparkProposalModel(DeepseekV41ForCausalLM):
         dspark_kwargs = {
             **kwargs,
             "global_rank": self.global_rank,
-            "is_mtp": True,
+            "is_dspark": True,
             "comm_manager": self.comm_manager,
             "shared_expert_stream": self.attention_data.shared_expert_stream,
         }

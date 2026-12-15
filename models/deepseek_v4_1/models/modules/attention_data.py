@@ -106,7 +106,7 @@ def build_engram_hash_inputs(config, input_ids, is_prefill,
 
 
 class AttnMetaData(nn.Module):
-    def __init__(self, config, comm_manager, infer_config: InferenceConfig, is_mtp=False):
+    def __init__(self, config, comm_manager, infer_config: InferenceConfig, is_dspark=False):
         super().__init__()
         self.config = config
         self.infer_config = infer_config
@@ -121,8 +121,8 @@ class AttnMetaData(nn.Module):
         self.platform_version = self.infer_config.model_config.platform_version
 
         # The draft model consumes what prefill CP hands over, so it never splits segments itself.
-        self.cp_size = 1 if is_mtp else self.infer_config.parallel_config.cp_size
-        self.is_mtp = is_mtp
+        self.cp_size = 1 if is_dspark else self.infer_config.parallel_config.cp_size
+        self.is_dspark = is_dspark
         self.local_rank = int(os.getenv("LOCAL_RANK", "0"))
         self.rank_offset = int(os.getenv("RANK_OFFSET", "0"))
         self.global_rank = self.local_rank + self.rank_offset
@@ -533,7 +533,7 @@ class AttnMetaData(nn.Module):
             ]
 
         engram_prefix_ids, engram_shift_mask = None, None
-        if not self.is_mtp:
+        if not self.is_dspark:
             engram_prefix_ids, engram_shift_mask = build_engram_hash_inputs(
                 self.config, input_ids, is_prefill,
                 actual_seq_lengths_q, batch, padded_lens,
@@ -568,7 +568,7 @@ class AttnMetaData(nn.Module):
         else:
             start_pos = metadata_get("kv_len") - self.infer_config.model_config.next_n
 
-        if not self.is_mtp:
+        if not self.is_dspark:
             engram_metadata = {
                 "prefix_input_ids": engram_prefix_ids,
                 "shift_mask": engram_shift_mask,
@@ -621,7 +621,7 @@ class AttnMetaData(nn.Module):
             attn_metadata["win_sparse_indices"] = win_topk_ids.unsqueeze(1).int()
             attn_metadata["win_topk_length"] = (win_topk_ids >= 0).sum(dim=-1, dtype=torch.int32).unsqueeze(1)
         attn_metadata["max_seqlen_q"] = int(actual_seq_lengths_q.max().item())
-        if not self.is_mtp:
+        if not self.is_dspark:
             self.get_cmp_metadata(attn_metadata, is_prefill)
         attn_metadata["shared_expert_stream"] = self.shared_expert_stream
         attn_metadata["metadata_stream"] = self.metadata_stream
