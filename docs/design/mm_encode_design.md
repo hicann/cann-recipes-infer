@@ -156,7 +156,7 @@ Offline 设置 `data_config.dataset: default_multimodal` 后，读取数据目�
 }
 ```
 
-样例文件中的相对图片路径按 JSON 所在目录转换为绝对 `file://` URI。图片读取和其他 URI 支持由模型 Processor 决定。接入后验证纯文本、含图及混合请求的顺序、最终长度和生成结果，并覆盖声明支持的并行与 Online 场景；检查项见 [新模型合入 Checklist](../common/new_model_checklist.md)。
+样例文件中的相对图片路径按 JSON 所在目录转换为绝对 `file://` URI。图片读取和其他 URI 支持由模型 Processor 决定。接入后验证纯文本、含图及混合请求的顺序、最终长度和生成结果，并覆盖声明支持的并行与 Online 场景；检查项见 [新模型合入 Checklist](../../contributing/new_model_checklist.md)。
 
 ## 5. 预热与性能统计
 

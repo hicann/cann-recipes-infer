@@ -214,10 +214,13 @@ bash infer.sh
 
 ```
 ├── .agents                                     # Agent skills 与 subagent 源码
+├── contributing                                # 代码规范文档
+│   ├── coding-conventions.md                   # 全仓开发与代码检视规范
+│   └── new_model_checklist.md                  # 基于框架的新模型合入清单
 ├── docs                                        # 文档目录
 │   ├── agent                                   # Agent 相关设计文档
 │   ├── cann                                    # CANN 平台相关文档
-│   ├── common                                  # 公共文档（推理配置指南、新模型清单等）
+│   ├── common                                  # 公共文档（推理配置指南、mtp 模型指南等）
 │   ├── design                                  # 设计文档（executor、KV Cache、多流并行等）
 │   ├── integration                             # 外部框架集成模型文档目录
 │   │   ├── ling-3.0-flash                      # BaiLing-V3 集成模型文档

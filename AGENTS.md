@@ -149,5 +149,5 @@ bash executor/scripts/test_all_case.sh
 ## 注意事项
 
 - **LICENSE**：新增模型请确保 LICENSE 合规，建议 Apache 2.0 或 MIT
-- **代码规范**：提交前执行 `pre-commit run --all-files`
+- **代码规范**：遵守 [coding-conventions](contributing/coding-conventions.md)；提交前执行 `pre-commit run --all-files`
 - **OOM 定位**：通过 model-infer-runtime-debug 区分权重、KVCache、激活与临时 buffer 占用，再按目标负载选择调整方案

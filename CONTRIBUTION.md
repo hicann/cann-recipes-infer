@@ -24,6 +24,9 @@ pip install pre-commit
 pre-commit install
 ```
 
+更多需要注意的代码规范请参考 [coding-conventions](contributing/coding-conventions.md)。
+
+
 ## 新增样例要求
 
 感谢您参与样例建设，为cann-recipes注入更多价值！为了让您的贡献过程更顺畅、方案能更好地契合社区需求，以下是详细的操作指引，供您参考：
@@ -37,7 +40,7 @@ pre-commit install
 
 ### 提交PR，完善交付内容
 当方案共识达成后，您可以提交对应的PR，并记得关联到之前的RFC。提交PR时需注意：
-- 在正式提交PR前，新增模型样例请逐项对照[新模型合入 Checklist](docs/common/new_model_checklist.md)进行验证和检查，确保上库时新增模型满足Checklist中的所有要求。
+- 在正式提交PR前，新增模型样例请逐项对照[新模型合入 Checklist](contributing/new_model_checklist.md)进行验证和检查，确保上库时新增模型满足Checklist中的所有要求。
 - 为确保样例质量和可复用性，PR中辛苦您至少包含以下内容：
     - 样例代码：请确保代码风格符合社区基本要求，且能通过流水线的code check，让后续开发者更容易理解和使用；
     - 优化文档：麻烦您详细说明样例在功能适配、性能优化过程中的重点内容，比如“为什么要做这个优化点”、“用了什么方法实现”、“优化后带来了哪些具体收益（如性能提升X%）”；
@@ -59,7 +62,7 @@ pre-commit install
 
 ```
 ├── integration/                                # 开发者贡献样例目录
-|  ├── custom/                                  
+|  ├── custom/
 |  |   ├── sample1                                  # 您的样例名（如qwen3-moe）
 |  |   |   ├── doc                                  # doc目录：存放优化文档、配图等
 |  |   |   ├── src                                  # src目录：存放样例代码

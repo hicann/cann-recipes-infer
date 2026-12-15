@@ -121,6 +121,8 @@ InferenceConfig
 - `NONE`：离线（默认）
 - `PREFILL` / `DECODE`：在线 PD 分离的两种角色（见 §5）
 
+【常规要求】配置参数分为两类，框架需要感知的参数和框架不需要感知的参数，前者在上述各个 `dataclass` 中定义，后者放在 `ModelConfig.custom_params` 中透传给 model 中使用。请在需要添加配置字段时评估是否确实与框架相关、是否可以只让 model 感知等。详细定义参考 [InferenceConfig 说明](../common/inference_config_guide.md)。
+
 ### 3.2 CommManager
 
 通信组管理器，负责维护 HCCL / Gloo 通信域的创建、复用和查询。当前职责分为三类：
@@ -191,6 +193,8 @@ flowchart LR
 - `warm_up()`：执行 dummy prefill + decode 触发算子预热；启用 MM Encode 且模型提供合法预热输入时，先执行 Encode 并将结果交给 Prefill。图模式仍在 dummy prefill 后、dummy decode 前调用 `ModelWorker.compile_model`
 
 > 日志：`executor/utils/logging_config.py` 中 `setup_logging()` 是统一入口，环境变量 `CANN_RECIPES_LOG_LEVEL`（默认 `INFO`）控制级别。
+
+【常规要求】ExecutionEngine 定位为上层流程层，代码需要简洁、直观、流程清晰，请遵循[【常规要求 2.2】【常规要求 2.5】](../../contributing/coding-conventions.md)，例如 forward_batch 函数流程为：数据准备->主模型调用->采样->小模型调用->输出处理，这个编排流程需要像伪代码一样简洁清晰。
 
 ### 3.5 Scheduler
 
