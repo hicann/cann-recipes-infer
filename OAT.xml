@@ -22,6 +22,9 @@
                 <policyitem type="license" name="Apache-2.0" path=".*" rule="may"
                     group="defaultGroup" filefilter="defaultPolicyFilter"
                     desc="Repository source files use the Apache License 2.0"/>
+                <policyitem type="license" name="MIT" path=".*" rule="may"
+                    group="defaultGroup" filefilter="defaultPolicyFilter"
+                    desc="Allow MIT licensed source files"/>
                 <policyitem type="copyright" name="Huawei Technologies Co., Ltd." path=".*" rule="may"
                     group="defaultGroup" filefilter="copyrightPolicyFilter"
                     desc="Huawei-authored source files use the repository copyright header"/>
