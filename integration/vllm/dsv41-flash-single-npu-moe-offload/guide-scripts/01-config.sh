@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# SPDX-License-Identifier: Apache-2.0
 # Generate dsv41.env. The later steps read only this file.
 # --root and --model are required; the other options default to the container's preset paths.
 set -euo pipefail
@@ -14,10 +15,10 @@ CANN=/usr/local/Ascend/cann-9.2.0-beta.2   # CANN root directory, holds set_env.
 DS41_SITE=/usr/local/Ascend/ds41_site      # ds41 operator package: cann_ops_transformer / cannbotdsl / cannbot_arena_net_ops
 PREBUILT=/usr/local/Ascend/dsv41_prebuilt  # custom_transformer operator package
 KT_SITE=                                   # kt-kernel install prefix; empty means <ROOT>/kt_site
-KT_SHA=105359b4bf70073af9fab992ad29920666acccc9  # ktransformers baseline commit the 10 patches apply to
+KT_SHA=105359b4bf70073af9fab992ad29920666acccc9  # ktransformers baseline commit the 11 patches apply to
 CARD=0     # NPU logical index
 PORT=8100  # HTTP port the service listens on
-# directory holding the 10 patches; defaults to ../ktransformers-patches
+# directory holding the 11 patches; defaults to ../ktransformers-patches
 KT_PATCH_DIR=$(cd "$S/../ktransformers-patches" 2>/dev/null && pwd || echo "$S/../ktransformers-patches")
 
 usage() {
@@ -79,7 +80,7 @@ done
 KT_PATCH_DIR=$(cd "$KT_PATCH_DIR" && pwd)
 NP=0
 for p in "$KT_PATCH_DIR"/0*.patch; do [ -e "$p" ] || continue; NP=$((NP+1)); done
-[ "$NP" = 10 ] || { echo "[$N] FAIL $KT_PATCH_DIR 下 patch 数 $NP，期望 10"; exit 1; }
+[ "$NP" = 11 ] || { echo "[$N] FAIL expected 11 patches in $KT_PATCH_DIR, found $NP"; exit 1; }
 mkdir -p "$ROOT"
 
 cat > "$S/dsv41.env" <<EOE
@@ -95,11 +96,11 @@ export DSV41_ASCEND_BRANCH=codex/dsv41-token-id-benchmark-20261119  # vllm-ascen
 export DSV41_ASCEND_SHA=3609547566ef4aa753b105b5a071244777a1bdca  # includes single-card DSpark and SSD Engram
 export DSV41_KT_REPO=https://github.com/kvcache-ai/ktransformers.git  # ktransformers upstream repository
 export DSV41_KT_SHA=$KT_SHA                   # ktransformers baseline commit
-export DSV41_KT_TREE_HASH=393d8d5d99afef42449e4e804467c668d71a40c4  # expected git write-tree after the 10 patches
-export DSV41_KT_DIFFSTAT="16 files changed, 2080 insertions(+), 161 deletions(-)"  # expected last line of diff --stat after the patches
+export DSV41_KT_TREE_HASH=165adaab7bb9d01bcf22ce967cc226dabbf59bd3  # expected git write-tree after the 11 patches
+export DSV41_KT_DIFFSTAT="17 files changed, 2101 insertions(+), 173 deletions(-)"  # expected last line of diff --stat after the patches
 export DSV41_KT_SUBMODULE_LLAMA=a94e6ff8774b7c9f950d9545baf0ce35e8d1ed2f  # expected llama.cpp submodule gitlink
 export DSV41_KT_SUBMODULE_PYBIND=bb05e0810b87e74709d9f4c4545f1f57a1b386f5  # expected pybind11 submodule gitlink
-export DSV41_KT_PATCH_DIR=$KT_PATCH_DIR       # directory holding the 10 patches
+export DSV41_KT_PATCH_DIR=$KT_PATCH_DIR       # directory holding the 11 patches
 export DSV41_KT_WHEEL_DIR=$ROOT/kt_wheel      # output directory for the kt-kernel wheel
 export MODEL=$MODEL                           # weight directory
 export CANN=$CANN                             # CANN root directory

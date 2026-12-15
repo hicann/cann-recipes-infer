@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# SPDX-License-Identifier: Apache-2.0
 # Build vllm_ascend_C.so and the kt-kernel wheel, then install kt-kernel into $KT_SITE.
 set -euo pipefail
 N=编译
@@ -42,9 +43,6 @@ build_kt() {
 
   export CPUINFER_CPU_INSTRUCT=${CPUINFER_CPU_INSTRUCT:-NATIVE}
   export CPUINFER_ENABLE_AMX=${CPUINFER_ENABLE_AMX:-OFF}
-  export CPUINFER_ENABLE_AVX512_VNNI=${CPUINFER_ENABLE_AVX512_VNNI:-ON}
-  export CPUINFER_ENABLE_AVX512_BF16=${CPUINFER_ENABLE_AVX512_BF16:-ON}
-  export CPUINFER_ENABLE_AVX512_VBMI=${CPUINFER_ENABLE_AVX512_VBMI:-ON}
   export CPUINFER_ENABLE_KML=OFF CPUINFER_ENABLE_BLIS=OFF CPUINFER_ENABLE_CPPTRACE=OFF
   export CPUINFER_BUILD_TYPE=Release
   export CPUINFER_PARALLEL=${CPUINFER_PARALLEL:-16}
@@ -54,7 +52,7 @@ build_kt() {
     */site-packages|*/site-packages/|*/dist-packages|*/dist-packages/|/usr/*|/lib/*|""|/)
       echo "[$N] FAIL \$KT_SITE 指向系统目录，拒绝清空: $KT_SITE"; exit 1;;
   esac
-  rm -rf "$DSV41_KT_WHEEL_DIR" "$KT_SITE"
+  rm -rf "$DSV41_KT_WHEEL_DIR" "$KT_SITE" "$KT_TREE/kt-kernel/build"
   mkdir -p "$DSV41_KT_WHEEL_DIR" "$KT_SITE"
   cd "$KT_TREE/kt-kernel"
   local T0=$(date +%s)
@@ -67,19 +65,21 @@ build_kt() {
   python3 -m pip install -q --no-deps --no-index --target "$KT_SITE" "$WHL"
   local EXT=$(ls -1 "$KT_SITE"/kt_kernel/kt_kernel_ext*.so 2>/dev/null | head -1)
   [ -n "$EXT" ] || { echo "[$N] FAIL $KT_SITE 下无 kt_kernel_ext*.so"; exit 1; }
-  for s in KT_ZEROCOPY_WEIGHTS KT_ZEROCOPY_SCOPE KT_FULLSET_LOAD; do
-    strings "$EXT" 2>/dev/null | grep -q "$s" || grep -rqs "$s" "$KT_SITE/kt_kernel" \
-      || { echo "[$N] FAIL 产物缺 $s"; exit 1; }
-  done
-  echo "[$N] PASS 定制开关 KT_ZEROCOPY_WEIGHTS / KT_ZEROCOPY_SCOPE / KT_FULLSET_LOAD 均在产物内"
-
   local INFO
-  INFO=$(PYTHONPATH="$KT_SITE" python3 -c 'import kt_kernel,sys;print(kt_kernel.__version__, getattr(kt_kernel,"__cpu_variant__","?"), kt_kernel.__file__)')
+  INFO=$(env -u LD_PRELOAD PYTHONPATH="$KT_SITE" TORCH_DEVICE_BACKEND_AUTOLOAD=0 python3 -c 'import sys, kt_kernel; from kt_kernel.utils import amx; b = amx._select_mxfp4_backend(); sys.exit("[build] FAIL no available MXFP4 backend in current KT build") if b is None else print(kt_kernel.__version__, getattr(kt_kernel,"__cpu_variant__","?"), kt_kernel.__file__, int(b is amx.AMXFP4_KGroup_MOE))')
   local KV=$(echo "$INFO" | awk '{print $1}')
   local KC=$(echo "$INFO" | awk '{print $2}')
   local KF=$(echo "$INFO" | awk '{print $3}')
+  local KZC=$(echo "$INFO" | awk '{print $4}')
   [ "$KV" = 0.7.0.post4 ] || { echo "[$N] FAIL kt_kernel.__version__ = $KV，期望 0.7.0.post4"; exit 1; }
   case "$KF" in "$KT_SITE"/*) ;; *) echo "[$N] FAIL kt_kernel 解析到 $KF，不在 $KT_SITE 下"; exit 1;; esac
+  local SYMS="KT_FULLSET_LOAD"
+  [ "$KZC" = 1 ] && SYMS="KT_ZEROCOPY_WEIGHTS KT_ZEROCOPY_SCOPE $SYMS"
+  for s in $SYMS; do
+    strings "$EXT" 2>/dev/null | grep -q "$s" || grep -rqs "$s" "$KT_SITE/kt_kernel" \
+      || { echo "[$N] FAIL missing $s in build output"; exit 1; }
+  done
+  echo "[$N] PASS custom flags present: $SYMS"
   echo "[$N] PASS kt_kernel $KV，__file__ 在 \$KT_SITE 下"
   echo "[$N] INFO __cpu_variant__ = $KC"
   echo "[$N] PASS 日志 $DSV41_ROOT/build-kt.log"

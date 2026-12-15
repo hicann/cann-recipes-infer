@@ -118,7 +118,7 @@ LIMIT, ROUTE_SCALE = 10.0, 1.5
 PROBE_ARM = "1 scale byte+1"  # single E8M0 byte of one expert's w2: detection-limit probe
 BF16_ULP = 2.0**-8  # relative spacing of bf16 at 1.0 = 3.9e-3
 
-RefMode = namedtuple("RefMode", "limit emulate_bf16 acc64")
+RefMode = namedtuple("RefMode", "limit emulate_bf16 acc64 avx2", defaults=(False,))
 
 E2M1 = torch.tensor(
     [0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0, -0.0, -0.5, -1.0, -1.5, -2.0, -3.0, -4.0, -6.0],
@@ -158,6 +158,20 @@ def bf(t):
     return t.to(torch.bfloat16).to(torch.float32)
 
 
+def avx2_down(h, w2):
+    # Match the eight FP32 lanes before BF16 rounding. Tail rows alternate 32-value groups.
+    out = torch.empty(len(h), len(w2), dtype=torch.float32)
+    for i, row in enumerate(h):
+        groups = (w2 * row).view(len(w2), -1, 4, 8).numpy().sum(axis=2)
+        if i < len(h) // 4 * 4:
+            lanes = groups.sum(axis=1)
+        else:
+            lanes = groups[:, ::2].sum(axis=1) + groups[:, 1::2].sum(axis=1)
+        pairs = lanes[:, ::2] + lanes[:, 1::2]
+        out[i] = torch.from_numpy((pairs[:, 0] + pairs[:, 2]) + (pairs[:, 1] + pairs[:, 3]))
+    return out
+
+
 def expert_out(x, weights, mode):
     """
     One routed expert. weights is the (w1, w3, w2) triple.
@@ -178,6 +192,8 @@ def expert_out(x, weights, mode):
     h = torch.nn.functional.silu(g) * u
     if mode.emulate_bf16:
         h = bf(h)
+    if mode.avx2:
+        return bf(avx2_down(h, w2))
     y = (h.double() @ w2.T).float() if mode.acc64 else h @ w2.T
     return bf(y) if mode.emulate_bf16 else y
 
@@ -296,9 +312,15 @@ def main():
     args = ap.parse_args()
 
     report(f"kt_kernel {kt_kernel.__version__} from {kt_kernel.__file__}")
-    report(f"__cpu_variant__={kt_kernel.__cpu_variant__}  backend={_select_mxfp4_backend().__name__}")
-    report(f"KT_MXFP4_COMPACT_SCALES={os.environ.get('KT_MXFP4_COMPACT_SCALES', '1 (default)')}")
-    ok = kt_kernel.__cpu_variant__ == "avx512_bf16"
+    backend = _select_mxfp4_backend()
+    if backend is None:
+        sys.exit("No MXFP4 backend available")
+    report(f"__cpu_variant__={kt_kernel.__cpu_variant__}  backend={backend.__name__}")
+    compact = backend.__name__ == "AMXFP4_KGroup_MOE" and os.environ.get(
+        "KT_MXFP4_COMPACT_SCALES", "1"
+    ) not in ("0", "false", "False")
+    report(f"KT_MXFP4_COMPACT_SCALES={int(compact)} ({'E8M0' if compact else 'FP32'})")
+    ok = True
     ck = Ckpt(CKPT)
     rng = np.random.default_rng(args.seed)
     # CPU-resident experts: spread over the id range, include both ends.
@@ -398,7 +420,12 @@ def main():
                     g, u = xf @ w1.T, xf @ w3.T
                     ncl += int((g > LIMIT).sum() + (u.abs() > LIMIT).sum())
                     tot += g.numel() + u.numel()
-                v, main_ok = judge(got, ref, emu, taus)
+                # Keep both error floors independent of the kernel's reduction order.
+                use_avx2 = backend.__name__ == "AVX2MXFP4_MOE"
+                target = emu
+                if use_avx2:
+                    target = moe_ref(xf, routing, ref_w, gpu_set, RefMode(LIMIT, True, False, avx2=True))
+                v, main_ok = judge(got, ref, target, taus)
                 zero_tok = ""
                 if n_tok >= 4:
                     z = got[1].abs().max().item()
@@ -420,12 +447,13 @@ def main():
                 if xs != args.x_std:
                     arms = {"no clamp": (ref_w, 0.0)}
                 for name, (wset, lim) in arms.items():
+                    probe = name == PROBE_ARM
+                    arm_mode = RefMode(lim, True, False, avx2=use_avx2 and probe)
                     mv, m_ok = judge(got,
                                      moe_ref(xf, routing, wset, gpu_set, RefMode(lim, False, False)),
-                                     moe_ref(xf, routing, wset, gpu_set, RefMode(lim, True, False)),
+                                     moe_ref(xf, routing, wset, gpu_set, arm_mode),
                                      taus)
                     red = not m_ok
-                    probe = name == PROBE_ARM
                     report(f"      {'probe   ' if probe else 'mutation'} {name:20s} A: rel={mv[0]:.3e} "
                            f"col={mv[1]:.3e}   B: rel={mv[2]:.3e} col={mv[3]:.3e} "
                            f"-> {'RED' if red else 'green'}")

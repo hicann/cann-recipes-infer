@@ -1,10 +1,13 @@
 #!/usr/bin/env bash
+# SPDX-License-Identifier: Apache-2.0
 # Fetch the three source trees: vllm and vllm-ascend at their pinned SHAs, ktransformers at the
-# upstream baseline plus the 10 patches. Then lay down custom_transformer and write two metadata files.
+# upstream baseline plus the 11 patches. Then lay down custom_transformer and write two metadata files.
 set -euo pipefail
 N=取码
 : "${DSV41_ROOT:?先 source dsv41.env}"
-unset http_proxy https_proxy all_proxy HTTP_PROXY HTTPS_PROXY ALL_PROXY || true
+if [ "${DSV41_FETCH_USE_PROXY:-0}" != 1 ]; then
+  unset http_proxy https_proxy all_proxy HTTP_PROXY HTTPS_PROXY ALL_PROXY || true
+fi
 # Abort an attempt after GIT_HTTP_LOW_SPEED_TIME seconds below GIT_HTTP_LOW_SPEED_LIMIT B/s.
 export GIT_HTTP_LOW_SPEED_LIMIT=${GIT_HTTP_LOW_SPEED_LIMIT:-1000}
 export GIT_HTTP_LOW_SPEED_TIME=${GIT_HTTP_LOW_SPEED_TIME:-60}
@@ -84,7 +87,14 @@ echo "[$N] PASS vllm-ascend $DSV41_ASCEND_SHA"
 fetch_pinned "$KT_TREE"     "$DSV41_KT_REPO"     "$DSV41_KT_SHA"
 echo "[$N] PASS ktransformers $DSV41_KT_SHA"
 
-retry_net "取 kt 子模块" git -C "$KT_TREE" submodule update -q --init --depth 1 third_party/llama.cpp third_party/pybind11 || exit 1
+kt_submodules=(third_party/llama.cpp third_party/pybind11)
+submodule_status=$(git -C "$KT_TREE" submodule status -- "${kt_submodules[@]}")
+if grep -q '^[+U-]' <<< "$submodule_status" ||
+   [ ! -f "$KT_TREE/third_party/llama.cpp/CMakeLists.txt" ] ||
+   [ ! -f "$KT_TREE/third_party/pybind11/CMakeLists.txt" ]; then
+  echo "[$N] INFO fetching kt submodules llama.cpp / pybind11"
+  retry_net "fetch kt submodules" git -C "$KT_TREE" submodule update -q --init --force --depth 1 "${kt_submodules[@]}" || exit 1
+fi
 SL=$(git -C "$KT_TREE" rev-parse HEAD:third_party/llama.cpp)
 SP=$(git -C "$KT_TREE" rev-parse HEAD:third_party/pybind11)
 [ "$SL" = "$DSV41_KT_SUBMODULE_LLAMA"  ] || { echo "[$N] FAIL llama.cpp $SL，期望 $DSV41_KT_SUBMODULE_LLAMA"; exit 1; }
@@ -101,7 +111,7 @@ for p in "$DSV41_KT_PATCH_DIR"/0*.patch; do
   git -C "$KT_TREE" apply "$p"
   APPLIED=$((APPLIED+1))
 done
-[ "$APPLIED" = 10 ] || { echo "[$N] FAIL 已应用 $APPLIED 个，期望 10"; exit 1; }
+[ "$APPLIED" = 11 ] || { echo "[$N] FAIL applied $APPLIED patches, expected 11"; exit 1; }
 echo "[$N] PASS patch 已应用 $APPLIED 个"
 
 git -C "$KT_TREE" add -A -- ':!third_party'

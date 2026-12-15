@@ -1,0 +1,120 @@
+diff --git a/kt-kernel/operators/avx2/mxfp4-moe.hpp b/kt-kernel/operators/avx2/mxfp4-moe.hpp
+index 5dbee47..a893802 100644
+--- a/kt-kernel/operators/avx2/mxfp4-moe.hpp
++++ b/kt-kernel/operators/avx2/mxfp4-moe.hpp
+@@ -777,7 +777,7 @@ class AVX2_MXFP4_MOE_TP : public AVX2_MOE_BASE<T, AVX2_MXFP4_MOE_TP<T>> {
+           nth_gate * config_.expert_num, nullptr,
+           [this, nth_gate, physical_to_logical_map](int task_id) {
+             uint64_t expert_idx = task_id / nth_gate;
+-            if (config_.should_skip_expert(expert_idx)) return;
++            if (config_.lacks_cpu_weights(expert_idx)) return;
+             uint64_t lid = expert_map(physical_to_logical_map, expert_idx);
+             int ith = task_id % nth_gate;
+             size_t weight_offset = ((size_t)lid * config_.intermediate_size * config_.hidden_size) / 2;
+@@ -791,7 +791,7 @@ class AVX2_MXFP4_MOE_TP : public AVX2_MOE_BASE<T, AVX2_MXFP4_MOE_TP<T>> {
+           nth_down * config_.expert_num, nullptr,
+           [this, nth_down, physical_to_logical_map](int task_id) {
+             uint64_t expert_idx = task_id / nth_down;
+-            if (config_.should_skip_expert(expert_idx)) return;
++            if (config_.lacks_cpu_weights(expert_idx)) return;
+             uint64_t lid = expert_map(physical_to_logical_map, expert_idx);
+             int ith = task_id % nth_down;
+             size_t weight_offset = ((size_t)lid * config_.hidden_size * config_.intermediate_size) / 2;
+@@ -803,7 +803,7 @@ class AVX2_MXFP4_MOE_TP : public AVX2_MOE_BASE<T, AVX2_MXFP4_MOE_TP<T>> {
+           config_.expert_num, nullptr,
+           [this, physical_to_logical_map, group_size](int task_id) {
+             uint64_t expert_idx = task_id;
+-            if (config_.should_skip_expert(expert_idx)) return;
++            if (config_.lacks_cpu_weights(expert_idx)) return;
+             uint64_t lid = expert_map(physical_to_logical_map, expert_idx);
+             size_t scale_elem_count = ((size_t)config_.hidden_size * config_.intermediate_size) / group_size;
+             convert_or_copy(gate_bb_[expert_idx]->d, (ggml_bf16_t*)config_.gate_scale + lid * scale_elem_count,
+@@ -826,7 +826,8 @@ class AVX2_MXFP4_MOE_TP : public AVX2_MOE_BASE<T, AVX2_MXFP4_MOE_TP<T>> {
+                                const std::vector<uintptr_t>& w13_scale_ptrs,
+                                const std::vector<uintptr_t>& w2_weight_ptrs,
+                                const std::vector<uintptr_t>& w2_scale_ptrs) const {
+-    if (expert_id < 0 || expert_id >= config_.expert_num || gate_bb_[expert_id] == nullptr ||
++    if (expert_id < 0 || expert_id >= config_.expert_num || config_.lacks_cpu_weights(expert_id) ||
++        gate_bb_[expert_id] == nullptr ||
+         up_bb_[expert_id] == nullptr || down_bb_[expert_id] == nullptr)
+       throw std::runtime_error("MXFP4 AVX2 write_weights_to_buffer: invalid expert");
+ 
+@@ -998,7 +999,7 @@ class TP_MOE<AVX2_MXFP4_MOE_TP<K>> : public TP_MOE<AVX2_MOE_BASE<K, AVX2_MXFP4_M
+             tpc.expert_num, nullptr,
+             [&, i, per_tp_interm, full_interm, gate_buf, up_buf, down_buf, gate_up_wt_per_expert,
+              down_wt_per_expert](int eid) {
+-              if (tpc.should_skip_expert(eid)) return;
++              if (tpc.lacks_cpu_weights(eid)) return;
+               uint64_t lid = expert_map(physical_to_logical_map, eid);
+ 
+               // H1 & H2: Validate source pointers and lid bounds
+diff --git a/kt-kernel/python/utils/amx.py b/kt-kernel/python/utils/amx.py
+index 41e25be..31a0a8f 100644
+--- a/kt-kernel/python/utils/amx.py
++++ b/kt-kernel/python/utils/amx.py
+@@ -892,6 +892,24 @@ class NativeMoEWrapper(BaseMoEWrapper):
+     def load_weights(self, physical_to_logical_map_cpu: torch.Tensor):
+         import time
+ 
++        mxfp4_backend = _select_mxfp4_backend() if self.method == "MXFP4" else None
++        if self.method == "MXFP4" and mxfp4_backend is None:
++            raise RuntimeError(
++                "No MXFP4 backend available after runtime selection. "
++                "Compile with AVX512_BF16 (AMXFP4_KGroup_MOE) or AVX2 (AVX2MXFP4_MOE)."
++            )
++        mxfp4_is_amx = mxfp4_backend is not None and mxfp4_backend is AMXFP4_KGroup_MOE
++        if self.method == "MXFP4" and not mxfp4_is_amx:
++            if _zero_copy_weights_requested():
++                raise RuntimeError(
++                    f"{mxfp4_backend.__name__} does not support KT_ZEROCOPY_WEIGHTS; set zerocopy_w13=false"
++                )
++            compact = os.environ.get("KT_MXFP4_COMPACT_SCALES")
++            if compact is not None and compact not in ("0", "false", "False"):
++                raise RuntimeError(
++                    f"{mxfp4_backend.__name__} uses FP32 scales; unset KT_MXFP4_COMPACT_SCALES or set it to 0"
++                )
++
+         if NativeMoEWrapper._native_loader_instance is None:
+             t_recreate_start = time.time()
+             NativeMoEWrapper._native_loader_instance = NativeMoEWrapper._create_loader(self.method, self.weight_path)
+@@ -1068,7 +1086,7 @@ class NativeMoEWrapper(BaseMoEWrapper):
+         # Opt out with KT_MXFP4_COMPACT_SCALES=0 if a checkpoint ever ships a
+         # scale that is not a positive power of two (the loader throws then).
+         # Origin: dsv4-a5 single-card offload (CPU-side optimisation pass).
+-        moe_config.compact_mxfp4_scales = self.method == "MXFP4" and os.environ.get(
++        moe_config.compact_mxfp4_scales = mxfp4_is_amx and os.environ.get(
+             "KT_MXFP4_COMPACT_SCALES", "1"
+         ) not in ("0", "false", "False")
+ 
+@@ -1105,20 +1123,7 @@ class NativeMoEWrapper(BaseMoEWrapper):
+             moe_config.quant_config.bits = 4
+             moe_config.quant_config.group_size = group_size
+             moe_config.quant_config.zero_point = False
+-            backend_cls = _select_mxfp4_backend()
+-            if backend_cls is None:
+-                raise RuntimeError(
+-                    "No MXFP4 backend available after runtime selection. "
+-                    "Compile with AVX512_BF16 (AMXFP4_KGroup_MOE) or AVX2 (AVX2MXFP4_MOE)."
+-                )
+-            if _fullset_load_requested() and self.num_gpu_experts > 0 and backend_cls is not AMXFP4_KGroup_MOE:
+-                # AVX2MXFP4_MOE's load path skips masked experts by
+-                # should_skip_expert() (operators/avx2/mxfp4-moe.hpp), so their
+-                # BufferB would stay unfilled. Origin: dsv41 stream-prefill F2-3.
+-                raise RuntimeError(
+-                    f"KT_FULLSET_LOAD=1 needs AMXFP4_KGroup_MOE, runtime selected {backend_cls.__name__}"
+-                )
+-            self.moe = backend_cls(moe_config)
++            self.moe = mxfp4_backend(moe_config)
+         elif self.method == "NVFP4":
+             # NVFP4: same E2M1 nibble packing as MXFP4, but a per-16 block scale
+             # in E4M3 times a per-tensor global scale. The loader has already
+@@ -1274,6 +1279,9 @@ class NativeMoEWrapper(BaseMoEWrapper):
+                 "write_weight_scale_to_buffer_task is not available for this backend implementation."
+             )
+ 
++        if self.lacks_cpu_weights(expert_id):
++            raise RuntimeError(f"layer {self.layer_idx}: expert {expert_id} has no loaded CPU weights")
++
+         self.cpu_infer.submit(
+             self.moe.write_weight_scale_to_buffer_task(
+                 gpu_tp_count,
