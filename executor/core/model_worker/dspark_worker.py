@@ -181,10 +181,22 @@ class DSparkWorker(BaseSpeculativeWorker):
                     f"fused_dspark/tp{parallel.attn_tp_size}_dp{parallel.attn_dp_size}_ep{parallel.moe_ep_size}_"
                     f"cp{parallel.cp_size}_rank{parallel.global_rank}_b{self.fused_model.batch_size}_n{self.next_n}_"
                     f"markovtp{self.infer_config.speculative_config.markov_lmhead_tp_size}"
+                    f"{'_afsplit' if self.fused_model.enable_markov_head_autofuse else ''}"
                     f"_temp{self.infer_config.data_config.temperature}_draft{self.draft_temperature}"
                     f"_conf{self.confidence_threshold}"
                 ),
             )
+            if self.fused_model.enable_markov_head_autofuse:
+                self.dspark_model_worker.compile_model(
+                    decode_q_len=self.next_n,
+                    interface_name="forward_spec_decode_graph",
+                    compiled_attr="compiled_forward_spec_decode",
+                    cache_namespace=(
+                        f"fused_dspark_proposal/tp{parallel.attn_tp_size}_dp{parallel.attn_dp_size}_"
+                        f"ep{parallel.moe_ep_size}_cp{parallel.cp_size}_rank{parallel.global_rank}_"
+                        f"b{self.fused_model.batch_size}_q{self.next_n}_afsplit"
+                    ),
+                )
         self.fused_decode(batch, model_inputs, main_worker, eos_token_ids)
 
     def _prepare_fused_inputs(self, batch: Batch, model_inputs: Dict, eos_token_ids):
@@ -249,8 +261,7 @@ class DSparkWorker(BaseSpeculativeWorker):
         """Execute the combined target/verification/proposal entry, then commit request state."""
         model_inputs = main_worker.prepare_model_inputs(model_inputs, is_prefill=False)
         inputs = self._prepare_fused_inputs(batch, model_inputs, eos_token_ids)
-        model_call = getattr(self.fused_model, "compiled_forward", self.fused_model.fused_forward)
-        output, infer_time = main_worker.execute_model_call(model_call, *inputs)
+        output, infer_time = main_worker.execute_model_call(self.fused_model.decode, *inputs)
         actual_batch = batch.draft_info.spec_tokens.shape[0]
         if actual_batch < self.fused_model.batch_size:
             output = {name: tensor[:actual_batch] for name, tensor in output.items()}
@@ -312,7 +323,10 @@ class DSparkWorker(BaseSpeculativeWorker):
                 decode_q_len=self.next_n,
                 interface_name="forward_spec_decode_graph",
                 compiled_attr="compiled_forward_spec_decode",
-                cache_namespace=f"{type(self.model).__name__}/proposal_q{self.next_n}",
+                cache_namespace=(
+                    f"{type(self.model).__name__}/proposal_q{self.next_n}"
+                    f"{'_afsplit' if getattr(self.model, 'enable_dspark_markov_head_autofuse', False) else ''}"
+                ),
             )
         batch_size = logits.shape[0]
         # Match the regular verification path: every logit position predicts the

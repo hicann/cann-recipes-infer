@@ -38,12 +38,13 @@ class DeepseekV41FusedDSparkDecode(nn.Module):
             draft_temperature = torch.tensor([draft_temperature], dtype=torch.float32, device=device)
         register_buffer("draft_temperature", draft_temperature)
         self.confidence_threshold = config.speculative_config.confidence_threshold
+        self.enable_markov_head_autofuse = bool(
+            getattr(draft_model, "enable_dspark_markov_head_autofuse", False)
+        )
         self._rejection_sampler = rejection_sampler
         register_buffer("_fallback_tokens", torch.zeros((batch_size, next_n + 1), dtype=torch.long, device=device))
         register_buffer("context_offsets", torch.arange(next_n + 1, device=device).view(1, -1))
         register_buffer("request_rows", torch.arange(batch_size, device=device).view(-1, 1))
-        # All draft queries attend to the same prefix and entire draft block (build_sliding_topk_ids).
-        # Short prefixes end in -1 padding. Once the window fills, only the absolute positions change.
         window = draft_model.window_size
         starts = torch.arange(window + 1, dtype=torch.int32, device="cpu").unsqueeze(1)
         positions = starts + torch.arange(1, self.next_n + 1, dtype=torch.int32, device="cpu")
@@ -57,21 +58,21 @@ class DeepseekV41FusedDSparkDecode(nn.Module):
         register_buffer("noise_token", torch.tensor(draft_model.dspark_noise_token_id, dtype=torch.long, device=device))
 
     def fused_forward(self, main_inputs, verify_inputs, sampling_params, draft_inputs, active_requests):
-        """Feed the accepted target prefix directly into the next DSpark proposal."""
+        """Run target decode and, when AutoFuse is disabled, verify and propose."""
         logits, hidden = self.main_model.main_decode(**main_inputs)
-        verify_logits = logits[:self.batch_size, :self.next_n + 1]
-        verification = self._rejection_sampler.sample(
-            batch=None, target_probs=Sampler.logits_to_probs(verify_logits, sampling_params),
-            fallback_tokens=self._fallback_tokens, **verify_inputs,
-        )
-        if self.draft_temperature is not None:
-            sampling_params = {
-                **sampling_params, "temperature": self.draft_temperature,
-                "all_greedy": self.fixed_draft_greedy, "all_random": not self.fixed_draft_greedy,
+        if self.enable_markov_head_autofuse:
+            return {
+                "target_logits": logits,
+                "auxiliary_hidden_states": hidden["auxiliary_hidden_states"],
             }
-        proposal = self._propose(
-            main_inputs["position_ids"], hidden["auxiliary_hidden_states"], verification, active_requests,
-            draft_inputs, sampling_params,
+        verification = self._verify(logits, verify_inputs, sampling_params)
+        proposal = self.draft_model.forward_spec_decode_graph(
+            **self._build_draft_backbone_inputs(
+                main_inputs["position_ids"], hidden["auxiliary_hidden_states"], verification,
+                active_requests, draft_inputs,
+            ),
+            sampling_params=self._draft_sampling_params(sampling_params),
+            sample_noise=draft_inputs["sample_noise"],
         )
         return {
             "next_tokens": verification.output_tokens,
@@ -85,7 +86,93 @@ class DeepseekV41FusedDSparkDecode(nn.Module):
             "target_logits": logits,
         }
 
-    def _propose(self, positions, hidden_states, verification, active_requests, inputs, sampling_params):
+    def decode(self, main_inputs, verify_inputs, sampling_params, draft_inputs, active_requests):
+        """Decode through the target and draft stages."""
+        compiled_forward = getattr(self, "compiled_forward", None)
+        model_call = self.fused_forward if compiled_forward is None else compiled_forward
+        output = model_call(main_inputs, verify_inputs, sampling_params, draft_inputs, active_requests)
+        if not self.enable_markov_head_autofuse:
+            return output
+        verification, backbone_inputs = self.verify_and_build_draft_inputs(
+            output["target_logits"], output["auxiliary_hidden_states"], main_inputs["position_ids"],
+            verify_inputs, sampling_params, draft_inputs, active_requests,
+        )
+        draft_call = self.draft_model.compiled_forward_spec_decode
+        if draft_call is None:
+            draft_call = self.draft_model.forward_spec_decode_graph
+        logits, confidence_states, seed_input_ids = draft_call(**backbone_inputs)
+        next_proposal_lens, spec_tokens, draft_probs = self.forward_proposal_head_autofused(
+            logits, confidence_states, seed_input_ids,
+            self._draft_sampling_params(sampling_params), draft_inputs["sample_noise"],
+        )
+        return {
+            "next_tokens": verification.output_tokens,
+            "accepted_num": verification.accepted_num,
+            "verified_proposal_lens": verification.proposal_lens,
+            "spec_tokens": spec_tokens,
+            "draft_probs": draft_probs,
+            "next_proposal_lens": next_proposal_lens,
+            "target_logits": output["target_logits"],
+        }
+
+    @torch.compile(options={"npu_backend": "ascendc", "triton.cudagraphs": False})
+    def verify_and_build_draft_inputs(
+        self,
+        target_logits: torch.Tensor,
+        auxiliary_hidden_states: torch.Tensor,
+        positions: torch.Tensor,
+        verify_inputs,
+        sampling_params,
+        draft_inputs,
+        active_requests: torch.Tensor,
+    ):
+        """Verify the proposal and prepare draft backbone inputs."""
+        verification = self._verify(target_logits, verify_inputs, sampling_params)
+        backbone_inputs = self._build_draft_backbone_inputs(
+            positions, auxiliary_hidden_states, verification, active_requests, draft_inputs,
+        )
+        return verification, backbone_inputs
+
+    @torch.compile(options={"npu_backend": "ascendc", "triton.cudagraphs": True})
+    def forward_proposal_head_autofused(
+        self,
+        logits: torch.Tensor,
+        confidence_states: torch.Tensor,
+        seed_input_ids: torch.Tensor,
+        sampling_params,
+        sample_noise,
+    ):
+        """Fuse proposal sampling and confidence evaluation."""
+        spec_tokens, confidence, draft_probs = self.draft_model.run_proposal_head(
+            logits,
+            confidence_states,
+            seed_input_ids,
+            sampling_params=sampling_params,
+            sample_noise=sample_noise,
+        )
+        next_proposal_lens = confident_prefix_lengths(
+            confidence, self.next_n, self.confidence_threshold,
+        )
+        return next_proposal_lens, spec_tokens, draft_probs
+
+    def _verify(self, target_logits, verify_inputs, sampling_params):
+        """Verify the previous proposal using request-local noise drawn outside."""
+        verify_logits = target_logits[:self.batch_size, :self.next_n + 1]
+        return self._rejection_sampler.sample(
+            batch=None, target_probs=Sampler.logits_to_probs(verify_logits, sampling_params),
+            fallback_tokens=self._fallback_tokens, **verify_inputs,
+        )
+
+    def _draft_sampling_params(self, sampling_params):
+        """Apply the fixed draft temperature when the config selects one."""
+        if self.draft_temperature is None:
+            return sampling_params
+        return {
+            **sampling_params, "temperature": self.draft_temperature,
+            "all_greedy": self.fixed_draft_greedy, "all_random": not self.fixed_draft_greedy,
+        }
+
+    def _build_draft_backbone_inputs(self, positions, hidden_states, verification, active_requests, inputs):
         """Gather each request's seed and mark the context rows committed to its cache."""
         context_len = self.next_n + 1
         accepted_num = verification.accepted_num.reshape(-1, 1)
@@ -99,11 +186,13 @@ class DeepseekV41FusedDSparkDecode(nn.Module):
 
         attn_metadata = dict(inputs["attn_metadata"])
         self._prepare_draft_metadata(attn_metadata, main_positions, valid_context, last_context_pos, active_requests)
-        return self.draft_model.forward_spec_decode_graph(
-            torch.where(self.seed_column_mask, seed_tokens, self.noise_token), main_hidden,
-            main_next_tokens=seed_tokens, attn_metadata=attn_metadata, sampling_params=sampling_params,
-            sample_noise=inputs["sample_noise"], cur_topk_list=inputs["cur_topk_list"],
-        )
+        return {
+            "input_ids": torch.where(self.seed_column_mask, seed_tokens, self.noise_token),
+            "main_hidden": main_hidden,
+            "main_next_tokens": seed_tokens,
+            "attn_metadata": attn_metadata,
+            "cur_topk_list": inputs["cur_topk_list"],
+        }
 
     def _prepare_draft_metadata(self, attn_metadata, main_positions, valid_context,
                                 last_context_pos, active_requests):

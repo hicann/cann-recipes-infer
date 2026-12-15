@@ -31,6 +31,8 @@ model_config:
     enable_engram_offload: True
     engram_tp_size: 8
     enable_ced_prefill_tail: True  # CED prefill tail: only replay the last window tokens after the boundary layer
+    # Enable the DSpark Markov head AutoFuse optimization when needed.
+    enable_dspark_markov_head_autofuse: False
 
 speculative_config:  # Speculative decoding
   enable_drafter_fused_decode: True

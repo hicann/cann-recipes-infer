@@ -96,6 +96,8 @@ class ExecutionEngine:
         self.global_rank = self.infer_config.parallel_config.global_rank
         self.world_size = self.infer_config.parallel_config.world_size
         self.enable_fused_decode = speculative_config.enable_drafter_fused_decode
+        self.enable_af_step_mark = infer_config.model_config.custom_params.get(
+            "enable_dspark_markov_head_autofuse", False)
         self._init_device()
 
         # AFD configuration
@@ -948,6 +950,9 @@ class ExecutionEngine:
             )
             if visual_embeddings is not None:
                 model_inputs["visual_embeddings"] = visual_embeddings
+
+        if not batch.is_prefill and self.enable_af_step_mark:
+            torch.compiler.npugraph_mark_step_begin()
 
         if self.enable_fused_decode and not batch.is_prefill:
             next_tokens, logits, logprobs, elapsed = self.draft_worker.fused_decode(

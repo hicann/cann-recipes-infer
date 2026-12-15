@@ -790,6 +790,8 @@ class DeepseekV41DSparkProposalModel(DeepseekV41ForCausalLM):
         self.ignore_share_weight = True
 
         self.compiled_forward_spec_decode = None
+        self.enable_dspark_markov_head_autofuse = infer_config.model_config.custom_params.get(
+            "enable_dspark_markov_head_autofuse", False)
 
         dspark_kwargs = {
             **kwargs,
@@ -846,6 +848,8 @@ class DeepseekV41DSparkProposalModel(DeepseekV41ForCausalLM):
         )
 
     def forward_spec_decode_graph(self, input_ids: torch.LongTensor, main_hidden: torch.Tensor, **kwargs):
+        if self.enable_dspark_markov_head_autofuse:
+            return self._forward_spec_decode_backbone(input_ids, main_hidden, kwargs)
         return self._forward_spec_decode_impl(input_ids, main_hidden, kwargs)
 
     def create_fused_dspark_decode(self, main_model, **kwargs):
@@ -1145,9 +1149,25 @@ class DeepseekV41DSparkProposalModel(DeepseekV41ForCausalLM):
         main_hidden: torch.Tensor,
         kwargs: Dict,
     ):
+        logits, confidence_states, seed_input_ids = self._forward_spec_decode_backbone(
+            input_ids, main_hidden, kwargs)
+        spec_tokens, confidence, draft_probs = self.run_proposal_head(
+            logits,
+            confidence_states,
+            seed_input_ids,
+            sampling_params=kwargs.get("sampling_params"),
+            sample_noise=kwargs.get("sample_noise"),
+        )
+        return {"spec_tokens": spec_tokens, "confidence": confidence, "draft_probs": draft_probs}
+
+    def _forward_spec_decode_backbone(
+        self,
+        input_ids: torch.LongTensor,
+        main_hidden: torch.Tensor,
+        kwargs: Dict,
+    ):
+        """Run the draft body up to the lm head, excluding the proposal head."""
         attn_metadata = kwargs.get("attn_metadata")
-        sample_noise = kwargs.get("sample_noise")
-        sampling_params = kwargs.get("sampling_params")
 
         self.generate_dspark_kernel_metadata(attn_metadata)
         hidden_states, confidence_states = self.model(
@@ -1163,7 +1183,6 @@ class DeepseekV41DSparkProposalModel(DeepseekV41ForCausalLM):
             is_prefill=False,
             attn_metadata=attn_metadata,
         ).float()
-        last_block = self.model.layers[-1]
         batch_size = input_ids.shape[0]
         draft_len = logits.shape[1]
         confidence_states = confidence_states.view(batch_size, draft_len, -1)
@@ -1173,13 +1192,42 @@ class DeepseekV41DSparkProposalModel(DeepseekV41ForCausalLM):
             if main_next_tokens is not None
             else (input_ids[:, 0] if input_ids.dim() > 1 else input_ids)
         )
+        return logits, confidence_states, seed_input_ids
+
+    def run_proposal_head(
+        self,
+        logits: torch.Tensor,
+        confidence_states: torch.Tensor,
+        seed_input_ids: torch.Tensor,
+        *,
+        sampling_params: Dict[str, torch.Tensor | bool],
+        sample_noise: Optional[torch.Tensor],
+    ):
+        last_block = self.model.layers[-1]
         output_ids, confidence, draft_probs = last_block.forward_proposal_head(
             logits,
             confidence_states,
             seed_input_ids,
             DSparkSamplingContext(params=sampling_params, noise=sample_noise),
         )
-        return {"spec_tokens": output_ids[:, 1:], "confidence": confidence, "draft_probs": draft_probs}
+        return output_ids[:, 1:], confidence, draft_probs
+
+    @torch.compile(options={"npu_backend": "ascendc", "triton.cudagraphs": True})
+    def forward_proposal_head_autofused(
+        self,
+        logits: torch.Tensor,
+        confidence_states: torch.Tensor,
+        seed_input_ids: torch.Tensor,
+        sampling_params: Dict[str, torch.Tensor | bool],
+        sample_noise: Optional[torch.Tensor],
+    ):
+        return self.run_proposal_head(
+            logits,
+            confidence_states,
+            seed_input_ids,
+            sampling_params=sampling_params,
+            sample_noise=sample_noise,
+        )
 
     def generate_dspark_kernel_metadata(self, attn_metadata: Dict) -> None:
         """Generate the window-only fused-attention metadata once per proposal."""
@@ -1381,12 +1429,27 @@ class DeepseekV41DSparkProposalModel(DeepseekV41ForCausalLM):
     def propose(self, model_inputs):
         """Run worker-prepared proposal inputs through eager or compiled execution."""
         is_prefill = model_inputs.get("is_prefill", False)
-        if not is_prefill and self.compiled_forward_spec_decode is not None:
+        compiled = self.compiled_forward_spec_decode
+        if not is_prefill and compiled is not None:
             is_warm_up = getattr(get_forward_metadata(), "is_warm_up", False)
             self.warmup_proposal_runtime(model_inputs["input_ids"].numel(), warmup_epilogue=is_warm_up)
-            # Per-request sampling modes can change after warmup; keep their compiler guards active.
-            return self.compiled_forward_spec_decode(**model_inputs)
-        return self.forward_spec(**model_inputs)
+        if is_prefill:
+            return self.forward_spec(**model_inputs)
+        if not self.enable_dspark_markov_head_autofuse:
+            return compiled(**model_inputs) if compiled is not None else self.forward_spec(**model_inputs)
+        backbone_inputs = {
+            name: value
+            for name, value in model_inputs.items()
+            if name not in ("sampling_params", "sample_noise")
+        }
+        backbone = compiled if compiled is not None else self.forward_spec_decode_graph
+        logits, confidence_states, seed_input_ids = backbone(**backbone_inputs)
+        spec_tokens, confidence, draft_probs = self.forward_proposal_head_autofused(
+            logits, confidence_states, seed_input_ids,
+            sampling_params=model_inputs.get("sampling_params"),
+            sample_noise=model_inputs.get("sample_noise"),
+        )
+        return {"spec_tokens": spec_tokens, "confidence": confidence, "draft_probs": draft_probs}
 
 
 def adapt_safetensors_field_dspark(params_dict: Dict):

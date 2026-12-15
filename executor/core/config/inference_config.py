@@ -622,6 +622,13 @@ class InferenceConfig:
         else:
             self.speculative_config.validate()
         self.model_config.next_n = self.speculative_config.num_speculative_tokens
+        if self.model_config.custom_params.get("enable_dspark_markov_head_autofuse", False):
+            model = self.model_config
+            if model.model_name != "deepseek_v4_1" or not self.speculative_config.uses_method("dspark"):
+                raise ValueError(
+                    "AutoFuse requires deepseek_v4_1 with speculative_config.method=dspark, "
+                    f"got {model.model_name}/{self.speculative_config.method}."
+                )
         if self.speculative_config.enable_drafter_fused_decode:
             model = self.model_config
             if model.model_name != "deepseek_v4_1" or not self.speculative_config.uses_method("dspark"):

@@ -168,6 +168,7 @@ scheduler_config:
 | `enable_engram_offload` | bool | `false` | 将 Engram Table offload 到 Host。单机多卡时需设置 `engram_tp_size == world_size`；多机时 `engram_tp_size` 至少为单机的 NPU 数。 |
 | `engram_tp_size` | int | `1` | Engram Table 的 TP 并行度，必须为正数、不大于 `world_size`，且能整除 `world_size`。 |
 | `unsafe_skip_npugraph_capture_validation` | bool | `false` | 跳过 `npugraph_ex` 抓图前的校验，仅支持 `exe_mode: npugraph_ex`。该选项可能隐藏抓图问题，仅用于明确了解风险的调试场景。 |
+| `enable_dspark_markov_head_autofuse` | bool | `false` | 开启 DSpark Markov head 的 AutoFuse 优化，支持 `eager`、`npugraph_ex` 和 `ge_graph`，要求 `speculative_config.method: dspark`。`ge_graph` 使用非 fused decode。开启时同时设置环境变量 `export TORCHINDUCTOR_ASCENDC_AUTOTUNE_TOPN=10` 与 `export AUTOFUSE_FLAGS="--autofuse_enhance_precision_blacklist=Div"`，具体参考 [torchair 手册](https://gitcode.com/Ascend/torchair/blob/master/experimental/_inductor_npu_ext/docs/manuals.md#torchinductor_ascendc_autotune_topn)。 |
 | `kernel_config` | dict | `{}` | 按算子类型选择 kernel 实现，具体取值见下表。 |
 
 `kernel_config` 支持的配置项如下：
