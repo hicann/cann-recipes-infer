@@ -941,6 +941,24 @@ class Attention(nn.Module):
         return x
 
 
+def has_delayed_previous_layer_hc_post(pre_mix) -> bool:
+    """if can use mega_mhc or bnn operator, the previous_layer will delay hc_post and return tuple data."""
+    return isinstance(pre_mix, tuple)
+
+
+def can_use_next_layer_fusion(next_layer, is_prefill, collect_layer_ids=(),
+                              ced_prefill_tail_boundary=None):
+    """Decide at the current layer exit whether the next layer can consume deferred Post."""
+    if next_layer is None or next_layer.engram is not None:
+        return False
+    if (next_layer.layer_idx in collect_layer_ids
+            or (is_prefill and next_layer.layer_idx == ced_prefill_tail_boundary)):
+        return False
+    return (next_layer.enable_mega_mhc
+            or (next_layer.enable_mega_attention_bnn and not is_prefill
+                and next_layer.is_bnn_reuse_layer))
+
+
 class DeepseekV41DecoderLayer(nn.Module):
     def __init__(
         self,
@@ -952,6 +970,7 @@ class DeepseekV41DecoderLayer(nn.Module):
         engram_layout: EngramLayout = None,
         is_dspark: bool = False,
         enable_mega_mhc: bool = False,
+        enable_mega_attention_bnn: bool = False,
         **kwargs,
     ):
         super().__init__()
@@ -1007,6 +1026,8 @@ class DeepseekV41DecoderLayer(nn.Module):
         self.ffn_norm = DeepseekV41RMSNorm(config.hidden_size, config.rms_norm_eps)
         self.norm_eps = config.rms_norm_eps
         self.enable_mega_mhc = enable_mega_mhc
+        self.enable_mega_attention_bnn = enable_mega_attention_bnn
+        self.mega_attention_bnn_weights = None
         self.cp_size = self.infer_config.parallel_config.cp_size
         self.global_rank = kwargs.get("global_rank")
 
@@ -1015,22 +1036,67 @@ class DeepseekV41DecoderLayer(nn.Module):
             self.engram = Engram(config, self.infer_config, layer_idx, engram_layout, f"{prefix}.engram",
                                  self.comm_manager)
 
-    def _prepare_attention_inputs(self, hidden_states, pre_mix):
-        """Prepare mHC/norm on the main stream before attention."""
-        if isinstance(pre_mix, tuple):
-            # Use the mega_mhc operator before attention, excluding Engram layers.
+    @property
+    def is_bnn_reuse_layer(self):
+        return (self.attn.compress_ratio > 0 and not self.attn.is_kv_source
+                and not self.attn.is_index_source)
+
+    def _prepare_native_attention_input(self, hidden_states, pre_mix):
+        residual = hidden_states
+        hidden_states, post, comb, attn_pre = OpKernel.hc_pre(
+            hidden_states, pre_mix, self.hc_attn_fn, self.hc_attn_scale,
+            self.hc_attn_base, self.hc_mult, self.hc_sinkhorn_iters,
+            self.norm_eps, self.hc_eps,
+        )
+        return self.attn_norm(hidden_states), residual, post, comb, attn_pre
+
+    def _forward_native_attention(
+        self, hidden_states, pre_mix, attn_metadata, is_prefill, kv_cache,
+        prepared_attention_inputs=None,
+    ):
+        if prepared_attention_inputs is not None:
+            hidden_states, residual, post, comb, attn_pre = prepared_attention_inputs
+        else:
+            hidden_states, residual, post, comb, attn_pre = self._prepare_native_attention_input(
+                hidden_states, pre_mix)
+        hidden_states = self.attn(x=hidden_states, attn_metadata=attn_metadata,
+                                  is_prefill=is_prefill, kv_cache=kv_cache)
+        hidden_states = OpKernel.hc_post(hidden_states, residual, post, comb, is_prefill=is_prefill)
+        residual = hidden_states
+        hidden_states, post, comb, ffn_pre = OpKernel.hc_pre(
+            hidden_states, attn_pre, self.hc_ffn_fn, self.hc_ffn_scale,
+            self.hc_ffn_base, self.hc_mult, self.hc_sinkhorn_iters,
+            self.norm_eps, self.hc_eps)
+        return self.ffn_norm(hidden_states), residual, post, comb, ffn_pre
+
+    def _forward_mega_mhc_attention(
+        self, hidden_states, pre_mix, attn_metadata, is_prefill, kv_cache,
+        prepared_attention_inputs=None,
+    ):
+        if prepared_attention_inputs is not None:
+            hidden_states, residual, post, comb, attn_pre = prepared_attention_inputs
+        elif has_delayed_previous_layer_hc_post(pre_mix):
             prev_residual, prev_post, prev_comb, prev_pre = pre_mix
             hidden_states, residual, post, comb, attn_pre = _mega_mhc_input(
-                self, hidden_states, prev_residual, prev_post, prev_comb, prev_pre, target="attn"
-            )
+                self, hidden_states, prev_residual, prev_post, prev_comb, prev_pre, target="attn")
+        else:
+            hidden_states, residual, post, comb, attn_pre = self._prepare_native_attention_input(
+                hidden_states, pre_mix)
+        hidden_states = self.attn(x=hidden_states, attn_metadata=attn_metadata,
+                                  is_prefill=is_prefill, kv_cache=kv_cache)
+        return _mega_mhc_input(self, hidden_states, residual, post, comb, attn_pre, target="ffn")
+
+    def _prepare_attention_inputs(self, hidden_states, pre_mix):
+        if has_delayed_previous_layer_hc_post(pre_mix):
+            prev_residual, prev_post, prev_comb, prev_pre = pre_mix
+            hidden_states, residual, post, comb, attn_pre = _mega_mhc_input(
+                self, hidden_states, prev_residual, prev_post, prev_comb, prev_pre, target="attn")
         else:
             residual = hidden_states
-            hidden_states, post, comb, attn_pre = OpKernel.hc_pre(hidden_states, pre_mix,
-                                                            self.hc_attn_fn, self.hc_attn_scale,
-                                                            self.hc_attn_base, self.hc_mult,
-                                                            self.hc_sinkhorn_iters,
-                                                            self.norm_eps, self.hc_eps)
-
+            hidden_states, post, comb, attn_pre = OpKernel.hc_pre(
+                hidden_states, pre_mix, self.hc_attn_fn, self.hc_attn_scale,
+                self.hc_attn_base, self.hc_mult, self.hc_sinkhorn_iters,
+                self.norm_eps, self.hc_eps)
             hidden_states = self.attn_norm(hidden_states)
         return hidden_states, residual, post, comb, attn_pre
 
@@ -1050,8 +1116,9 @@ class DeepseekV41DecoderLayer(nn.Module):
         engram_precomputed=None,
         engram_resource_events=None,
         prepared_attention_inputs=None,
-        next_layer_is_engram: bool = False,
-        is_last_layer: bool = True,
+        next_layer: Optional[nn.Module] = None,
+        collect_layer_ids: Iterable[int] = (),
+        ced_prefill_tail_boundary: Optional[int] = None,
         **kwargs,
     ) -> Tuple[torch.FloatTensor]:
         if self.engram is not None and (engram_hashes is not None or engram_precomputed is not None):
@@ -1060,32 +1127,20 @@ class DeepseekV41DecoderLayer(nn.Module):
                 hidden_states, engram_hashes, is_prefill=is_prefill,
                 engram_metadata=engram_metadata, image_mask=image_mask,
                 precomputed=engram_precomputed)
-        if prepared_attention_inputs is None:
-            prepared_attention_inputs = self._prepare_attention_inputs(hidden_states, pre_mix)
-        hidden_states, residual, post, comb, attn_pre = prepared_attention_inputs
-        hidden_states = self.attn(
-            x=hidden_states,
-            attn_metadata=attn_metadata,
-            is_prefill=is_prefill,
-            kv_cache=kv_cache,
-        )
-        if self.enable_mega_mhc:
-            # Use the mega_mhc operator after attention, including every layers.
-            hidden_states, residual, post, comb, ffn_pre = _mega_mhc_input(
-                self, hidden_states, residual, post, comb, attn_pre, target="ffn"
-            )
+        use_bnn = (self.enable_mega_attention_bnn and self.is_bnn_reuse_layer
+                   and not is_prefill and has_delayed_previous_layer_hc_post(pre_mix))
+        if use_bnn:
+            from .modules.mega_attention_bnn import _mega_attention_bnn_input
+            hidden_states, residual, post, comb, ffn_pre = _mega_attention_bnn_input(
+                self, hidden_states, pre_mix, attn_metadata, kv_cache, self.mega_attention_bnn_weights)
+        elif self.enable_mega_mhc:
+            hidden_states, residual, post, comb, ffn_pre = self._forward_mega_mhc_attention(
+                hidden_states, pre_mix, attn_metadata, is_prefill, kv_cache,
+                prepared_attention_inputs=prepared_attention_inputs)
         else:
-            hidden_states = OpKernel.hc_post(
-                hidden_states, residual, post, comb, is_prefill=is_prefill
-            )
-
-            residual = hidden_states
-            hidden_states, post, comb, ffn_pre = OpKernel.hc_pre(hidden_states, attn_pre, self.hc_ffn_fn,
-                                                        self.hc_ffn_scale, self.hc_ffn_base,
-                                                        self.hc_mult, self.hc_sinkhorn_iters,
-                                                        self.norm_eps, self.hc_eps)
-
-            hidden_states = self.ffn_norm(hidden_states)
+            hidden_states, residual, post, comb, ffn_pre = self._forward_native_attention(
+                hidden_states, pre_mix, attn_metadata, is_prefill, kv_cache,
+                prepared_attention_inputs=prepared_attention_inputs)
         hidden_states = self.ffn(hidden_states,
             is_prefill=is_prefill,
             cur_topk_list=cur_topk_list,
@@ -1096,12 +1151,35 @@ class DeepseekV41DecoderLayer(nn.Module):
             engram_resource_events=engram_resource_events,
             moe_events=attn_metadata.get("moe_events"),
         )
-        if self.enable_mega_mhc and not is_last_layer and not next_layer_is_engram:
+        if can_use_next_layer_fusion(
+                next_layer, is_prefill, collect_layer_ids, ced_prefill_tail_boundary):
             return hidden_states, (residual, post, comb, ffn_pre)
         hidden_states = OpKernel.hc_post(
-            hidden_states, residual, post, comb, is_prefill=is_prefill
-        )
+            hidden_states, residual, post, comb, is_prefill=is_prefill)
         return hidden_states, ffn_pre
+
+
+def get_mega_operator_config(infer_config):
+    """Select mutually exclusive mHC/BNN fusion from YAML before building layers."""
+    custom_params = infer_config.model_config.custom_params
+    kernels = custom_params.get("kernel_config", {})
+    enable_mega_mhc = kernels.get("mega_mhc") == "ascendc"
+    enable_mega_attention_bnn = kernels.get("mega_attention_bnn") == "ascendc"
+    if enable_mega_mhc and enable_mega_attention_bnn:
+        raise ValueError("Enabling mega_mhc and attention_bnn simultaneously is not supported")
+    if enable_mega_attention_bnn:
+        parallel = infer_config.parallel_config
+        if (custom_params.get("low_latency_tp", False) or parallel.attn_tp_size != 1
+                or parallel.o_proj_tp_size != 1
+                or parallel.world_size < 1 or parallel.attn_dp_size != parallel.world_size):
+            raise ValueError("mega_attention_bnn requires DP attention without low_latency_tp")
+        try:
+            import cannbot_bnn_t96.mega_attention_dsl_bnn  # noqa: F401
+        except ImportError:
+            logger.error("Failed to import cannbot_bnn_t96.mega_attention_dsl_bnn", exc_info=True)
+            raise
+    return enable_mega_mhc, enable_mega_attention_bnn
+
 
 
 @add_start_docstrings(
@@ -1127,8 +1205,7 @@ class DeepseekV41Model(DeepseekV41PreTrainedModel):
         super().__init__(config)
         self.config = config
         self.infer_config = infer_config
-        kernels = infer_config.model_config.custom_params.get("kernel_config", {})
-        self.enable_mega_mhc = kernels.get("mega_mhc") == "ascendc"
+        self.enable_mega_mhc, self.enable_mega_attention_bnn = get_mega_operator_config(infer_config)
         self.comm_manager = comm_manager
         self.mm_quant_mode = (
             config.quant_config.mm_quant_mode
@@ -1175,6 +1252,7 @@ class DeepseekV41Model(DeepseekV41PreTrainedModel):
                     prefix=f"layers.{layer_idx}",
                     engram_layout=self.engram_layout,
                     enable_mega_mhc=self.enable_mega_mhc,
+                    enable_mega_attention_bnn=self.enable_mega_attention_bnn,
                     **kwargs)
                 for layer_idx in range(config.num_hidden_layers)
             ]
@@ -1690,7 +1768,7 @@ class DeepseekV41Model(DeepseekV41PreTrainedModel):
                            residual, is_prefill, cur_topk_list, input_ids, image_mask,
                            prefill_moe_global_chunks,
                            engram_hashes, pending_engram, exe_mode,
-                           engram_side_pending=None, next_layer_is_engram=False, is_last_layer=True,
+                           engram_side_pending=None, next_layer=None,
                            prepared_attention_inputs=None):
         """Invoke one decoder layer with appropriate engram arguments."""
         layer_idx = decoder_layer.layer_idx
@@ -1714,8 +1792,9 @@ class DeepseekV41Model(DeepseekV41PreTrainedModel):
             pre_mix,
             attn_metadata=attn_metadata,
             past_residual=residual,
-            next_layer_is_engram=next_layer_is_engram,
-            is_last_layer=is_last_layer,
+            next_layer=next_layer,
+            collect_layer_ids=self.collect_layer_ids,
+            ced_prefill_tail_boundary=self.ced_boundary + 1 if self.enable_ced_prefill_tail else None,
             is_prefill=is_prefill,
             cur_topk_list=cur_topk_list,
             input_ids=input_ids,
@@ -1906,6 +1985,7 @@ class DeepseekV41Model(DeepseekV41PreTrainedModel):
         else:
             cos_sin = self.generate_cos_sin(attn_metadata, hidden_states)
             attn_metadata.update({'cos_sin': cos_sin})
+        attn_metadata["mega_attention_bnn_inputs"] = {}
         if not is_prefill and getattr(self, "decode_backend_warmups", None):
             attn_metadata["prologue_rope"] = {}
             prepare_decode_metadata(self, attn_metadata)
@@ -1954,7 +2034,7 @@ class DeepseekV41Model(DeepseekV41PreTrainedModel):
             needs_full_residual = (layer_idx in self.collect_layer_ids or
                                    (is_prefill and self.enable_ced_prefill_tail
                                     and layer_idx == self.ced_boundary + 1))
-            if needs_full_residual and isinstance(pre_mix, tuple):
+            if needs_full_residual and has_delayed_previous_layer_hc_post(pre_mix):
                 prev_residual, prev_post, prev_comb, prev_pre = pre_mix
                 hidden_states = OpKernel.hc_post(
                     hidden_states, prev_residual, prev_post, prev_comb, is_prefill=is_prefill
@@ -1980,18 +2060,14 @@ class DeepseekV41Model(DeepseekV41PreTrainedModel):
                         late_fetch_finish, is_prefill, exe_mode)
                     late_fetch_finish = None
             self._wait_engram_ready(decoder_layer, pending_engram, exe_mode)
-            is_last_layer = layer_idx == len(self.layers) - 1
-            next_layer_is_engram = (
-                not is_last_layer and self.layers[layer_idx + 1].engram is not None
-            )
+            next_layer = self.layers[layer_idx + 1] if layer_idx + 1 < len(self.layers) else None
             hidden_states, pre_mix = self._run_decoder_layer(
                 decoder_layer, hidden_states, pre_mix, attn_metadata, residual,
                 is_prefill, cur_topk_list, input_ids, image_mask,
                 prefill_moe_global_chunks,
                 engram_hashes, pending_engram, exe_mode,
                 engram_side_pending=side_pending,
-                next_layer_is_engram=next_layer_is_engram, is_last_layer=is_last_layer,
-                prepared_attention_inputs=prepared_attention_inputs)
+                next_layer=next_layer, prepared_attention_inputs=prepared_attention_inputs)
             prepared_attention_inputs = None
             pending_engram.pop(layer_idx, None)
         self.shared_idx = None
@@ -2534,6 +2610,15 @@ class DeepseekV41ForCausalLM(DeepseekV41PreTrainedModel):
         elif not self.is_dspark:
             self._initialize_mega_modules()
 
+        # Prepare fixed layouts only for layers eligible for BNN decode fusion.
+        if not self.is_dspark and self.model.enable_mega_attention_bnn:
+            from .modules.mega_attention_bnn import prepare_mega_attention_bnn_weights
+
+            for layer in self.model.layers:
+                if (layer.enable_mega_attention_bnn and layer.is_bnn_reuse_layer
+                        and can_use_next_layer_fusion(layer, False, self.model.collect_layer_ids)):
+                    layer.mega_attention_bnn_weights = prepare_mega_attention_bnn_weights(layer)
+
     @staticmethod
     def _repeat_batch(tensor, repeat_num):
         if repeat_num == 1:
@@ -2966,6 +3051,24 @@ class DeepseekV41ForCausalLM(DeepseekV41PreTrainedModel):
                 and self.infer_config.model_config.exe_mode == "npugraph_ex"
                 and model_inputs["forward_metadata"].is_warm_up):
             warmup_decode(self, model_inputs)
+        if (not is_prefill and not attn_metadata["is_prefill"] and not self.is_dspark
+                and self.model.enable_mega_attention_bnn and model_inputs["forward_metadata"].is_warm_up):
+            from .modules.mega_attention_bnn import warmup_mega_attention_bnn
+
+            positions = attn_metadata["position_ids"]
+            tokens = positions.numel()
+            x = torch.full(
+                (tokens, self.config.hidden_size), 0.01,
+                dtype=torch.bfloat16, device=positions.device)
+            warmup_metadata = dict(attn_metadata)
+            warmup_metadata["cos_sin"] = self.model.generate_cos_sin(warmup_metadata, x)
+            for layer in self.model.layers:
+                if not (layer.enable_mega_attention_bnn and layer.is_bnn_reuse_layer
+                        and can_use_next_layer_fusion(layer, False, self.model.collect_layer_ids)):
+                    continue
+                cache = self.model.kv_cache_by_layer.get(layer.layer_idx)
+                warmup_mega_attention_bnn(
+                    layer, self.model.layers[layer.layer_idx - 1], x, warmup_metadata, cache)
         return model_inputs
 
     def forward(
