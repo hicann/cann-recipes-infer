@@ -19,8 +19,8 @@ source "${ASCEND_HOME_PATH}/opp/vendors/customize/bin/set_env.bash"
 # cann_ops_transformer causal_conv1d kernels (KDA short conv)
 source "${ASCEND_HOME_PATH}/opp/vendors/custom_transformer/bin/set_env.bash"
 
-# flash_kda / fused_recurrent_kda are a python DSL under recipes_ops/cannbot_dsl, so the
-# repo root has to be importable (kimi_k3 does the same).
+# To install the CANNBot-DSL Native KDA operators (flash_kda and fused_recurrent_kda),
+# follow step 4(3) in the environment setup section of models/glm_5_3/README.md.
 CURRENT_PATH=$(cd "$(dirname "${BASH_SOURCE[0]}")" &>/dev/null && pwd)
 RECIPES_PATH=$(dirname "$(dirname "$CURRENT_PATH")")
 export PYTHONPATH=$PYTHONPATH:$RECIPES_PATH

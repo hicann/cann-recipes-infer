@@ -313,7 +313,6 @@ bash infer.sh
 │   ├── ascendc                                 # AscendC operators (HC, Indexer, MoE, etc.)
 │   ├── pypto                                   # PyPTO operators (Lightning Indexer, etc.)
 │   └── ...
-├── recipes_ops                                 # Operator implementations for KDA and other models (cannbot_dsl)
 ├── scripts                                     # Repository utilities (agent client initialization, etc.)
 ├── tests                                       # Core inference and online service tests (scheduling, KV transfer, etc.)
 │   ├── core                                    # Core tests (sequence packing, continuous batching, PD request fields)

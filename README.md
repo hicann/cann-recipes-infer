@@ -308,7 +308,6 @@ bash infer.sh
 │   ├── ascendc                                 # AscendC 算子（HC、Indexer、MoE 等）
 │   ├── pypto                                   # PyPTO 算子（Lightning Indexer 等）
 │   └── ...
-├── recipes_ops                                 # KDA 等模型的算子实现（cannbot_dsl）
 ├── scripts                                     # 仓库工具脚本（Agent 客户端初始化等）
 ├── tests                                       # 核心推理模块与在线服务测试（调度、KV 传输等）
 │   ├── core                                    # 核心模块测试（序列打包、连续批处理、PD 请求字段）
