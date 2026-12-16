@@ -613,9 +613,11 @@ class MoE(nn.Module):
                 shared_expert_events = moe_events.get("shared_expert", self.npu_events)
                 wait_event(self.enable_multi_streams, shared_expert_events, 1, self.exe_mode)
 
+        if self.platform_version != PlatformVersion.ASCEND_950:
+            topk_weight = topk_weight.to(expert_output.dtype)
         output = torch_npu.npu_moe_finalize_routing(
             expert_output, skip1=hidden_states_share, skip2=None, bias=None,
-            scales=topk_weight.to(expert_output.dtype),
+            scales=topk_weight,
             expanded_src_to_dst_row=row_idx,
             export_for_source_row=None, drop_pad_mode=2)
         dist.all_reduce(output, group=self.comm_manager.get_group("moe_tp_group"))
