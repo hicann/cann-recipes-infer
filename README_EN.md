@@ -94,6 +94,7 @@ The repository contains two types of examples:
 | 👋 Try Ascend for the first time | [CANNLab platform](#quick-start) → get started in your browser | 10 min |
 | 🏗️ Deploy in your own environment | [Examples](#examples) → find your model | 30 min |
 | 🚀 Learn optimization techniques | [Model performance tuning guides](./docs/models/) | As needed |
+| 🧩 Explore features | [Atomic feature reference](./docs/common/atomic_features_en.md) → parallelism, quantization, caching, and inference optimization | As needed |
 | ✨ Contribute code | [Contribution guide](CONTRIBUTION.md) | 15 min |
 
 ### Why cann-recipes-infer

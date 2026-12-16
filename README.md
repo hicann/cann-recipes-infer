@@ -92,6 +92,7 @@ cann-recipes-infer 仓库旨在针对 LLM 与多模态模型推理业务中的�
 | 👋 初次接触昇腾 | [一站式平台](#快速开始) → 浏览器即可体验 | 10 min |
 | 🏗️ 自有环境部署 | [样例列表](#样例列表) → 按模型名查找 | 30 min |
 | 🚀 掌握优化方案 | [各模型目录下的性能调优文档](./docs/models/) | 按需 |
+| 🧩 按特性查找实践 | [原子特性文档导航](./docs/common/atomic_features.md) → 并行、量化、缓存及推理优化 | 按需 |
 | ✨ 贡献代码 | [贡献指南](CONTRIBUTION.md) | 15 min |
 
 ### 为什么使用 cann-recipes-infer
