@@ -28,6 +28,7 @@ from module.linear import LinearBase, LinearMethodBase, UnquantizedLinearMethod
 from module.quantization.utils.quant_utils import is_layer_skipped, reshape_mx_scale, swiglu_group_quant
 from module.fuse_moe_gmm import FusedMoEGMM, FusedMoeWeightScaleSupported
 from module.utils import set_weight_attrs
+from executor.utils.stream_utils import record_event
 
 
 ACTIVATION_SCHEMES = ["static", "dynamic"]
@@ -198,6 +199,10 @@ class MxFp8LinearMethod(LinearMethodBase):
 
 
 class MxFp8MoEGMMMethod(QuantizeMethodBase):
+    # apply() fires layer.gmm1_hook right after the gate/up GMM; consumed only
+    # by the SuperKernel-gated low-latency TP MoE interleave in module/moe.py.
+    supports_gmm1_hook = True
+
     def __init__(self, quant_config: MxFp8Config):
         super().__init__()
         self.quant_config = quant_config
@@ -277,6 +282,9 @@ class MxFp8MoEGMMMethod(QuantizeMethodBase):
             tuning_config=[0]
         )[0]
 
+        record_event(layer.gmm1_events is not None, layer.gmm1_events, 0)
+        if getattr(layer, "gmm1_hook", None) is not None:
+            layer.gmm1_hook(mm1_mm3)
         swiglu_limit = getattr(layer, "swiglu_limit", None)
         if swiglu_limit is None:
             swiglu_limit = kwargs.get("swiglu_limit", None)

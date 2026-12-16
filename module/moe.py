@@ -124,6 +124,9 @@ class MoE(nn.Module):
             custom_params.get("enable_multi_streams", False)
             if enable_multi_streams is None else enable_multi_streams
         )
+        # GMM1-hook interleave scheduling is SuperKernel-only, validated on DeepSeek-V4.1.
+        self.sk_interleave_enabled = (bool(custom_params.get("enable_superkernel", False))
+                                      and model_config.model_name == "deepseek_v4_1")
         self.shared_expert_stream = shared_expert_stream
 
         self.enable_gegraph = self.exe_mode == "ge_graph"
@@ -373,7 +376,7 @@ class MoE(nn.Module):
         else:
             logits = self.gate(hidden_states.float())
         return gate_topk_fn(
-            self, logits.float(), input_ids, image_mask=image_mask, is_prefill=is_prefill
+            self, logits, input_ids, image_mask=image_mask, is_prefill=is_prefill
         )
 
     def _build_moe_tp_routing_args(self, topk_ids):
@@ -572,19 +575,43 @@ class MoE(nn.Module):
 
         gmm_args = self._build_moe_tp_gmm_args(expanded_x, tokens_per_expert, dynamic_scale, routing_quantizes_input)
         gmm1_events = moe_events.get("moe_gmm1", self.moe_gmm1_events)
-        if self.is_mxfp4_gmm and gmm1_events and gmm1_events[0] is not None:
+        # GMM1-hook interleave is SuperKernel-only; off keeps the original flow.
+        sk_interleave = (self.sk_interleave_enabled
+                         and getattr(self.experts.quant_method, "supports_gmm1_hook", False))
+        if (self.is_mxfp4_gmm or sk_interleave) and gmm1_events and gmm1_events[0] is not None:
             self.experts.gmm1_events = gmm1_events
         else:
             self.experts.gmm1_events = None
-        expert_output = self.moe_ffn(**gmm_args)
+        if (sk_interleave and self.experts.gmm1_events is not None
+                and enable_multistream and self.has_shared_experts):
+            # The quant method's apply() fires gmm1_hook right after the gate/up
+            # GMM, dispatching the shared-expert down projection on the side
+            # stream between the two routed GMMs.
+            def _shared_down_hook(mm1_mm3):
+                nonlocal hidden_states_share
+                hidden_states_share = self._get_shared_expert_down_proj(
+                    intermediate_hidden_states, mm1_mm3, pertoken_scale, moe_events,
+                    wait_for_gmm1=True, wait_for_output=False)
 
-        if enable_multistream and self.has_shared_experts:
-            hidden_states_share = self._get_shared_expert_down_proj(intermediate_hidden_states, expert_output,
-                                                                    pertoken_scale, moe_events,
-                                                                    wait_for_gmm1=self.experts.gmm1_events is not None)
-        elif hidden_states_share is not None:
+            self.experts.gmm1_hook = _shared_down_hook
+            try:
+                expert_output = self.moe_ffn(**gmm_args)
+            finally:
+                # self.experts is persistent across forwards (prefill/decode);
+                # never leave the hook attached on an exception/early return.
+                self.experts.gmm1_hook = None
             shared_expert_events = moe_events.get("shared_expert", self.npu_events)
             wait_event(self.enable_multi_streams, shared_expert_events, 1, self.exe_mode)
+        else:
+            expert_output = self.moe_ffn(**gmm_args)
+
+            if enable_multistream and self.has_shared_experts:
+                hidden_states_share = self._get_shared_expert_down_proj(
+                    intermediate_hidden_states, expert_output, pertoken_scale, moe_events,
+                    wait_for_gmm1=self.experts.gmm1_events is not None)
+            elif hidden_states_share is not None:
+                shared_expert_events = moe_events.get("shared_expert", self.npu_events)
+                wait_event(self.enable_multi_streams, shared_expert_events, 1, self.exe_mode)
 
         output = torch_npu.npu_moe_finalize_routing(
             expert_output, skip1=hidden_states_share, skip2=None, bias=None,

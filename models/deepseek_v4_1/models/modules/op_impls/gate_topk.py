@@ -42,7 +42,7 @@ def gate_topk_ascendc(module, logits, input_ids, image_mask=None, is_prefill=Fal
     bias_vl = getattr(module.gate, "bias_vl", None)
     use_vision_bias = image_mask is not None and bias_vl is not None
     topk_weight, topk_idx, _ = torch.ops.custom.npu_moe_gating_top_k(
-        logits.float(),
+        logits,
         k=module.top_k,
         bias=module.gate.e_score_correction_bias,
         additional_bias=bias_vl if use_vision_bias else None,

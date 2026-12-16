@@ -97,6 +97,21 @@ SEPARATE_MLA_INDICES = 1
 SEPARATE_MLA_DONE = 2
 
 
+def _super_kernel_scope_begin(name: Optional[str], enabled: bool) -> None:
+    """Mark the start of a SuperKernel fusion scope (no-op when disabled).
+
+    ``name=None`` marks an exclusion region kept out of SuperKernel fusion.
+    """
+    if enabled:
+        torch.npu.super_kernel_scope_begin(name)
+
+
+def _super_kernel_scope_end(name: Optional[str], enabled: bool) -> None:
+    """Mark the end of a SuperKernel fusion scope (no-op when disabled)."""
+    if enabled:
+        torch.npu.super_kernel_scope_end(name)
+
+
 class KVCache:
     """Per-layer view of the model-owned KV resources."""
     def __init__(self, layer_idx, source_layer=None):
@@ -193,6 +208,7 @@ class Attention(nn.Module):
         comm_manager: CommManager = None,
         layer_idx: Optional[int] = None,
         prefix: Optional[str] = "",
+        sk_attn_enabled: bool = False,
         **kwargs,
     ):
         super().__init__()
@@ -219,6 +235,7 @@ class Attention(nn.Module):
         self.platform_version = self.infer_config.model_config.platform_version
         self.layer_idx = layer_idx
         self.enable_multi_streams = self.infer_config.model_config.custom_params.get("enable_multi_streams", False)
+        self.enable_sk_attn = sk_attn_enabled
         self.compress_ratio = config.compress_ratios[layer_idx]
         self.attention_type = config.attention_types[layer_idx]
         self.global_rank = kwargs["global_rank"]
@@ -730,6 +747,8 @@ class Attention(nn.Module):
         indices = torch.empty((x.shape[0], self.config.index_topk), dtype=torch.int32, device=x.device)
         # The receiver reuses the KV event to mark its input/buffer readiness.
         record_event(True, separate_mla_events, SEPARATE_MLA_KV)
+        # Sequential None-scope pairs: the exclusion closes around the KV write so it stays fusable.
+        _super_kernel_scope_begin(None, self.enable_sk_attn)
         with npu_stream_switch(True, self.separate_mla_stream):
             wait_event(True, separate_mla_events, SEPARATE_MLA_KV)
             if self.is_kv_source:
@@ -737,9 +756,12 @@ class Attention(nn.Module):
                 kv = x.new_empty((slots.numel(), self.head_dim))
                 if kv.numel():
                     self.separate_mla_send_recv(kv, is_prefill, SEPARATE_MLA_KV)
+                    _super_kernel_scope_end(None, self.enable_sk_attn)
                     write_compressed_kv(kv, slots, kv_cache.cmp_cache)
+                    _super_kernel_scope_begin(None, self.enable_sk_attn)
             self.separate_mla_send_recv(indices, is_prefill, SEPARATE_MLA_INDICES)
             record_event(True, separate_mla_events, SEPARATE_MLA_DONE)
+        _super_kernel_scope_end(None, self.enable_sk_attn)
         record_stream(True, indices, self.separate_mla_stream)
         return indices
 
@@ -797,6 +819,7 @@ class Attention(nn.Module):
                 weights = self.indexer.prepare_weights(x)
                 record_event(True, attention_events["indexer_weights"], 1)
             record_stream(True, weights, main_stream)
+        _super_kernel_scope_begin(None, self.enable_sk_attn)
         if self.is_kv_source:
             record_event(True, attention_events["compressor"], 0)
             record_stream(True, x, self.compressor_stream)
@@ -814,6 +837,7 @@ class Attention(nn.Module):
             wait_event(True, attention_events["indexer_weights"], 1)
         if self.is_kv_source:
             wait_event(True, attention_events["compressor"], 1)
+        _super_kernel_scope_end(None, self.enable_sk_attn)
         return self.indexer.select_indices(q, q_scale, weights, attn_metadata, kv_cache)
 
     def compress_and_send_kv(self, x, attn_metadata, is_prefill, kv_cache, latent_ready_events=None):
@@ -978,6 +1002,12 @@ class DeepseekV41DecoderLayer(nn.Module):
         self.infer_config = infer_config
         self.comm_manager = comm_manager
         self.hidden_size = config.hidden_size
+        self.enable_superkernel = bool(infer_config.model_config.custom_params.get("enable_superkernel", False))
+        sk_attn_exclude_layer_ids = infer_config.model_config.custom_params.get("sk_attn_exclude_layer_ids", None)
+        self.sk_attn_enabled = self.enable_superkernel and (
+            sk_attn_exclude_layer_ids is None or layer_idx not in sk_attn_exclude_layer_ids)
+        self.sk_attn_disabled = self.enable_superkernel and (
+            sk_attn_exclude_layer_ids is not None and layer_idx in sk_attn_exclude_layer_ids)
         if not is_dspark:
             self.attn = Attention(
                 config=config,
@@ -985,6 +1015,7 @@ class DeepseekV41DecoderLayer(nn.Module):
                 comm_manager=self.comm_manager,
                 layer_idx=layer_idx,
                 prefix=f"{prefix}.attn",
+                sk_attn_enabled=self.sk_attn_enabled,
                 **kwargs)
 
         n_routed_experts = int(config.n_routed_experts)
@@ -1062,6 +1093,7 @@ class DeepseekV41DecoderLayer(nn.Module):
         hidden_states = self.attn(x=hidden_states, attn_metadata=attn_metadata,
                                   is_prefill=is_prefill, kv_cache=kv_cache)
         hidden_states = OpKernel.hc_post(hidden_states, residual, post, comb, is_prefill=is_prefill)
+        _super_kernel_scope_end(None, self.sk_attn_disabled)
         residual = hidden_states
         hidden_states, post, comb, ffn_pre = OpKernel.hc_pre(
             hidden_states, attn_pre, self.hc_ffn_fn, self.hc_ffn_scale,
@@ -1084,7 +1116,9 @@ class DeepseekV41DecoderLayer(nn.Module):
                 hidden_states, pre_mix)
         hidden_states = self.attn(x=hidden_states, attn_metadata=attn_metadata,
                                   is_prefill=is_prefill, kv_cache=kv_cache)
-        return _mega_mhc_input(self, hidden_states, residual, post, comb, attn_pre, target="ffn")
+        attention_out = _mega_mhc_input(self, hidden_states, residual, post, comb, attn_pre, target="ffn")
+        _super_kernel_scope_end(None, self.sk_attn_disabled)
+        return attention_out
 
     def _prepare_attention_inputs(self, hidden_states, pre_mix):
         if has_delayed_previous_layer_hc_post(pre_mix):
@@ -1127,12 +1161,14 @@ class DeepseekV41DecoderLayer(nn.Module):
                 hidden_states, engram_hashes, is_prefill=is_prefill,
                 engram_metadata=engram_metadata, image_mask=image_mask,
                 precomputed=engram_precomputed)
+        _super_kernel_scope_begin(None, self.sk_attn_disabled)
         use_bnn = (self.enable_mega_attention_bnn and self.is_bnn_reuse_layer
                    and not is_prefill and has_delayed_previous_layer_hc_post(pre_mix))
         if use_bnn:
             from .modules.mega_attention_bnn import _mega_attention_bnn_input
             hidden_states, residual, post, comb, ffn_pre = _mega_attention_bnn_input(
                 self, hidden_states, pre_mix, attn_metadata, kv_cache, self.mega_attention_bnn_weights)
+            _super_kernel_scope_end(None, self.sk_attn_disabled)
         elif self.enable_mega_mhc:
             hidden_states, residual, post, comb, ffn_pre = self._forward_mega_mhc_attention(
                 hidden_states, pre_mix, attn_metadata, is_prefill, kv_cache,
@@ -1732,24 +1768,30 @@ class DeepseekV41Model(DeepseekV41PreTrainedModel):
     def _submit_late_engram(self, engram_hashes, is_prefill, exe_mode):
         late_layer = self.layers[self.engram_layer_ids[-1]]
         record_event(self.enable_multi_streams, self.engram_late_start_events, 0, exe_mode)
+        _super_kernel_scope_begin(None, self.enable_superkernel)
         with npu_stream_switch(self.enable_multi_streams, self.engram_stream, exe_mode=exe_mode):
             wait_event(self.enable_multi_streams, self.engram_late_start_events, 0, exe_mode)
             layer_hash_index = late_layer.engram.layer_hash_index
             layer_engram_hash = engram_hashes[:, :, layer_hash_index, :]
             if late_layer.engram.multi_head_embedding.engram_offload:
-                return late_layer.engram.multi_head_embedding.prefetch_offloaded(layer_engram_hash)
+                offloaded = late_layer.engram.multi_head_embedding.prefetch_offloaded(layer_engram_hash)
+                _super_kernel_scope_end(None, self.enable_superkernel)
+                return offloaded
             embeddings = late_layer.engram.precompute_embeddings(layer_engram_hash, is_prefill=is_prefill)
+        _super_kernel_scope_end(None, self.enable_superkernel)
         return lambda: embeddings
 
     def _finish_late_engram(self, finish, is_prefill, exe_mode):
         late_layer = self.layers[self.engram_layer_ids[-1]]
         record_event(self.enable_multi_streams, self.engram_late_finish_events, 0, exe_mode)
+        _super_kernel_scope_begin(None, self.enable_superkernel)
         with npu_stream_switch(self.enable_multi_streams, self.engram_stream, exe_mode=exe_mode):
             wait_event(self.enable_multi_streams, self.engram_late_finish_events, 0, exe_mode)
             embeddings = finish().reshape(
                 -1, late_layer.engram.multi_head_embedding.embedding_dim * late_layer.engram.n_hash_cols)
             kv = late_layer.engram.precompute_kv(embeddings, is_prefill=is_prefill)
             record_event(self.enable_multi_streams, self.engram_ready_events, 1, exe_mode)
+        _super_kernel_scope_end(None, self.enable_superkernel)
         for tensor in kv:
             record_stream(self.enable_multi_streams, tensor, self.engram_stream, exe_mode)
         return kv
@@ -1818,12 +1860,14 @@ class DeepseekV41Model(DeepseekV41PreTrainedModel):
                 and engram_side_pending.get('stage') == 'embeddings_done'
                 and early is not None):
             early_layer = self.layers[early]
+            _super_kernel_scope_begin(None, self.enable_superkernel)
             with npu_stream_switch(self.enable_multi_streams, self.engram_stream, exe_mode=exe_mode):
                 wait_event(self.engram_resource_events is not None,
                            self.engram_resource_events, 5, exe_mode)
                 kv = early_layer.engram.precompute_kv(
                     engram_side_pending['embeddings'], is_prefill=is_prefill)
                 record_event(self.enable_multi_streams, self.engram_ready_events, 0, exe_mode)
+            _super_kernel_scope_end(None, self.enable_superkernel)
             for tensor in kv:
                 record_stream(self.enable_multi_streams, tensor, self.engram_stream, exe_mode)
             pending_engram[early] = kv
@@ -2023,12 +2067,12 @@ class DeepseekV41Model(DeepseekV41PreTrainedModel):
                 full_input_ids, is_prefill, attn_metadata,
                 prefix_input_ids=prefix_input_ids,
                 ngram_shift_mask=ngram_shift_mask)
-
         late_wait_layer = self.engram_prefetch_layer
         if use_engram_ms and is_prefill and self.enable_engram_offload:
             # Keep fetch/dequant away from the intervening full-core mHC calls.
             late_wait_layer = self.engram_fetch_wait_layer
         late_fetch_finish = None
+        _super_kernel_scope_begin("dsv41", self.enable_superkernel)
         for layer_idx, decoder_layer in enumerate(self.layers):
             # if enable ced_prefill_tail, need to add one Post calculate for boundary layer.
             needs_full_residual = (layer_idx in self.collect_layer_ids or
@@ -2070,6 +2114,7 @@ class DeepseekV41Model(DeepseekV41PreTrainedModel):
                 next_layer=next_layer, prepared_attention_inputs=prepared_attention_inputs)
             prepared_attention_inputs = None
             pending_engram.pop(layer_idx, None)
+        _super_kernel_scope_end("dsv41", self.enable_superkernel)
         self.shared_idx = None
 
         hidden_states = hc_pre_mix(hidden_states, pre_mix)
@@ -2324,6 +2369,21 @@ class DeepseekV41ForCausalLM(DeepseekV41PreTrainedModel):
                 "exe_mode='npugraph_ex'; "
                 f"got exe_mode='{exe_mode}'"
             )
+        if enable_superkernel:
+            # DeepSeek-V4.1 marks SuperKernel scopes via the npugraph_ex-only
+            # torch.npu.super_kernel_scope_begin/end APIs, and SuperKernel
+            # fusion under npugraph_ex requires static kernel compile.
+            if exe_mode != "npugraph_ex":
+                raise ValueError(
+                    "custom_params.enable_superkernel only supports "
+                    "exe_mode='npugraph_ex'; "
+                    f"got exe_mode='{exe_mode}'"
+                )
+            if not model_config.enable_static_kernel:
+                raise ValueError(
+                    "custom_params.enable_superkernel requires "
+                    "model_config.enable_static_kernel=True"
+                )
         if (
             isinstance(moe_chunk_max_len, bool)
             or not isinstance(moe_chunk_max_len, int)

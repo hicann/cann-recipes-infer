@@ -81,6 +81,10 @@ def unpack_mxfloat4_to_fp32(packed_tensor):
 
 
 class W4A8MxFp4MoEGMMMethod(QuantizeMethodBase):
+    # apply() fires layer.gmm1_hook right after the gate/up GMM; consumed only
+    # by the SuperKernel-gated low-latency TP MoE interleave in module/moe.py.
+    supports_gmm1_hook = True
+
     def __init__(self):
         super().__init__()
         STORAGE_BITS_NPU = 8
@@ -165,6 +169,8 @@ class W4A8MxFp4MoEGMMMethod(QuantizeMethodBase):
         )[0]
 
         record_event(layer.gmm1_events is not None, layer.gmm1_events, 0)
+        if getattr(layer, "gmm1_hook", None) is not None:
+            layer.gmm1_hook(mm1_mm3)
         swiglu_limit = getattr(layer, "swiglu_limit", None)
         if swiglu_limit is None:
             swiglu_limit = kwargs.get("swiglu_limit", None)
@@ -266,6 +272,8 @@ class W4A4MxFp4MoEGMMMethod(W4A8MxFp4MoEGMMMethod):
         )[0]
 
         record_event(layer.gmm1_events is not None, layer.gmm1_events, 0)
+        if getattr(layer, "gmm1_hook", None) is not None:
+            layer.gmm1_hook(mm1_mm3)
         swiglu_limit = kwargs.get("swiglu_limit")
         if group_list_type == 2:
             # Pass the [E, 2] sparse grouplist directly to cann_ops_nn.
@@ -482,6 +490,9 @@ class MxFp4LinearMethod(LinearMethodBase):
 
 
 class UpGateW4A4DownW4A8MxFp4MoEGMMMethod(W4A8MxFp4MoEGMMMethod):
+    # Its own apply() does not fire layer.gmm1_hook.
+    supports_gmm1_hook = False
+
     def __init__(self):
         super().__init__()
 

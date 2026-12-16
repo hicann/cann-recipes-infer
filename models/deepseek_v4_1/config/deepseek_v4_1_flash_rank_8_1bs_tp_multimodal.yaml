@@ -14,6 +14,9 @@ model_config:
   custom_params:
     # Only applies to npugraph_ex; leave unset or False for eager/ge_graph.
     unsafe_skip_npugraph_capture_validation: True
+    enable_superkernel: False
+    # Aggressive SuperKernel compile strategies; requires enable_superkernel, DeepSeek-V4.1 (950PR/DT) only.
+    superkernel_aggressive_opts: False
     low_latency_tp: True
     kernel_config:
       engram: ascendc

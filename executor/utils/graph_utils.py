@@ -62,14 +62,23 @@ def compile_model_forward(
         cache_dir = os.path.join(cache_dir, cache_namespace)
     enable_static_kernel = model_config.enable_static_kernel
     enable_superkernel = model_config.custom_params.get("enable_superkernel", False)
+    # Aggressive SuperKernel strategies are only validated on DeepSeek-V4.1;
+    # the UB-lock skip item is only emitted on Ascend 950 (950PR/950DT).
+    superkernel_aggressive_opts = (model_config.model_name == "deepseek_v4_1"
+                                   and model_config.custom_params.get("superkernel_aggressive_opts", False))
 
     if exe_mode == "npugraph_ex":
         # npugraph_ex uses torch.compile or cache_compile directly with backend options.
+        sk_options = {"dcci_disable_on_kernel": [".*"]}
+        if enable_superkernel and superkernel_aggressive_opts:
+            sk_options["aggressive_opt_strategies"] = {"task_breaker_bypass": 1}
+            if model_config.platform_version.is_ascend_950():
+                sk_options["ubuf_lock_ignore_kernel"] = [".*GroupedMatmul.*", ".*FusedMatMul.*", ".*HcPre.*"]
         compile_options = {
             "frozen_parameter": True,
             "static_kernel_compile": enable_static_kernel,
             "super_kernel_optimize": enable_superkernel,
-            "super_kernel_optimize_options": {"dcci_disable_on_kernel": [".*"]},
+            "super_kernel_optimize_options": sk_options,
         }
         if unsafe_skip_npugraph_capture_validation:
             compile_options["unsafe_skip_npugraph_capture_validation"] = True

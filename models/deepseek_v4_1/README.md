@@ -163,7 +163,9 @@ scheduler_config:
 | `low_latency_tp` | bool | `false` | 开启低时延 TP 路径。要求 `world_size` 为偶数、`attn_tp_size == world_size` 且 `attn_tp_size > 1`，仅支持 `eager` 或 `npugraph_ex`。开启后会将相关 TP 配置统一为 `world_size`。 |
 | `enable_multi_streams` | bool | `false` | 开启模型内多流并行，用于 attention metadata、MoE shared expert 和 Engram 等计算的并行调度。 |
 | `enable_engram_multi_stream` | bool | 跟随 `enable_multi_streams` | 单独控制 Engram 预计算是否使用独立流；未配置时继承 `enable_multi_streams` 的值。 |
-| `enable_superkernel` | bool | `false` | 开启 SuperKernel。不支持 `eager` 模式，需与图模式配合使用。 |
+| `enable_superkernel` | bool | `false` | 开启 SuperKernel 融合优化，仅支持 `npugraph_ex` 且需同时开启 `enable_static_kernel`，不支持 `eager`。|
+| `sk_attn_exclude_layer_ids` | list[int] | `None` | 不参与 Attention SuperKernel 标定的主网络 decoder 层号列表（从 0 开始）。未配置或为 `None` 表示不排除任何层；该列表不覆盖 DSpark 层。仅 `enable_superkernel` 开启时生效。 |
+| `superkernel_aggressive_opts` | bool | `false` | 在 `npugraph_ex` 编译选项中追加激进 SuperKernel 策略：`task_breaker_bypass`，以及对 GroupedMatmul/FusedMatMul/HcPre 三类 kernel 跳过 UB 锁（UB 锁跳过项仅在 Ascend 950 平台下发，仅 950PR/950DT 生效）。需与 `enable_superkernel` 同时开启；代码中限定仅 `deepseek_v4_1` 生效，其他模型配置无效。 |
 | `moe_chunk_max_len` | int | `65536` | MoE token 分发的最大 chunk 长度，必须为正整数；可用于长序列 prefill 场景降低峰值显存。 |
 | `enable_engram_offload` | bool | `false` | 将 Engram Table offload 到 Host。单机多卡时需设置 `engram_tp_size == world_size`；多机时 `engram_tp_size` 至少为单机的 NPU 数。 |
 | `engram_tp_size` | int | `1` | Engram Table 的 TP 并行度，必须为正数、不大于 `world_size`，且能整除 `world_size`。 |

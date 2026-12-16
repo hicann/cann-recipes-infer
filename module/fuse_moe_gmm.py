@@ -183,6 +183,9 @@ class FusedMoEGMM(torch.nn.Module):
             params_dtype=params_dtype,
             weight_loader=self.weight_loader)
         self.gmm1_events = None
+        # Optional callback fired by the quant method's apply() right after the
+        # gate/up GMM; set only by the SuperKernel-gated MoE interleave path.
+        self.gmm1_hook = None
 
     @staticmethod
     def split_intermediate_aligned(total: int, parts: int, align: int) -> list[int]:
