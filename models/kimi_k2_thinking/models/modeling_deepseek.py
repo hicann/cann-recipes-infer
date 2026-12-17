@@ -46,7 +46,12 @@ from transformers.utils import (
 from executor.utils import (
     override, calc_moe_hccl_buffer_size,
 )
-from executor.utils.forward_metadata import ForwardMetaData, PrefillCPMetaData
+from executor.utils.forward_metadata import (
+    ForwardMetaData,
+    ParallelCommMetaData,
+    PrefillCPMetaData,
+    get_forward_metadata,
+)
 from executor.core.config import InferenceConfig, CommManager
 
 from executor.core.kv_cache.cache_info import CacheEntry, LayerCacheInfo, ModelCacheInfo
@@ -69,6 +74,7 @@ from module.linear import (
 from module.fuse_moe_gmm import FusedMoEGMM
 from module.quantization import QuantizeMethodBase
 from module.quantization.compressed_tensors.compressed_tensors_moe_gmm import CompressedTensorW8A8Int8MoEGMMMethod
+from module.utils import build_prefill_tp_padding_metadata
 from .configuration_deepseek import DeepseekV3Config
 from .modules import (_prepare_4d_causal_attention_mask, one_hot, yarn_get_mscale,
                       DeepseekV3RMSNorm, apply_rotary_pos_emb, _init_rope, DEEPSEEKV3_START_DOCSTRING,
@@ -114,7 +120,18 @@ class DeepseekV3DenseMLP(nn.Module):
         # input_DP + attention_TP + moe_EP. Packed token-first [T, H].
         if self.dense_tp_size > 1 and self.moe_ep_size > 1:
             num_tokens, _ = x.shape
-            x_output = torch.empty([num_tokens * self.dense_tp_size, self.hidden_size], \
+            forward_metadata = get_forward_metadata()
+            padded_token_num = num_tokens
+            if forward_metadata.is_prefill:
+                metadata_tokens = forward_metadata.parallel_comm_metadata.dense_padded_tokens
+                if metadata_tokens is not None:
+                    padded_token_num = metadata_tokens
+            if padded_token_num > num_tokens:
+                x = torch.cat([
+                    x,
+                    x.new_zeros((padded_token_num - num_tokens, self.hidden_size)),
+                ], dim=0)
+            x_output = torch.empty([padded_token_num * self.dense_tp_size, self.hidden_size], \
                                    dtype=x.dtype, device="npu")
             dist.all_gather_into_tensor(x_output, x, group=self.comm_manager.get_group("dense_tp_group"))
             x = x_output
@@ -125,9 +142,9 @@ class DeepseekV3DenseMLP(nn.Module):
             down_proj = self.forward_normal(x)
 
         if self.dense_tp_size > 1 and self.moe_ep_size > 1:
-            mlp_res = down_proj.new_empty(num_tokens, down_proj.shape[-1])
+            mlp_res = down_proj.new_empty(padded_token_num, down_proj.shape[-1])
             dist.reduce_scatter_tensor(mlp_res, down_proj, group=self.comm_manager.get_group("dense_tp_group"))
-            down_proj = mlp_res
+            down_proj = mlp_res[:num_tokens]
         elif self.dense_tp_size > 1 and self.moe_tp_size > 1:
             dist.all_reduce(down_proj, group=self.comm_manager.get_group("dense_tp_group"))
 
@@ -944,7 +961,6 @@ class DeepseekAttention(nn.Module):
         attn_output: torch.Tensor = None,
         absorb: bool = False,
         is_prefill: bool = False,
-        prefill_o_proj_padded_tokens: Optional[int] = None,
     ):
         if absorb:
             # input shape [N//attn_tp_size, T(bs*q_len), D]
@@ -959,8 +975,13 @@ class DeepseekAttention(nn.Module):
             attn_output = attn_output.reshape(-1, 1, self.num_heads // self.attn_tp_size * self.v_head_dim)
 
         local_token_num = attn_output.shape[0]
-        if is_prefill and self.o_proj_tp_size > 1 and prefill_o_proj_padded_tokens is not None:
-            pad_tokens = prefill_o_proj_padded_tokens - local_token_num
+        padded_token_num = local_token_num
+        if is_prefill:
+            metadata_tokens = get_forward_metadata().parallel_comm_metadata.o_proj_padded_tokens
+            if metadata_tokens is not None:
+                padded_token_num = metadata_tokens
+        if is_prefill and self.o_proj_tp_size > 1:
+            pad_tokens = padded_token_num - local_token_num
             if pad_tokens > 0:
                 pad_shape = (pad_tokens, *attn_output.shape[1:])
                 attn_output = torch.cat([attn_output, attn_output.new_zeros(pad_shape)], dim=0)
@@ -996,18 +1017,6 @@ class DeepseekAttention(nn.Module):
 
         return attn_output
 
-    def get_prefill_o_proj_padded_tokens(self, hidden_states, is_prefill):
-        if not is_prefill or self.o_proj_tp_size <= 1:
-            return None
-        local_token_num = hidden_states.shape[0]
-        max_token_num = torch.tensor([local_token_num], dtype=torch.long, device=hidden_states.device)
-        dist.all_reduce(
-            max_token_num,
-            op=dist.ReduceOp.MAX,
-            group=self.comm_manager.get_group("o_proj_tp_group"),
-        )
-        return int(max_token_num.item())
-
     def forward(
         self,
         hidden_states: torch.Tensor,
@@ -1022,7 +1031,6 @@ class DeepseekAttention(nn.Module):
         block_table: Optional[Dict[str, torch.Tensor]] = None,
         cp_metadata: Optional[PrefillCPMetaData] = None,
         attention_mask: Optional[torch.Tensor] = None,
-        prefill_o_proj_padded_tokens: Optional[int] = None,
         **kwargs,
     ) -> Tuple[torch.Tensor, Optional[torch.Tensor], Optional[Tuple[torch.Tensor]]]:
         slot_mapping = slot_mapping[self.attn_type] if isinstance(slot_mapping, dict) else slot_mapping
@@ -1038,7 +1046,6 @@ class DeepseekAttention(nn.Module):
             "block_table": block_table,
             "cp_metadata": cp_metadata,
             "attention_mask": attention_mask,
-            "prefill_o_proj_padded_tokens": prefill_o_proj_padded_tokens,
         }
         if is_prefill and cp_metadata is not None and cp_metadata.enabled:
             return self.forward_absorb_cp(**input_kwargs)
@@ -1059,7 +1066,6 @@ class DeepseekAttention(nn.Module):
         block_table: Optional[torch.Tensor] = None,
         cp_metadata: Optional[PrefillCPMetaData] = None,
         attention_mask: Optional[torch.Tensor] = None,
-        prefill_o_proj_padded_tokens: Optional[int] = None,
         **kwargs,
     ):
         query_states = self.prepare_qkv(
@@ -1087,7 +1093,6 @@ class DeepseekAttention(nn.Module):
             attn_output,
             absorb=True,
             is_prefill=is_prefill,
-            prefill_o_proj_padded_tokens=prefill_o_proj_padded_tokens,
         )
 
         return output
@@ -1104,7 +1109,6 @@ class DeepseekAttention(nn.Module):
         block_table: Optional[torch.Tensor] = None,
         cp_metadata: Optional[PrefillCPMetaData] = None,
         attention_mask: Optional[torch.Tensor] = None,
-        prefill_o_proj_padded_tokens: Optional[int] = None,
         **kwargs,
     ):
         # Prefill:[1, B*S, H] Decode:[B, S, H]
@@ -1163,7 +1167,6 @@ class DeepseekAttention(nn.Module):
             attn_output,
             absorb=True,
             is_prefill=is_prefill,
-            prefill_o_proj_padded_tokens=prefill_o_proj_padded_tokens,
         )
 
         return output
@@ -1610,18 +1613,17 @@ class DeepseekV3Model(nn.Module):
         if self.embed_tp_size > 1:
             embed_tp_group = self.comm_manager.get_group("embed_tp_group")
             if attn_dp_size > self.embed_dp_size:
-                allgather_ratio = self.embed_tp_size // self.attn_tp_size
                 if is_prefill:
                     local_num_tokens = num_tokens
-                    max_num_tokens = torch.tensor([local_num_tokens], dtype=torch.long, device=input_ids.device)
-                    dist.all_reduce(max_num_tokens, op=dist.ReduceOp.MAX, group=embed_tp_group)
-                    max_num_tokens = int(max_num_tokens.item())
+                    max_num_tokens = get_forward_metadata().parallel_comm_metadata.embed_padded_tokens
+                    if max_num_tokens is None:
+                        max_num_tokens = local_num_tokens
                     if local_num_tokens < max_num_tokens:
                         input_ids = F.pad(input_ids, (0, max_num_tokens - local_num_tokens), value=0)
-                    all_input_ids = input_ids.new_empty(max_num_tokens * allgather_ratio)
+                    all_input_ids = input_ids.new_empty(max_num_tokens * self.embed_tp_size)
                     dist.all_gather_into_tensor(all_input_ids, input_ids, group=embed_tp_group)
                 else:
-                    all_input_ids = input_ids.new_empty(num_tokens * allgather_ratio)
+                    all_input_ids = input_ids.new_empty(num_tokens * self.embed_tp_size)
                     dist.all_gather_into_tensor(all_input_ids, input_ids, group=embed_tp_group)
                 embed_input_ids = all_input_ids
             else:
@@ -1797,6 +1799,9 @@ class DeepseekV3ForCausalLM(nn.Module):
         self.kv_cache_quant_mode = config.quant_config.kv_cache_quant_mode \
             if config.quant_config is not None else "unquant"
         self.get_parallel_settings()
+        self.enable_embed_tp_padding = self.attn_dp_size > self.embed_dp_size
+        self.enable_dense_tp_padding = self.dense_tp_size > 1 and self.moe_ep_size > 1
+        self.enable_o_proj_tp_padding = self.o_proj_tp_size > 1
         self.experts_per_rank = config.n_routed_experts // self.moe_ep_size
         self.top_k = config.num_experts_per_tok
         self.num_experts = config.n_routed_experts
@@ -1875,6 +1880,39 @@ class DeepseekV3ForCausalLM(nn.Module):
         self.moe_dp_size = pc.world_size // self.moe_tp_size if self.moe_tp_size else 1
         self.embed_dp_size = pc.embed_dp_size
         self.dense_tp_size = pc.dense_tp_size
+
+    def _get_prefill_tp_padding_metadata(
+        self,
+        input_ids: torch.Tensor,
+        forward_metadata: ForwardMetaData,
+    ) -> ParallelCommMetaData:
+        if not forward_metadata.is_prefill:
+            return ParallelCommMetaData()
+
+        cp_metadata = forward_metadata.cp_metadata
+        if self.cp_size > 1 or (cp_metadata is not None and cp_metadata.enabled):
+            return ParallelCommMetaData()
+
+        local_token_num = input_ids.shape[0]
+        physical_token_num = local_token_num
+        if self.attn_tp_size > 1 and self.moe_ep_size > 1:
+            physical_token_num //= self.attn_tp_size
+
+        get_group = self.comm_manager.get_group
+        return build_prefill_tp_padding_metadata(
+            input_ids.device,
+            embed=(local_token_num, get_group("embed_tp_group")) if self.enable_embed_tp_padding else None,
+            dense=(physical_token_num, get_group("dense_tp_group")) if self.enable_dense_tp_padding else None,
+            o_proj=(physical_token_num, get_group("o_proj_tp_group")) if self.enable_o_proj_tp_padding else None,
+        )
+
+    def preprocess_model_inputs(self, model_inputs: Dict, **kwargs):
+        forward_metadata = model_inputs["forward_metadata"]
+        forward_metadata.parallel_comm_metadata = self._get_prefill_tp_padding_metadata(
+            model_inputs["input_ids"],
+            forward_metadata,
+        )
+        return model_inputs
 
     def init_parallel_comm_group(self):
         world_size = self.world_size

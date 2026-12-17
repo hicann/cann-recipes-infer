@@ -40,7 +40,7 @@ from transformers.utils import (
     logging,
 )
 
-from executor.utils.forward_metadata import ForwardMetaData
+from executor.utils.forward_metadata import ForwardMetaData, ParallelCommMetaData, get_forward_metadata
 from executor.core.config import InferenceConfig, CommManager
 from executor.core.kv_cache.cache_info import CacheEntry, LayerCacheInfo, ModelCacheInfo
 from executor.model_loader.weight_utils import default_weight_loader
@@ -60,7 +60,12 @@ from module.linear import (
     )
 from module.fuse_moe_gmm import FusedMoEGMM
 from module.moe import MoE
-from module.utils import build_force_eplb_topk, get_moe_num_chunks
+from module.utils import (
+    build_force_eplb_topk,
+    build_prefill_tp_padding_metadata,
+    get_group_max_token_count,
+    get_moe_num_chunks,
+)
 from module.quantization import QuantizeMethodBase
 from module.quantization.compressed_tensors.compressed_tensors_moe_gmm import CompressedTensorW8A8Int8MoEGMMMethod
 from .configuration_deepseek import DeepseekV3Config
@@ -131,18 +136,29 @@ class DeepseekV3DenseMLP(nn.Module):
         # input_DP + attention_TP + moe_EP
         if self.dense_tp_size > 1 and self.moe_ep_size > 1:
             num_tokens = x.shape[0]
-            x_output = torch.empty([num_tokens * self.dense_tp_size, self.hidden_size], \
+            padded_token_num = num_tokens
+            if is_prefill:
+                metadata_padded_tokens = get_forward_metadata().parallel_comm_metadata.dense_padded_tokens
+                if metadata_padded_tokens is not None:
+                    padded_token_num = metadata_padded_tokens
+            x = x.view(num_tokens, self.hidden_size)
+            if padded_token_num > num_tokens:
+                x = torch.cat([
+                    x,
+                    x.new_zeros((padded_token_num - num_tokens, self.hidden_size)),
+                ], dim=0)
+            x_output = torch.empty([padded_token_num * self.dense_tp_size, self.hidden_size], \
                                    dtype=x.dtype, device="npu")
-            dist.all_gather_into_tensor(x_output, x.view(-1, self.hidden_size),
+            dist.all_gather_into_tensor(x_output, x,
                                         group=self.comm_manager.get_group("dense_tp_group"))
             x = x_output
 
         down_proj = self.down_proj_forward(x)
 
         if self.dense_tp_size > 1 and self.moe_ep_size > 1:
-            mlp_res = down_proj.new_empty(num_tokens, down_proj.shape[-1])
+            mlp_res = down_proj.new_empty(padded_token_num, down_proj.shape[-1])
             dist.reduce_scatter_tensor(mlp_res, down_proj, group=self.comm_manager.get_group("dense_tp_group"))
-            down_proj = mlp_res
+            down_proj = mlp_res[:num_tokens]
         elif self.dense_tp_size > 1 and self.moe_tp_size > 1:
             dist.all_reduce(down_proj, group=self.comm_manager.get_group("dense_tp_group"))
 
@@ -795,7 +811,6 @@ class DeepseekV3DecoderLayer(nn.Module):
         cur_topk_list: Optional[torch.Tensor] = None,
         slot_mapping: Optional[torch.Tensor] = None,
         block_table: Optional[torch.Tensor] = None,
-        prefill_moe_global_chunks: Optional[int] = None,
         **kwargs,
     ) -> Tuple[torch.FloatTensor]:
         hidden_states, residual = self.input_layernorm(hidden_states, past_residual)
@@ -817,10 +832,7 @@ class DeepseekV3DecoderLayer(nn.Module):
         # Fully Connected
         hidden_states, residual = self.post_attention_layernorm(hidden_states, residual)
         if self.is_moe:
-            hidden_states = self.mlp(
-                hidden_states, is_prefill=is_prefill, cur_topk_list=cur_topk_list,
-                prefill_moe_global_chunks=prefill_moe_global_chunks,
-            )
+            hidden_states = self.mlp(hidden_states, is_prefill=is_prefill, cur_topk_list=cur_topk_list)
         else:
             hidden_states = self.mlp(hidden_states, is_prefill=is_prefill)
 
@@ -873,17 +885,13 @@ class DeepseekV3DecoderLayer(nn.Module):
         residual: Optional[torch.Tensor] = None,
         is_prefill: Optional[bool] = False,
         cur_topk_list: Optional[torch.Tensor] = None,
-        prefill_moe_global_chunks: Optional[int] = None,
     ):
         # Fully Connected
         hidden_states, residual = self.post_attention_layernorm(hidden_states, residual)
         if self.is_moe:
-            hidden_states = self.mlp(
-                hidden_states, is_prefill=is_prefill, cur_topk_list=cur_topk_list,
-                prefill_moe_global_chunks=prefill_moe_global_chunks,
-            )
+            hidden_states = self.mlp(hidden_states, is_prefill=is_prefill, cur_topk_list=cur_topk_list)
         else:
-            hidden_states = self.mlp(hidden_states)
+            hidden_states = self.mlp(hidden_states, is_prefill=is_prefill)
 
         return hidden_states, residual
 
@@ -926,8 +934,15 @@ class DeepseekV3Model(nn.Module):
         self.comm_manager = comm_manager
         self.embed_tp_size = self.infer_config.parallel_config.embed_tp_size
         self.attn_tp_size = self.infer_config.parallel_config.attn_tp_size
+        self.attn_dp_size = self.infer_config.parallel_config.attn_dp_size
+        self.dense_tp_size = self.infer_config.parallel_config.dense_tp_size
         self.moe_ep_size = self.infer_config.parallel_config.moe_ep_size
         self.moe_tp_size = self.infer_config.parallel_config.moe_tp_size
+        # Embed TP groups that span attention DP ranks must gather token IDs before lookup.
+        self.enable_embed_tp_padding = self.attn_tp_size % self.embed_tp_size != 0
+        self.enable_dense_tp_padding = (
+            self.dense_tp_size > 1 and self.moe_ep_size > 1 and self.attn_dp_size > 1
+        )
         self.padding_idx = config.pad_token_id
         self.vocab_size = config.vocab_size
         self.vocab_size_per_rank = self.vocab_size // self.embed_tp_size
@@ -938,7 +953,6 @@ class DeepseekV3Model(nn.Module):
         self.prefill_microbatch_gather_meta = None
 
         self.force_eplb = self.infer_config.model_config.force_eplb
-        self.attn_dp_size = self.infer_config.parallel_config.attn_dp_size
         self.top_k = config.num_experts_per_tok
 
         self.enable_npugraph_ex = self.infer_config.model_config.exe_mode == "npugraph_ex"
@@ -992,8 +1006,40 @@ class DeepseekV3Model(nn.Module):
         if not is_prefill or self.moe_tp_size > 1:
             return None
         moe_chunk_max_len = self.infer_config.model_config.custom_params.get("moe_chunk_max_len", 65536)
-        moe_ep_group = self.comm_manager.get_group("moe_ep_group") if self.moe_ep_size > 1 else None
+        # Sync each microbatch's chunk count over the EP group used by MoE.
+        moe_ep_group_name = (
+            "moe_ep_group_stream1"
+            if self.comm_manager.has_group("moe_ep_group_stream1")
+            else "moe_ep_group"
+        )
+        moe_ep_group = (
+            self.comm_manager.get_group(moe_ep_group_name)
+            if self.moe_ep_size > 1 and self.attn_dp_size > 1
+            else None
+        )
         return get_moe_num_chunks(hidden_states, moe_chunk_max_len, moe_ep_group)
+
+    def get_prefill_dense_padded_tokens(self, hidden_states, is_prefill):
+        if not is_prefill or not self.enable_dense_tp_padding:
+            return None
+        return get_group_max_token_count(
+            hidden_states.shape[0],
+            hidden_states.device,
+            self.comm_manager.get_group("dense_tp_group"),
+        )
+
+    def get_prefill_embed_token_num(self, input_ids):
+        local_token_num = input_ids.shape[0]
+        return align_up(local_token_num, self.attn_tp_size) if self.is_sp else local_token_num
+
+    def get_prefill_embed_padded_tokens(self, input_ids, is_prefill):
+        if not is_prefill or not self.enable_embed_tp_padding:
+            return None
+        return get_group_max_token_count(
+            self.get_prefill_embed_token_num(input_ids),
+            input_ids.device,
+            self.comm_manager.get_group("embed_tp_group"),
+        )
 
     def forward(
         self,
@@ -1051,7 +1097,9 @@ class DeepseekV3Model(nn.Module):
                     if is_npugraph_ex_decode
                     else forward_metadata.actual_seq_lengths_cu_q
                 )
-                prefill_moe_global_chunks = self.get_prefill_moe_global_chunks(hidden_states, is_prefill)
+                if is_prefill:
+                    get_forward_metadata().parallel_comm_metadata.moe_num_chunks = \
+                        self.get_prefill_moe_global_chunks(hidden_states, is_prefill)
                 for decoder_layer in self.layers:
                     residual, hidden_states = decoder_layer(
                         hidden_states,
@@ -1066,7 +1114,6 @@ class DeepseekV3Model(nn.Module):
                         cur_topk_list=cur_topk_list,
                         slot_mapping=forward_metadata.slot_mapping,
                         block_table=forward_metadata.block_table,
-                        prefill_moe_global_chunks=prefill_moe_global_chunks,
                     )
 
                 hidden_states, _ = self.norm(hidden_states, residual)
@@ -1251,24 +1298,23 @@ class DeepseekV3Model(nn.Module):
 
         if self.embed_tp_size > 1:
             embed_tp_group = self.comm_manager.get_group("embed_tp_group")
-            if self.embed_tp_size > self.attn_tp_size:
-                allgather_ratio = self.embed_tp_size // self.attn_tp_size
+            if self.enable_embed_tp_padding:
                 if is_prefill:
                     # prefill: DP ranks may have different token counts, pad to max before allgather
                     local_num_tokens = num_tokens
-                    max_num_tokens = torch.tensor([local_num_tokens], dtype=torch.long, device=input_ids.device)
-                    dist.all_reduce(max_num_tokens, op=dist.ReduceOp.MAX, group=embed_tp_group)
-                    max_num_tokens = int(max_num_tokens.item())
+                    max_num_tokens = get_forward_metadata().parallel_comm_metadata.embed_padded_tokens
+                    if max_num_tokens is None:
+                        max_num_tokens = local_num_tokens
 
                     padded_input_ids = input_ids
                     if local_num_tokens < max_num_tokens:
                         padded_input_ids = torch.nn.functional.pad(
                             input_ids, (0, max_num_tokens - local_num_tokens), value=0)
-                    all_input_ids = input_ids.new_empty(max_num_tokens * allgather_ratio)
+                    all_input_ids = input_ids.new_empty(max_num_tokens * self.embed_tp_size)
                     dist.all_gather_into_tensor(all_input_ids, padded_input_ids, group=embed_tp_group)
                 else:
                     # decode: token counts are identical across ranks, allgather directly
-                    all_input_ids = input_ids.new_empty(num_tokens * allgather_ratio)
+                    all_input_ids = input_ids.new_empty(num_tokens * self.embed_tp_size)
                     dist.all_gather_into_tensor(all_input_ids, input_ids, group=embed_tp_group)
                 embed_input_ids = all_input_ids
             else:
@@ -1279,9 +1325,9 @@ class DeepseekV3Model(nn.Module):
             new_input_ids_per_rank = new_input_ids * mask
             inputs_embeds = self.embed_tokens(new_input_ids_per_rank) * mask.unsqueeze(-1)
 
-            if self.embed_tp_size == self.attn_tp_size:
+            if not self.enable_embed_tp_padding:
                 dist.all_reduce(inputs_embeds, group=embed_tp_group)
-            elif self.embed_tp_size > self.attn_tp_size:
+            else:
                 if is_prefill:
                     # prefill: truncate padded portion after reduce_scatter
                     inputs_embeds_attn = inputs_embeds.new_empty(max_num_tokens, inputs_embeds.shape[-1])
@@ -1317,6 +1363,8 @@ class DeepseekV3Model(nn.Module):
             position_ids_mb0 = mb0["position_ids"]
             actual_seq_lengths_q_mb0 = mb0["actual_seq_lengths_q"]
             slot_mapping_mb0 = mb0["slot_mapping"]
+            get_forward_metadata().parallel_comm_metadata.embed_padded_tokens = \
+                self.get_prefill_embed_padded_tokens(input_ids_mb0, is_prefill)
             hidden_states_mb0, residual_mb0, kv_len_mb0, cos_sin_mb0, actual_seq_lengths_kv_mb0 =\
                 self.prepare_inputs_for_layer(
                     input_ids_mb0,
@@ -1334,6 +1382,8 @@ class DeepseekV3Model(nn.Module):
             position_ids_mb1 = mb1["position_ids"]
             actual_seq_lengths_q_mb1 = mb1["actual_seq_lengths_q"]
             slot_mapping_mb1 = mb1["slot_mapping"]
+            get_forward_metadata().parallel_comm_metadata.embed_padded_tokens = \
+                self.get_prefill_embed_padded_tokens(input_ids_mb1, is_prefill)
             hidden_states_mb1, residual_mb1, kv_len_mb1, cos_sin_mb1, actual_seq_lengths_kv_mb1 =\
                 self.prepare_inputs_for_layer(
                     input_ids_mb1,
@@ -1345,11 +1395,12 @@ class DeepseekV3Model(nn.Module):
                     is_prefill,
                 )
 
-        # Each microbatch has its own token count, so the EP-aligned chunk count is
-        # computed per microbatch (once, not per layer). All ranks compute mb0/mb1 in
-        # the same order, so the all_reduce over moe_ep_group stays collective-consistent.
-        prefill_moe_global_chunks_mb0 = self.get_prefill_moe_global_chunks(hidden_states_mb0, is_prefill)
-        prefill_moe_global_chunks_mb1 = self.get_prefill_moe_global_chunks(hidden_states_mb1, is_prefill)
+        # Compute communication metadata for each microbatch before the layer loop.
+        dense_padded_tokens_mb0 = self.get_prefill_dense_padded_tokens(hidden_states_mb0, is_prefill)
+        dense_padded_tokens_mb1 = self.get_prefill_dense_padded_tokens(hidden_states_mb1, is_prefill)
+        moe_num_chunks_mb0 = self.get_prefill_moe_global_chunks(hidden_states_mb0, is_prefill)
+        moe_num_chunks_mb1 = self.get_prefill_moe_global_chunks(hidden_states_mb1, is_prefill)
+        parallel_comm_metadata = get_forward_metadata().parallel_comm_metadata
         for decode_layer in self.layers:
             with torch.npu.stream(cur_stream):
                 hidden_states_mb0, residual_mb0 = decode_layer.forward_attn(
@@ -1382,21 +1433,23 @@ class DeepseekV3Model(nn.Module):
                 )
 
             with torch.npu.stream(cur_stream):
+                parallel_comm_metadata.dense_padded_tokens = dense_padded_tokens_mb0
+                parallel_comm_metadata.moe_num_chunks = moe_num_chunks_mb0
                 hidden_states_mb0, residual_mb0 = decode_layer.forward_mlp(
                     hidden_states_mb0,
                     residual_mb0,
                     is_prefill,
                     mb0["topk_idx"],
-                    prefill_moe_global_chunks_mb0
                 )
 
             with torch.npu.stream(self.stream1):
+                parallel_comm_metadata.dense_padded_tokens = dense_padded_tokens_mb1
+                parallel_comm_metadata.moe_num_chunks = moe_num_chunks_mb1
                 hidden_states_mb1, residual_mb1 = decode_layer.forward_mlp(
                     hidden_states_mb1,
                     residual_mb1,
                     is_prefill,
                     mb1["topk_idx"],
-                    prefill_moe_global_chunks_mb1
                 )
 
         cur_stream.wait_stream(self.stream1)
@@ -1423,6 +1476,8 @@ class DeepseekV3Model(nn.Module):
         position_ids_mb0 = mb0["position_ids"]
         actual_seq_lengths_q_mb0 = mb0["actual_seq_lengths_q"]
         slot_mapping_mb0 = mb0["slot_mapping"]
+        get_forward_metadata().parallel_comm_metadata.embed_padded_tokens = \
+            self.get_prefill_embed_padded_tokens(input_ids_mb0, is_prefill)
         hidden_states_mb0, residual_mb0, kv_len_mb0, cos_sin_mb0, actual_seq_lengths_kv_mb0 =\
             self.prepare_inputs_for_layer(
                 input_ids_mb0,
@@ -1439,6 +1494,8 @@ class DeepseekV3Model(nn.Module):
         position_ids_mb1 = mb1["position_ids"]
         actual_seq_lengths_q_mb1 = mb1["actual_seq_lengths_q"]
         slot_mapping_mb1 = mb1["slot_mapping"]
+        get_forward_metadata().parallel_comm_metadata.embed_padded_tokens = \
+            self.get_prefill_embed_padded_tokens(input_ids_mb1, is_prefill)
         hidden_states_mb1, residual_mb1, kv_len_mb1, cos_sin_mb1, actual_seq_lengths_kv_mb1 =\
             self.prepare_inputs_for_layer(
                 input_ids_mb1,
@@ -1450,6 +1507,9 @@ class DeepseekV3Model(nn.Module):
                 is_prefill,
             )
 
+        dense_padded_tokens_mb0 = self.get_prefill_dense_padded_tokens(hidden_states_mb0, is_prefill)
+        dense_padded_tokens_mb1 = self.get_prefill_dense_padded_tokens(hidden_states_mb1, is_prefill)
+        parallel_comm_metadata = get_forward_metadata().parallel_comm_metadata
         for layer_id, decode_layer in enumerate(self.layers):
             # disable micro_batch in dense layers
             if layer_id < self.config.first_k_dense_replace:
@@ -1480,12 +1540,16 @@ class DeepseekV3Model(nn.Module):
                     block_table=block_table
                 )
 
+                parallel_comm_metadata.dense_padded_tokens = dense_padded_tokens_mb0
+                parallel_comm_metadata.moe_num_chunks = None
                 hidden_states_mb0, residual_mb0 = decode_layer.forward_mlp(
                     hidden_states_mb0,
                     residual_mb0,
                     is_prefill,
                     mb0["topk_idx"],
                 )
+                parallel_comm_metadata.dense_padded_tokens = dense_padded_tokens_mb1
+                parallel_comm_metadata.moe_num_chunks = None
                 hidden_states_mb1, residual_mb1 = decode_layer.forward_mlp(
                     hidden_states_mb1,
                     residual_mb1,
@@ -1625,12 +1689,9 @@ class DeepseekV3ModelMTPLayer(DeepseekV3Model):
         slot_mapping: Optional[torch.Tensor] = None,
         block_table: Optional[torch.Tensor] = None,
         mtp_layer_idx: Optional[int] = 0,
-        prefill_moe_global_chunks: Optional[int] = None,
         **kwargs,
     ) -> torch.Tensor:
         mtp_layer = self.get_layer(mtp_layer_idx)
-        if mtp_layer.is_moe and prefill_moe_global_chunks is None:
-            prefill_moe_global_chunks = self.get_prefill_moe_global_chunks(hidden_states, is_prefill)
         return mtp_layer(
             hidden_states,
             kv_len,
@@ -1644,7 +1705,6 @@ class DeepseekV3ModelMTPLayer(DeepseekV3Model):
             cur_topk_list=cur_topk_list,
             slot_mapping=slot_mapping,
             block_table=block_table,
-            prefill_moe_global_chunks=prefill_moe_global_chunks,
         )
 
 
@@ -1816,9 +1876,47 @@ class DeepseekV3ForCausalLM(nn.Module):
         batch_size = self.infer_config.scheduler_config.batch_size_per_dp_rank
         return batch_size * (self.next_n + 1)
 
+    def _get_prefill_tp_padding_metadata(
+        self,
+        input_ids: torch.Tensor,
+        forward_metadata: ForwardMetaData,
+        is_mtp: bool = False,
+    ) -> ParallelCommMetaData:
+        if (
+            not forward_metadata.is_prefill
+            or (
+                self.micro_batch_mode != MicroBatchMode.DISABLE
+                and not is_mtp
+            )
+        ):
+            return ParallelCommMetaData()
+        embed_tokens = self.model.get_prefill_embed_token_num(input_ids)
+        dense_tokens = embed_tokens // self.attn_tp_size if self.is_sp else embed_tokens
+        # The MTP model uses MoE instead of Dense.
+        enable_dense = not is_mtp and self.model.enable_dense_tp_padding
+        get_group = self.comm_manager.get_group
+        return build_prefill_tp_padding_metadata(
+            input_ids.device,
+            embed=(embed_tokens, get_group("embed_tp_group")) if self.model.enable_embed_tp_padding else None,
+            dense=(dense_tokens, get_group("dense_tp_group")) if enable_dense else None,
+        )
+
     def preprocess_model_inputs(self, model_inputs: Dict, is_prefill=False, is_mtp=False, **kwargs):
+        model_inputs = dict(model_inputs)
+        forward_metadata = model_inputs["forward_metadata"]
+
+        # Prepare communication metadata for the current forward.
+        if is_prefill:
+            forward_metadata.parallel_comm_metadata = self._get_prefill_tp_padding_metadata(
+                model_inputs["input_ids"], forward_metadata, is_mtp=is_mtp
+            )
+            return model_inputs
+
+        forward_metadata.parallel_comm_metadata = ParallelCommMetaData()
+
+        # Decode-only force-EPLB top-k correction.
         cur_topk_list = model_inputs.get("cur_topk_list")
-        if cur_topk_list is None or is_prefill:
+        if cur_topk_list is None:
             return model_inputs
 
         # DeepSeek-R1/Kimi-K2 Decode keeps token rows replicated after Attention
@@ -1847,7 +1945,6 @@ class DeepseekV3ForCausalLM(nn.Module):
                 device=model_inputs["input_ids"].device,
             )
 
-        model_inputs = dict(model_inputs)
         model_inputs["cur_topk_list"] = self.decode_force_eplb_topk
         return model_inputs
 
@@ -2308,6 +2405,10 @@ class DeepseekV3ModelMTP(DeepseekV3ForCausalLM):
             cos_sin = self.rotary_emb(hidden_states, kv_len_for_rope, self.config.max_position_embeddings,
                                       is_prefill=False, enable_pa=True, position_ids=position_ids)
 
+        if is_prefill:
+            get_forward_metadata().parallel_comm_metadata.moe_num_chunks = \
+                self.model.get_prefill_moe_global_chunks(hidden_states, is_prefill)
+
         residual = None
 
         residual, hidden_states = self.model(
@@ -2322,7 +2423,7 @@ class DeepseekV3ModelMTP(DeepseekV3ForCausalLM):
             is_prefill=is_prefill,
             cur_topk_list=kwargs.get('cur_topk_list', None),
             slot_mapping=slot_mapping,
-            block_table=block_table
+            block_table=block_table,
         )
 
         prev_hidden_states, _ = self.shared_head_norm(hidden_states, residual)

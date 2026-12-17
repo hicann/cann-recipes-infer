@@ -34,21 +34,21 @@ from transformers.modeling_layers import GradientCheckpointingLayer
 from transformers.modeling_utils import PreTrainedModel
 from transformers.utils import logging
 
-from executor.utils import superkernel_scope, npu_prefetch
+from executor.utils import align_up, superkernel_scope, npu_prefetch
 from executor.utils.stream_utils import npu_stream_switch
 from module.fuse_moe_gmm import FusedMoEGMM
 from module.utils import get_moe_num_chunks
 from executor.model_loader.weight_utils import default_weight_loader
 from executor.core.config import InferenceConfig, CommManager
 from executor.utils.common_utils import process_infer_time
-from executor.utils.forward_metadata import set_forward_metadata
+from executor.utils.forward_metadata import ParallelCommMetaData, get_forward_metadata, set_forward_metadata
 from executor.utils.profiler_context import ProfilerPhase
 from module.quantization import QuantizeMethodBase
 from module.quantization.compressed_tensors.compressed_tensors_moe_gmm import CompressedTensorW8A8Int8MoEGMMMethod
 from models.longcat_flash.afd import LongcatFlashAfdEngine
 
 from .configuration_longcat_flash import LongcatFlashConfig
-from .modeling_longcat_flash import LongcatFlashMoE, _calc_longcat_moe_mc2_hccl_buffer_size
+from .modeling_longcat_flash import LongcatFlashMoE, _calc_longcat_moe_mc2_hccl_buffer_size, _get_force_eplb_topk
 
 logger = logging.get_logger(__name__)
 
@@ -161,8 +161,7 @@ class LongcatFlashFFN(LongcatFlashMoE):
         self.gmm2_prefetch_size = self.hidden_size * self.intermediate_size * dtype_bit // \
                                 self.moe_tp_size * self.experts.experts_per_rank
 
-    def forward(self, hidden_states, is_prefill=False, cur_topk_list=None,
-                prefill_moe_global_chunks=None):
+    def forward(self, hidden_states, is_prefill=False, cur_topk_list=None):
         recv_tensor = torch.empty_like(hidden_states)
         dist.recv(recv_tensor, src=self.global_rank + self.ffn_world_size, tag=self.recv_tag)
 
@@ -184,8 +183,7 @@ class LongcatFlashFFN(LongcatFlashMoE):
         topk_indices = topk_indices.to(torch.int32)
 
         if is_prefill:
-            result = self.moe_infer_double_routing(
-                recv_tensor, topk_indices, topk_weights, prefill_moe_global_chunks)
+            result = self.moe_infer_double_routing(recv_tensor, topk_indices, topk_weights)
             dist.send(result, dst=self.global_rank + self.ffn_world_size, tag=self.send_tag)
             return result
         else:
@@ -210,13 +208,11 @@ class FFNDecoderLayer(GradientCheckpointingLayer):
         self.mlp = LongcatFlashFFN(
             config, self.infer_config, self.comm_manager, layer_idx, prefix=f"{prefix}.mlp", **kwargs)
 
-    def forward(self, hidden_states, is_prefill=False, cur_topk_list=None,
-                prefill_moe_global_chunks=None):
+    def forward(self, hidden_states, is_prefill=False, cur_topk_list=None):
         return self.mlp(
             hidden_states,
             is_prefill,
             cur_topk_list=cur_topk_list,
-            prefill_moe_global_chunks=prefill_moe_global_chunks,
         )
 
 
@@ -252,13 +248,6 @@ class FFNModel(PreTrainedModel):
         # Initialize weights and apply final processing
         self.post_init()
 
-    def get_prefill_moe_global_chunks(self, hidden_states, is_prefill):
-        if not is_prefill:
-            return None
-        moe_chunk_max_len = self.infer_config.model_config.custom_params.get("moe_chunk_max_len", 65536)
-        moe_ep_group = self.comm_manager.get_group("moe_ep_group") if self.moe_ep_size > 1 else None
-        return get_moe_num_chunks(hidden_states, moe_chunk_max_len, moe_ep_group)
-
     def forward(
         self,
         hidden_states: Optional[torch.Tensor],
@@ -266,14 +255,20 @@ class FFNModel(PreTrainedModel):
         cur_topk_list: Optional[torch.Tensor] = None,
         **kwargs,
     ):
-        prefill_moe_global_chunks = self.get_prefill_moe_global_chunks(hidden_states, is_prefill)
+        if (
+            is_prefill
+            and get_forward_metadata().parallel_comm_metadata.moe_num_chunks is None
+        ):
+            raise RuntimeError(
+                "FFN prefill requires moe_num_chunks metadata; "
+                "call preprocess_model_inputs() before forward."
+            )
         for i in range(self.moe_layer_num):
             if is_prefill:
                 hidden_states = self.layers[i](
                     hidden_states,
                     is_prefill,
                     cur_topk_list=cur_topk_list,
-                    prefill_moe_global_chunks=prefill_moe_global_chunks,
                 )
             else:
                 with superkernel_scope(self.enable_superkernel, f"scope_{i}_moe", ""):
@@ -307,6 +302,7 @@ class FFNForCausalLM(PreTrainedModel, GenerationMixin):
         self.infer_config = infer_config
         self.comm_manager = comm_manager
         self.num_experts_per_tok = config.moe_topk
+        self.decode_force_eplb_topk: Optional[torch.Tensor] = None
         self.enable_online_split_weight = True
         self.enable_weight_nz = self.infer_config.model_config.enable_weight_nz
         self.moe_ep_size = self.infer_config.parallel_config.moe_ep_size
@@ -350,15 +346,57 @@ class FFNForCausalLM(PreTrainedModel, GenerationMixin):
 
     def get_parallel_settings(self):
         self.attn_dp_size = self.infer_config.parallel_config.attn_dp_size
+        self.attn_tp_size = self.infer_config.parallel_config.attn_tp_size
         self.moe_ep_size = self.infer_config.parallel_config.moe_ep_size
         self.moe_tp_size = self.infer_config.parallel_config.moe_tp_size
 
+    def _get_prefill_moe_num_chunks(self, hidden_states):
+        moe_chunk_max_len = self.infer_config.model_config.custom_params.get(
+            "moe_chunk_max_len", 65536
+        )
+        moe_ep_group = self.comm_manager.get_group("moe_ep_group") if self.moe_ep_size > 1 else None
+        return get_moe_num_chunks(hidden_states, moe_chunk_max_len, moe_ep_group)
+
+    def _override_force_eplb_topk(self, model_inputs, is_prefill):
+        if not self.infer_config.model_config.force_eplb:
+            return
+        cur_topk_list = model_inputs.get("cur_topk_list")
+        hidden_states = model_inputs.get("hidden_states")
+        if cur_topk_list is None or hidden_states is None:
+            return
+        local_moe_tokens = hidden_states.shape[0]
+        if cur_topk_list.shape[0] == local_moe_tokens:
+            return
+        model_inputs["cur_topk_list"] = _get_force_eplb_topk(
+            self, local_moe_tokens, is_prefill, cur_topk_list.device
+        )
+
+    def preprocess_model_inputs(self, model_inputs, **kwargs):
+        """Prepare MoE chunk metadata before the FFN forward loop."""
+        model_inputs = dict(model_inputs)
+        forward_metadata = model_inputs.get("forward_metadata", get_forward_metadata())
+        is_prefill = kwargs.get(
+            "is_prefill",
+            model_inputs.get("is_prefill", forward_metadata.is_prefill),
+        )
+        parallel_comm_metadata = ParallelCommMetaData()
+        if is_prefill:
+            parallel_comm_metadata.moe_num_chunks = self._get_prefill_moe_num_chunks(
+                model_inputs["hidden_states"]
+            )
+        self._override_force_eplb_topk(model_inputs, is_prefill)
+        set_forward_metadata(
+            is_prefill=is_prefill,
+            parallel_comm_metadata=parallel_comm_metadata,
+        )
+        model_inputs["forward_metadata"] = get_forward_metadata()
+        return model_inputs
+
     def build_afd_inputs(self, num_tokens, is_prefill, dtype, device):
         """Dummy inputs for an AFD FFN-only rank; the real hidden states arrive via dist.recv."""
-        parallel_config = self.infer_config.parallel_config
         hidden_num_tokens = num_tokens
-        if is_prefill and parallel_config.attn_tp_size > 1 and parallel_config.moe_ep_size > 1:
-            hidden_num_tokens = (num_tokens + parallel_config.attn_tp_size - 1) // parallel_config.attn_tp_size
+        if is_prefill and self.attn_tp_size > 1 and self.moe_ep_size > 1:
+            hidden_num_tokens = align_up(num_tokens, self.attn_tp_size) // self.attn_tp_size
         hidden_states = torch.ones((hidden_num_tokens, self.config.hidden_size), dtype=dtype, device=device)
         return {
             "input_ids": torch.zeros(num_tokens, dtype=torch.long, device=device),

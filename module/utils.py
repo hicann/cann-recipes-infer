@@ -23,6 +23,60 @@ import torch.distributed as dist
 import torch_npu
 
 
+def get_group_max_token_count(
+    local_token_num: int,
+    device: torch.device,
+    group: Optional[dist.ProcessGroup] = None,
+) -> Optional[int]:
+    """Synchronize one local token count within its target communication group.
+
+    The caller must provide the token count for the physical layout at the
+    corresponding communication boundary.  The helper does not assume
+    contiguous global ranks or require a full-world gather.
+    """
+    if group is None or dist.get_world_size(group=group) <= 1:
+        return None
+
+    max_token_count = torch.tensor(
+        [local_token_num], dtype=torch.long, device=device
+    )
+    dist.all_reduce(
+        max_token_count,
+        op=dist.ReduceOp.MAX,
+        group=group,
+    )
+    return int(max_token_count.item())
+
+
+def build_prefill_tp_padding_metadata(
+    device: torch.device,
+    *,
+    embed=None,
+    dense=None,
+    o_proj=None,
+):
+    """Build Prefill TP padding metadata from group maximum token counts.
+
+    The caller must provide a (local_token_num, group) pair for each enabled
+    communication boundary.  The count must match the physical token layout
+    at that boundary, even when multiple boundaries share a group.  Pass
+    None for disabled boundaries.
+    """
+    from executor.utils.forward_metadata import ParallelCommMetaData
+
+    def sync_tokens(info):
+        if info is None:
+            return None
+        token_num, group = info
+        return get_group_max_token_count(token_num, device, group)
+
+    return ParallelCommMetaData(
+        embed_padded_tokens=sync_tokens(embed),
+        dense_padded_tokens=sync_tokens(dense),
+        o_proj_padded_tokens=sync_tokens(o_proj),
+    )
+
+
 def get_moe_num_chunks(
     hidden_states: torch.Tensor,
     chunk_size: int,

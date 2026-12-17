@@ -51,9 +51,9 @@ from module.linear import (
     VocabParallelEmbedding
     )
 from module.fuse_moe_gmm import FusedMoEGMM
-from module.utils import get_moe_num_chunks, split_moe_tensors
+from module.utils import build_force_eplb_topk, build_prefill_tp_padding_metadata, get_moe_num_chunks, split_moe_tensors
 from executor.model_loader.weight_utils import default_weight_loader
-from executor.utils.forward_metadata import ForwardMetaData
+from executor.utils.forward_metadata import ForwardMetaData, ParallelCommMetaData, get_forward_metadata
 from executor.core.config import InferenceConfig, CommManager
 from executor.core.kv_cache.cache_info import CacheEntry, LayerCacheInfo, ModelCacheInfo
 from module.quantization import QuantizeMethodBase
@@ -220,9 +220,16 @@ class LongcatFlashMLP(nn.Module):
                       record_gateup_event=False, record_down_event=False):
         route_prefetch = enable_down_prefetch and self.npugraph_prefetch_stream is not None
         use_dense_all_reduce = self.dense_tp_size > 1 and self.attn_tp_size > 1 and not is_prefill
+        local_num_tokens = x.shape[0]
+        padded_num_tokens = local_num_tokens
+        if is_prefill:
+            metadata_tokens = get_forward_metadata().parallel_comm_metadata.dense_padded_tokens
+            if metadata_tokens is not None:
+                padded_num_tokens = max(padded_num_tokens, metadata_tokens)
         if self.dense_tp_size > 1 and not use_dense_all_reduce:
-            num_tokens = x.shape[0]
-            x_output = torch.empty([num_tokens * self.dense_tp_size, self.hidden_size],
+            if padded_num_tokens > local_num_tokens:
+                x = F.pad(x, (0, 0, 0, padded_num_tokens - local_num_tokens), value=0)
+            x_output = torch.empty([padded_num_tokens * self.dense_tp_size, self.hidden_size],
                                     dtype=x.dtype, device=x.device)
             dist.all_gather_into_tensor(x_output, x.contiguous(),
                                         group=self.comm_manager.get_group("dense_tp_group"))
@@ -239,10 +246,12 @@ class LongcatFlashMLP(nn.Module):
             dist.all_reduce(down_proj, group=self.comm_manager.get_group("dense_tp_group"))
             mlp_res = down_proj
         elif self.dense_tp_size > 1:
-            mlp_res = down_proj.new_empty(num_tokens, down_proj.shape[-1])
+            mlp_res = down_proj.new_empty(padded_num_tokens, down_proj.shape[-1])
             dist.reduce_scatter_tensor(mlp_res, down_proj, group=self.comm_manager.get_group("dense_tp_group"))
         else:
             mlp_res = down_proj
+        if is_prefill and mlp_res.shape[0] > local_num_tokens:
+            mlp_res = mlp_res[:local_num_tokens]
 
         if record_gateup_event or record_down_event:
             return mlp_res, down_proj, dsq, gateup_event, down_event
@@ -438,12 +447,11 @@ class LongcatFlashMoE(nn.Module):
         dist.all_to_all_single(gathered_tokens, new_x, input_splits, output_splits, group=self.moe_ep_group)
         return gathered_tokens
 
-    def moe_infer_double_routing(self, x, topk_ids, topk_weight, prefill_moe_global_chunks=None):
+    def moe_infer_double_routing(self, x, topk_ids, topk_weight):
         bs_qlen, h = x.shape
         x = x.view(-1, h)
         hidden_states_list = []
-        # EP-aligned chunk count, pre-computed once at the forward entry to avoid per-layer sync.
-        global_num_chunks = prefill_moe_global_chunks
+        global_num_chunks = get_forward_metadata().parallel_comm_metadata.moe_num_chunks
         for hidden_states, topk_ids, topk_weight in zip(
                 *split_moe_tensors(x, topk_ids, topk_weight, num_chunks=global_num_chunks)):
             moe_input = hidden_states
@@ -568,15 +576,14 @@ class LongcatFlashMoE(nn.Module):
             return hidden_states, hidden_states_ordered_by_experts, gmm2_event
         return hidden_states, hidden_states_ordered_by_experts
 
-    def forward(self, hidden_states, is_prefill, cur_topk_list=None, prefill_moe_global_chunks=None):
+    def forward(self, hidden_states, is_prefill, cur_topk_list=None):
         topk_indices, topk_weights, _ = self.router(hidden_states)
         if self.force_eplb:
             topk_indices = cur_topk_list
         topk_indices = topk_indices.to(torch.int32)
 
         if is_prefill:
-            return self.moe_infer_double_routing(hidden_states, topk_indices, topk_weights,
-                                                 prefill_moe_global_chunks)
+            return self.moe_infer_double_routing(hidden_states, topk_indices, topk_weights)
         else:
             return self.moe_infer_dispatch_combine(hidden_states, topk_indices, topk_weights)[0]
 
@@ -780,8 +787,22 @@ class LongcatFlashAttention(nn.Module):
         record_prefetch_event=False,
         sp_padded_num_tokens: Optional[int] = None,
     ):
-        num_tokens = attn_output.shape[0]
+        real_num_tokens = attn_output.shape[0]
+        num_tokens = real_num_tokens
+        is_prefill = get_forward_metadata().is_prefill
+        padded_num_tokens = num_tokens
+        if self.o_proj_tp_size > 1:
+            metadata_tokens = get_forward_metadata().parallel_comm_metadata.o_proj_padded_tokens
+            if metadata_tokens is not None:
+                padded_num_tokens = max(padded_num_tokens, metadata_tokens)
         if self.o_proj_tp_size > 1 and self.attn_tp_size == 1:
+            if padded_num_tokens > num_tokens:
+                attn_output = F.pad(
+                    attn_output,
+                    (0, 0, 0, padded_num_tokens - num_tokens),
+                    value=0,
+                )
+                num_tokens = padded_num_tokens
             attn_output = attn_output.view(num_tokens, self.o_proj_tp_size, -1).transpose(1, 0).contiguous().view(-1)
             all2all_output = torch.empty_like(attn_output)
             dist.all_to_all_single(all2all_output, attn_output,
@@ -795,17 +816,21 @@ class LongcatFlashAttention(nn.Module):
             prefetch_event = torch.npu.current_stream().record_event()
         if self.o_proj_tp_size > 1:
             if self.use_attn_sp and sp_padded_num_tokens is not None:
-                padding_size = sp_padded_num_tokens - attn_output.shape[0]
+                padded_num_tokens = max(padded_num_tokens, sp_padded_num_tokens)
+                padding_size = padded_num_tokens - attn_output.shape[0]
                 if padding_size > 0:
                     attn_output = F.pad(attn_output, (0, 0, 0, padding_size), value=0)
                 reduce_scatter_output = torch.empty(
-                    (sp_padded_num_tokens // self.o_proj_tp_size, attn_output.size()[1]),
+                    (padded_num_tokens // self.o_proj_tp_size, attn_output.size()[1]),
                     dtype=attn_output.dtype, device=attn_output.device
                 )
                 dist.reduce_scatter_tensor(reduce_scatter_output, attn_output,
                                            group=self.comm_manager.get_group("o_proj_tp_group"))
                 attn_output = reduce_scatter_output
             elif self.attn_tp_size > 1:
+                padding_size = padded_num_tokens - attn_output.shape[0]
+                if padding_size > 0:
+                    attn_output = F.pad(attn_output, (0, 0, 0, padding_size), value=0)
                 dist.all_reduce(attn_output, group=self.attn_tp_group)
             else:
                 reduce_scatter_output = torch.empty(
@@ -816,6 +841,8 @@ class LongcatFlashAttention(nn.Module):
                                            group=self.comm_manager.get_group("o_proj_tp_group"))
                 attn_output = reduce_scatter_output
 
+        if is_prefill and not self.use_attn_sp and attn_output.shape[0] > real_num_tokens:
+            attn_output = attn_output[:real_num_tokens]
         if record_prefetch_event:
             return attn_output.view(attn_output.shape[0], -1), o_proj, prefetch_event
         return attn_output.view(attn_output.shape[0], -1), o_proj
@@ -1279,7 +1306,6 @@ class LongcatFlashDecoderLayer(GradientCheckpointingLayer):
         cur_topk_list: Optional[torch.Tensor] = None,
         next_layer: Optional['LongcatFlashDecoderLayer'] = None,
         block_table: Optional[Dict[str, torch.Tensor]] = None,
-        prefill_moe_global_chunks: Optional[int] = None,
         **kwargs: Unpack[FlashAttentionKwargs],
     ) -> tuple[torch.FloatTensor, Optional[tuple[torch.FloatTensor, torch.FloatTensor]]]:
         if (self.enable_multi_streams > 0) and not is_prefill:
@@ -1327,8 +1353,7 @@ class LongcatFlashDecoderLayer(GradientCheckpointingLayer):
                         dist.recv(shortcut_mlp_output, src=(self.global_rank - self.ffn_world_size), tag=self.recv_tag)
                 else:
                     # shortcut output (MoE output)
-                    shortcut_mlp_output = self.mlp(hidden_states, is_prefill, cur_topk_list=cur_topk_list,
-                                                   prefill_moe_global_chunks=prefill_moe_global_chunks)
+                    shortcut_mlp_output = self.mlp(hidden_states, is_prefill, cur_topk_list=cur_topk_list)
 
             hidden_states, _, _ = self.mlps[i](hidden_states, is_prefill=is_prefill)
             if i == 1:
@@ -1569,23 +1594,40 @@ class LongcatFlashModel(LongcatFlashPreTrainedModel):
         # Initialize weights and apply final processing
         self.post_init()
 
-    def calc_input_embeddings(self, input_ids, is_prefill=False):
+    def calc_input_embeddings(self, input_ids, is_prefill=False, forward_metadata=None):
         num_tokens = input_ids.shape[0]
         sp_prefill = is_prefill and self.use_attn_sp
         seq_length_unpad = num_tokens
+        embed_padded_num_tokens = None
+        if is_prefill and forward_metadata is not None:
+            embed_padded_num_tokens = (
+                forward_metadata.parallel_comm_metadata.embed_padded_tokens
+            )
         if sp_prefill:
-            padding_size = align_up(num_tokens, self.attn_tp_size) - num_tokens
+            sp_padded_num_tokens = align_up(num_tokens, self.attn_tp_size)
+            sp_local_num_tokens = sp_padded_num_tokens // self.attn_tp_size
+            gather_num_tokens = sp_padded_num_tokens
+            if embed_padded_num_tokens is not None:
+                gather_num_tokens = max(gather_num_tokens, embed_padded_num_tokens)
+            padding_size = gather_num_tokens - num_tokens
             if padding_size > 0:
                 input_ids = F.pad(input_ids, (0, padding_size), value=0)
             num_tokens = input_ids.shape[0]
             attn_tp_rank = self.comm_manager.get_rank("attn_tp_group")
-            attn_local_num_tokens = num_tokens // self.attn_tp_size
-            local_start = attn_tp_rank * attn_local_num_tokens
-            valid_tokens = max(0, min(seq_length_unpad - local_start, attn_local_num_tokens))
+            sp_local_start = attn_tp_rank * sp_local_num_tokens
+            valid_tokens = max(0, min(seq_length_unpad - sp_local_start, sp_local_num_tokens))
+
+        if is_prefill and not sp_prefill:
+            if embed_padded_num_tokens is not None and embed_padded_num_tokens > num_tokens:
+                input_ids = F.pad(
+                    input_ids,
+                    (0, embed_padded_num_tokens - num_tokens),
+                    value=0,
+                )
+                num_tokens = embed_padded_num_tokens
 
         if self.embed_tp_size > 1:
             embed_tp_group = self.comm_manager.get_group("embed_tp_group")
-            local_num_tokens = num_tokens
             if self.embed_tp_size == self.attn_tp_size or (sp_prefill and self.embed_tp_size < self.attn_tp_size):
                 embed_input_ids = input_ids
             else:
@@ -1594,18 +1636,13 @@ class LongcatFlashModel(LongcatFlashPreTrainedModel):
                         f"{self.embed_tp_size=} must be divisible by {self.attn_tp_size=} "
                         "when attention SP is enabled."
                     )
-                if is_prefill:
-                    max_num_tokens = torch.tensor([local_num_tokens], dtype=torch.long, device=input_ids.device)
-                    dist.all_reduce(max_num_tokens, op=dist.ReduceOp.MAX, group=embed_tp_group)
-                    max_num_tokens = int(max_num_tokens.item())
-                    padded_input_ids = input_ids
-                    if local_num_tokens < max_num_tokens:
-                        padded_input_ids = F.pad(input_ids, (0, max_num_tokens - local_num_tokens), value=0)
-                    embed_input_ids = input_ids.new_empty(max_num_tokens * self.embed_tp_size)
-                    dist.all_gather_into_tensor(embed_input_ids, padded_input_ids, group=embed_tp_group)
-                else:
-                    embed_input_ids = input_ids.new_empty(local_num_tokens * self.embed_tp_size)
-                    dist.all_gather_into_tensor(embed_input_ids, input_ids, group=embed_tp_group)
+                if is_prefill and embed_padded_num_tokens is None:
+                    raise RuntimeError(
+                        "LongCat-Flash Embed TP Prefill requires embed_padded_tokens metadata."
+                    )
+                max_num_tokens = embed_padded_num_tokens if is_prefill else num_tokens
+                embed_input_ids = input_ids.new_empty(max_num_tokens * self.embed_tp_size)
+                dist.all_gather_into_tensor(embed_input_ids, input_ids, group=embed_tp_group)
                 if sp_prefill:
                     allgather_ratio = self.embed_tp_size // self.attn_tp_size
                     embed_input_ids = embed_input_ids.view(
@@ -1620,7 +1657,7 @@ class LongcatFlashModel(LongcatFlashPreTrainedModel):
             inputs_embeds = self.embed_tokens(new_input_ids_per_rank) * mask.unsqueeze(-1)
             if sp_prefill:
                 if self.embed_tp_size == self.attn_tp_size:
-                    inputs_embeds_attn = inputs_embeds.new_empty(attn_local_num_tokens, inputs_embeds.shape[-1])
+                    inputs_embeds_attn = inputs_embeds.new_empty(sp_local_num_tokens, inputs_embeds.shape[-1])
                     dist.reduce_scatter_tensor(inputs_embeds_attn, inputs_embeds, group=embed_tp_group)
                     inputs_embeds = inputs_embeds_attn
                 else:
@@ -1638,26 +1675,26 @@ class LongcatFlashModel(LongcatFlashPreTrainedModel):
                             "when attention SP is enabled."
                         )
                     inputs_embeds = inputs_embeds[
-                        local_start:local_start + attn_local_num_tokens
+                        sp_local_start:sp_local_start + sp_local_num_tokens
                     ].contiguous()
             elif self.embed_tp_size == self.attn_tp_size:
                 dist.all_reduce(inputs_embeds, group=embed_tp_group)
-            elif is_prefill:
-                inputs_embeds_attn = inputs_embeds.new_empty(max_num_tokens, inputs_embeds.shape[-1])
-                dist.reduce_scatter_tensor(inputs_embeds_attn, inputs_embeds, group=embed_tp_group)
-                inputs_embeds = inputs_embeds_attn[:local_num_tokens]
             else:
-                inputs_embeds_attn = inputs_embeds.new_empty(local_num_tokens, inputs_embeds.shape[-1])
+                inputs_embeds_attn = inputs_embeds.new_empty(max_num_tokens, inputs_embeds.shape[-1])
                 dist.reduce_scatter_tensor(inputs_embeds_attn, inputs_embeds, group=embed_tp_group)
                 inputs_embeds = inputs_embeds_attn
         else:
             inputs_embeds = self.embed_tokens(input_ids)
             if sp_prefill:
                 inputs_embeds = inputs_embeds[
-                    local_start:local_start + attn_local_num_tokens
+                    sp_local_start:sp_local_start + sp_local_num_tokens
                 ].contiguous()
         if sp_prefill:
-            return _trim_attn_sp_padding(inputs_embeds, valid_tokens, attn_local_num_tokens)
+            if inputs_embeds.shape[0] > sp_local_num_tokens:
+                inputs_embeds = inputs_embeds[:sp_local_num_tokens].contiguous()
+            return _trim_attn_sp_padding(inputs_embeds, valid_tokens, sp_local_num_tokens)
+        if is_prefill:
+            inputs_embeds = inputs_embeds[:seq_length_unpad]
         return inputs_embeds
 
     def prepare_inputs_for_layer_from_metadata(
@@ -1667,7 +1704,7 @@ class LongcatFlashModel(LongcatFlashPreTrainedModel):
         forward_metadata: ForwardMetaData,
     ):
         is_prefill = forward_metadata.is_prefill
-        hidden_states = self.calc_input_embeddings(input_ids, is_prefill)
+        hidden_states = self.calc_input_embeddings(input_ids, is_prefill, forward_metadata)
         if is_prefill:
             kv_len = forward_metadata.kv_len
             actual_seq_lengths_kv = forward_metadata.actual_seq_lengths_cu_kv
@@ -1683,12 +1720,17 @@ class LongcatFlashModel(LongcatFlashPreTrainedModel):
         )
         return hidden_states, kv_len, position_embeddings, actual_seq_lengths_kv
 
-    def get_prefill_moe_global_chunks(self, hidden_states, is_prefill):
+    def _set_prefill_moe_metadata(self, hidden_states, is_prefill, forward_metadata):
         if not is_prefill or self.enable_afd:
-            return None
+            return
         moe_chunk_max_len = self.infer_config.model_config.custom_params.get("moe_chunk_max_len", 65536)
-        moe_ep_group = self.comm_manager.get_group("moe_ep_group") if self.moe_ep_size > 1 else None
-        return get_moe_num_chunks(hidden_states, moe_chunk_max_len, moe_ep_group)
+        moe_ep_group = (
+            self.comm_manager.get_group("moe_ep_group")
+            if self.moe_ep_size > 1 and self.attn_dp_size > 1
+            else None
+        )
+        moe_num_chunks = get_moe_num_chunks(hidden_states, moe_chunk_max_len, moe_ep_group)
+        forward_metadata.parallel_comm_metadata.moe_num_chunks = moe_num_chunks
 
     def forward(
         self,
@@ -1722,7 +1764,7 @@ class LongcatFlashModel(LongcatFlashPreTrainedModel):
         if isinstance(block_table, dict):
             block_table = block_table.get("FullAttention")
 
-        prefill_moe_global_chunks = self.get_prefill_moe_global_chunks(hidden_states, is_prefill)
+        self._set_prefill_moe_metadata(hidden_states, is_prefill, forward_metadata)
         for i, decoder_layer in enumerate(self.layers[: self.config.num_hidden_layers]):
             hidden_states, residual = decoder_layer(
                 hidden_states,
@@ -1738,7 +1780,6 @@ class LongcatFlashModel(LongcatFlashPreTrainedModel):
                 cur_topk_list=cur_topk_list,
                 block_table=block_table,
                 next_layer=self.layers[i + 1] if i < self.config.num_hidden_layers - 1 else None,
-                prefill_moe_global_chunks=prefill_moe_global_chunks,
             )
 
         if self.npugraph_prefetch_stream is not None and not is_prefill:
@@ -1775,6 +1816,26 @@ def _calc_longcat_moe_mc2_hccl_buffer_size(
     return calc_moe_hccl_buffer_size(runner_settings, config, is_full_mesh_v2=False)
 
 
+def _get_force_eplb_topk(self, local_moe_tokens: int, is_prefill: bool, device: torch.device) -> torch.Tensor:
+    cached = None if is_prefill else self.decode_force_eplb_topk
+    if cached is not None and cached.shape[0] == local_moe_tokens and cached.device == device:
+        return cached
+
+    topk = build_force_eplb_topk(
+        local_moe_tokens=local_moe_tokens,
+        num_experts=self.num_experts,
+        num_experts_per_tok=self.num_experts_per_tok,
+        moe_ep_size=self.moe_ep_size,
+        moe_tp_size=self.moe_tp_size,
+        global_rank=dist.get_rank(),
+        is_prefill=is_prefill,
+        device=device,
+    )
+    if not is_prefill:
+        self.decode_force_eplb_topk = topk
+    return topk
+
+
 class LongcatFlashForCausalLM(LongcatFlashPreTrainedModel):
     _tied_weights_keys = ["lm_head.weight"]
     _tp_plan = {"lm_head": "colwise_rep"}
@@ -1793,6 +1854,7 @@ class LongcatFlashForCausalLM(LongcatFlashPreTrainedModel):
         self.top_k = config.moe_topk
         self.num_experts_per_tok = config.moe_topk
         self.force_eplb = self.infer_config.model_config.force_eplb
+        self.decode_force_eplb_topk: Optional[torch.Tensor] = None
         self.enable_afd = custom_params.get("enable_afd", False)
         self.requires_global_timing_barrier = not self.enable_afd
         self.is_mtp = is_mtp
@@ -1808,6 +1870,17 @@ class LongcatFlashForCausalLM(LongcatFlashPreTrainedModel):
         )
         self.experts_per_rank = self.num_experts // self.moe_ep_size
         self.get_parallel_settings()
+        # Non-SP embedding groups can cross Attention-DP boundaries in either
+        # TP-size ordering, so synchronize their token count before all-gather.
+        self.enable_embed_tp_padding = (
+            self.embed_tp_size > 1
+            and (
+                self.embed_tp_size > self.attn_tp_size
+                or (self.embed_tp_size < self.attn_tp_size and not self.use_attn_sp)
+            )
+        )
+        self.enable_dense_tp_padding = self.dense_tp_size > 1 and self.attn_dp_size > 1
+        self.enable_o_proj_tp_padding = self.o_proj_tp_size > 1 and self.attn_dp_size > 1
         self.init_parallel_comm_group(self.comm_manager)
 
         self.block_size = self.infer_config.scheduler_config.block_size
@@ -1822,6 +1895,59 @@ class LongcatFlashForCausalLM(LongcatFlashPreTrainedModel):
         )
         # Initialize weights and apply final processing
         self.post_init()
+
+    def _get_prefill_tp_padding_metadata(
+        self,
+        input_ids: torch.Tensor,
+        forward_metadata: ForwardMetaData,
+    ) -> ParallelCommMetaData:
+        """Build Prefill TP padding metadata for each target communication group."""
+        if not forward_metadata.is_prefill:
+            return ParallelCommMetaData()
+        if not (self.enable_embed_tp_padding or self.enable_dense_tp_padding or self.enable_o_proj_tp_padding):
+            return ParallelCommMetaData()
+
+        # Only local SP alignment persists after embedding. The embed-group
+        # maximum applies to the temporary AllGather buffer.
+        local_tokens = input_ids.shape[0]
+        dense_tokens = local_tokens
+        if self.use_attn_sp:
+            local_tokens = align_up(local_tokens, self.attn_tp_size)
+            dense_tokens = local_tokens // self.attn_tp_size
+
+        get_group = self.comm_manager.get_group
+        return build_prefill_tp_padding_metadata(
+            input_ids.device,
+            embed=(local_tokens, get_group("embed_tp_group")) if self.enable_embed_tp_padding else None,
+            dense=(dense_tokens, get_group("dense_tp_group")) if self.enable_dense_tp_padding else None,
+            o_proj=(local_tokens, get_group("o_proj_tp_group")) if self.enable_o_proj_tp_padding else None,
+        )
+
+    def preprocess_model_inputs(self, model_inputs: Dict, **kwargs):
+        """Populate model-owned Prefill TP communication metadata."""
+        model_inputs = dict(model_inputs)
+        forward_metadata = model_inputs["forward_metadata"]
+        forward_metadata.parallel_comm_metadata = self._get_prefill_tp_padding_metadata(
+            model_inputs["input_ids"],
+            forward_metadata,
+        )
+        self._override_force_eplb_topk(model_inputs, forward_metadata)
+        return model_inputs
+
+    def _override_force_eplb_topk(self, model_inputs: Dict, forward_metadata) -> None:
+        if self.is_mtp or not self.force_eplb:
+            return
+        cur_topk_list = model_inputs.get("cur_topk_list")
+        if cur_topk_list is None:
+            return
+        moe_num_tokens = model_inputs["input_ids"].shape[0]
+        if forward_metadata.is_prefill and self.use_attn_sp:
+            moe_num_tokens = align_up(moe_num_tokens, self.attn_tp_size) // self.attn_tp_size
+        if cur_topk_list.shape[0] == moe_num_tokens:
+            return
+        model_inputs["cur_topk_list"] = _get_force_eplb_topk(
+            self, moe_num_tokens, forward_metadata.is_prefill, cur_topk_list.device
+        )
 
     def check_model_settings(self):
         custom_params = self.infer_config.model_config.custom_params
@@ -2380,23 +2506,40 @@ class LongcatFlashModelMTP(LongcatFlashForCausalLM):
         # prev_hidden_states and input_hidden_state feature fusion
         self.eh_proj = ReplicatedLinear(2 * config.hidden_size, config.hidden_size, bias=False)
 
-    def calc_input_embeddings(self, input_ids, is_prefill=False):
+    def calc_input_embeddings(self, input_ids, is_prefill=False, forward_metadata=None):
         num_tokens = input_ids.shape[0]
         sp_prefill = is_prefill and self.use_attn_sp
         seq_length_unpad = num_tokens
+        embed_padded_num_tokens = None
+        if is_prefill and forward_metadata is not None:
+            embed_padded_num_tokens = (
+                forward_metadata.parallel_comm_metadata.embed_padded_tokens
+            )
         if sp_prefill:
-            padding_size = align_up(num_tokens, self.attn_tp_size) - num_tokens
+            sp_padded_num_tokens = align_up(num_tokens, self.attn_tp_size)
+            sp_local_num_tokens = sp_padded_num_tokens // self.attn_tp_size
+            gather_num_tokens = sp_padded_num_tokens
+            if embed_padded_num_tokens is not None:
+                gather_num_tokens = max(gather_num_tokens, embed_padded_num_tokens)
+            padding_size = gather_num_tokens - num_tokens
             if padding_size > 0:
                 input_ids = F.pad(input_ids, (0, padding_size), value=0)
             num_tokens = input_ids.shape[0]
             attn_tp_rank = self.comm_manager.get_rank("attn_tp_group")
-            attn_local_num_tokens = num_tokens // self.attn_tp_size
-            local_start = attn_tp_rank * attn_local_num_tokens
-            valid_tokens = max(0, min(seq_length_unpad - local_start, attn_local_num_tokens))
+            sp_local_start = attn_tp_rank * sp_local_num_tokens
+            valid_tokens = max(0, min(seq_length_unpad - sp_local_start, sp_local_num_tokens))
+
+        if is_prefill and not sp_prefill:
+            if embed_padded_num_tokens is not None and embed_padded_num_tokens > num_tokens:
+                input_ids = F.pad(
+                    input_ids,
+                    (0, embed_padded_num_tokens - num_tokens),
+                    value=0,
+                )
+                num_tokens = embed_padded_num_tokens
 
         if self.embed_tp_size > 1:
             embed_tp_group = self.comm_manager.get_group("embed_tp_group")
-            local_num_tokens = num_tokens
             if self.embed_tp_size == self.attn_tp_size or (sp_prefill and self.embed_tp_size < self.attn_tp_size):
                 embed_input_ids = input_ids
             else:
@@ -2405,18 +2548,13 @@ class LongcatFlashModelMTP(LongcatFlashForCausalLM):
                         f"{self.embed_tp_size=} must be divisible by {self.attn_tp_size=} "
                         "when attention SP is enabled."
                     )
-                if is_prefill:
-                    max_num_tokens = torch.tensor([local_num_tokens], dtype=torch.long, device=input_ids.device)
-                    dist.all_reduce(max_num_tokens, op=dist.ReduceOp.MAX, group=embed_tp_group)
-                    max_num_tokens = int(max_num_tokens.item())
-                    padded_input_ids = input_ids
-                    if local_num_tokens < max_num_tokens:
-                        padded_input_ids = F.pad(input_ids, (0, max_num_tokens - local_num_tokens), value=0)
-                    embed_input_ids = input_ids.new_empty(max_num_tokens * self.embed_tp_size)
-                    dist.all_gather_into_tensor(embed_input_ids, padded_input_ids, group=embed_tp_group)
-                else:
-                    embed_input_ids = input_ids.new_empty(local_num_tokens * self.embed_tp_size)
-                    dist.all_gather_into_tensor(embed_input_ids, input_ids, group=embed_tp_group)
+                if is_prefill and embed_padded_num_tokens is None:
+                    raise RuntimeError(
+                        "LongCat-Flash MTP Embed TP Prefill requires embed_padded_tokens metadata."
+                    )
+                max_num_tokens = embed_padded_num_tokens if is_prefill else num_tokens
+                embed_input_ids = input_ids.new_empty(max_num_tokens * self.embed_tp_size)
+                dist.all_gather_into_tensor(embed_input_ids, input_ids, group=embed_tp_group)
                 if sp_prefill:
                     allgather_ratio = self.embed_tp_size // self.attn_tp_size
                     embed_input_ids = embed_input_ids.view(
@@ -2431,7 +2569,7 @@ class LongcatFlashModelMTP(LongcatFlashForCausalLM):
             inputs_embeds = self.embed_tokens(new_input_ids_per_rank) * mask.unsqueeze(-1)
             if sp_prefill:
                 if self.embed_tp_size == self.attn_tp_size:
-                    inputs_embeds_attn = inputs_embeds.new_empty(attn_local_num_tokens, inputs_embeds.shape[-1])
+                    inputs_embeds_attn = inputs_embeds.new_empty(sp_local_num_tokens, inputs_embeds.shape[-1])
                     dist.reduce_scatter_tensor(inputs_embeds_attn, inputs_embeds, group=embed_tp_group)
                     inputs_embeds = inputs_embeds_attn
                 else:
@@ -2449,26 +2587,26 @@ class LongcatFlashModelMTP(LongcatFlashForCausalLM):
                             "when attention SP is enabled."
                         )
                     inputs_embeds = inputs_embeds[
-                        local_start:local_start + attn_local_num_tokens
+                        sp_local_start:sp_local_start + sp_local_num_tokens
                     ].contiguous()
             elif self.embed_tp_size == self.attn_tp_size:
                 dist.all_reduce(inputs_embeds, group=embed_tp_group)
-            elif is_prefill:
-                inputs_embeds_attn = inputs_embeds.new_empty(max_num_tokens, inputs_embeds.shape[-1])
-                dist.reduce_scatter_tensor(inputs_embeds_attn, inputs_embeds, group=embed_tp_group)
-                inputs_embeds = inputs_embeds_attn[:local_num_tokens]
             else:
-                inputs_embeds_attn = inputs_embeds.new_empty(local_num_tokens, inputs_embeds.shape[-1])
+                inputs_embeds_attn = inputs_embeds.new_empty(max_num_tokens, inputs_embeds.shape[-1])
                 dist.reduce_scatter_tensor(inputs_embeds_attn, inputs_embeds, group=embed_tp_group)
                 inputs_embeds = inputs_embeds_attn
         else:
             inputs_embeds = self.embed_tokens(input_ids)
             if sp_prefill:
                 inputs_embeds = inputs_embeds[
-                    local_start:local_start + attn_local_num_tokens
+                    sp_local_start:sp_local_start + sp_local_num_tokens
                 ].contiguous()
         if sp_prefill:
-            return _trim_attn_sp_padding(inputs_embeds, valid_tokens, attn_local_num_tokens)
+            if inputs_embeds.shape[0] > sp_local_num_tokens:
+                inputs_embeds = inputs_embeds[:sp_local_num_tokens].contiguous()
+            return _trim_attn_sp_padding(inputs_embeds, valid_tokens, sp_local_num_tokens)
+        if is_prefill:
+            inputs_embeds = inputs_embeds[:seq_length_unpad]
         return inputs_embeds
 
     def slice_attn_sp_prev_hidden_states(self, prev_hidden_states, seq_length_unpad, is_prefill: bool):
@@ -2498,7 +2636,7 @@ class LongcatFlashModelMTP(LongcatFlashForCausalLM):
             raise RuntimeError("LongCat-Flash MTP requires prev_hidden_states from the main model.")
 
         is_prefill = forward_metadata.is_prefill
-        hidden_states = self.calc_input_embeddings(input_ids, is_prefill)
+        hidden_states = self.calc_input_embeddings(input_ids, is_prefill, forward_metadata)
         prev_hidden_states = prev_hidden_states.view(-1, prev_hidden_states.shape[-1])
         prev_hidden_states = self.slice_attn_sp_prev_hidden_states(prev_hidden_states, input_ids.shape[0], is_prefill)
 

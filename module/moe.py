@@ -28,6 +28,7 @@ from executor.utils.stream_utils import (
     create_event,
 )
 from executor.utils import npu_wait_tensor
+from executor.utils.forward_metadata import get_forward_metadata
 from module.fuse_moe_gmm import FusedMoEGMM
 from module.fuse_shared_expert import FusedSharedExpert
 from module.linear import ReplicatedLinear
@@ -724,9 +725,11 @@ class MoE(nn.Module):
             return output
 
         if is_prefill:
-            prefill_moe_global_chuncks = kwargs.get("prefill_moe_global_chunks")
+            prefill_moe_global_chunks = get_forward_metadata().parallel_comm_metadata.moe_num_chunks
+            if prefill_moe_global_chunks is None:
+                prefill_moe_global_chunks = kwargs.get("prefill_moe_global_chunks")
             return self._moe_infer_double_routing(hidden_states, topk_idx, topk_weight, hidden_states_share,
-                                                  shared_expert_events, prefill_moe_global_chuncks)
+                                                  shared_expert_events, prefill_moe_global_chunks)
 
         return self._moe_infer_dispatch_combine(hidden_states, topk_idx, topk_weight, hidden_states_share,
                                                 moe_events, shared_merged_x, pertoken_scale, engram_resource_events)

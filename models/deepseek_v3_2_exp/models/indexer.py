@@ -36,7 +36,7 @@ import custom_ops
 
 from executor.core.config import InferenceConfig, CommManager
 from executor.utils import npu_stream_switch as npu_stream_switch_gegraph, npu_wait_tensor, get_had_pow2
-from executor.utils.forward_metadata import PrefillCPMetaData
+from executor.utils.forward_metadata import ForwardMetaData
 from executor.utils.stream_utils import (
     record_event,
     wait_event,
@@ -127,41 +127,27 @@ class Indexer(nn.Module):
         self,
         x: torch.Tensor,
         qr: torch.Tensor,
-        actual_seq_lengths_kv: torch.Tensor,
-        kv_len: torch.Tensor,
         cos_sin: torch.Tensor,
-        position_ids: torch.Tensor,
         query_states: torch.Tensor,
-        slot_mapping: torch.Tensor,
-        block_table: Optional[torch.Tensor] = None,
-        actual_seq_lengths_q: Optional[torch.Tensor] = None,
-        cp_metadata: Optional[PrefillCPMetaData] = None,
+        forward_metadata: ForwardMetaData,
         c8_input_dict: Optional[Dict] = None,
         indexer_key_cache: Optional[torch.Tensor] = None,
         indexer_key_scale_cache: Optional[torch.Tensor] = None,
-        is_prefill: bool = True,
     ):
         input_args = {
             "x": x,
             "qr": qr,
-            "actual_seq_lengths_kv": actual_seq_lengths_kv,
-            "kv_len": kv_len,
             "cos_sin": cos_sin,
-            "position_ids": position_ids,
             "query_states": query_states,
-            "slot_mapping": slot_mapping,
-            "block_table": block_table,
-            "actual_seq_lengths_q": actual_seq_lengths_q,
-            "cp_metadata": cp_metadata,
             "c8_input_dict": c8_input_dict,
             "indexer_key_cache": indexer_key_cache,
             "indexer_key_scale_cache": indexer_key_scale_cache,
-            "is_prefill": is_prefill,
+            "forward_metadata": forward_metadata,
         }
 
         # indexer_prolog_pypto fusion ops only enabled under W8A8C8 scenario in decode stage
         enable_indexer_prolog_pypto = self.enable_pypto and self.kv_cache_quant_mode == "int8"
-        if is_prefill or not enable_indexer_prolog_pypto:
+        if forward_metadata.is_prefill or not enable_indexer_prolog_pypto:
             forward_func = self.prefill_decode_ascendc
         else:
             import custom_pypto
@@ -173,21 +159,17 @@ class Indexer(nn.Module):
         self,
         x: torch.Tensor,
         qr: torch.Tensor,
-        actual_seq_lengths_kv: torch.Tensor,
-        kv_len: torch.Tensor,
         cos_sin: torch.Tensor,
-        position_ids: torch.Tensor,
         query_states: torch.Tensor,
-        slot_mapping: torch.Tensor,
-        block_table: Optional[torch.Tensor] = None,
-        actual_seq_lengths_q: Optional[torch.Tensor] = None,
-        cp_metadata: Optional[PrefillCPMetaData] = None,
+        forward_metadata: ForwardMetaData,
         c8_input_dict: Optional[Dict] = None,
         indexer_key_cache: Optional[torch.Tensor] = None,
         indexer_key_scale_cache: Optional[torch.Tensor] = None,
-        is_prefill: bool = True,
     ):
         token_num = x.shape[0]
+        actual_seq_lengths_kv = forward_metadata.actual_seq_lengths_kv
+        actual_seq_lengths_q = forward_metadata.actual_seq_lengths_cu_q
+        slot_mapping = forward_metadata.slot_mapping["FullAttention"]
         cos, sin = cos_sin
         cos = cos.view(-1, 1, 1, self.rope_head_dim)
         sin = sin.view(-1, 1, 1, self.rope_head_dim)
@@ -229,8 +211,7 @@ class Indexer(nn.Module):
         li_ops_input.update({"actual_seq_lengths_query": actual_seq_lengths_q,
                             "actual_seq_lengths_kv": actual_seq_lengths_kv,
                             "k": key_states,
-                            "block_table": block_table,
-                            "is_prefill": is_prefill,
+                            "forward_metadata": forward_metadata,
                             })
         li_ops_input.update({"q": q, "weights": weights})
         return indexer_func(**li_ops_input)
@@ -239,22 +220,20 @@ class Indexer(nn.Module):
         self,
         x: torch.Tensor,
         qr: torch.Tensor,
-        actual_seq_lengths_kv: torch.Tensor,
-        kv_len: torch.Tensor,
         cos_sin: torch.Tensor,
-        position_ids: torch.Tensor,
         query_states: torch.Tensor,
-        slot_mapping: torch.Tensor,
-        block_table: Optional[torch.Tensor] = None,
-        actual_seq_lengths_q: Optional[torch.Tensor] = None,
-        cp_metadata: Optional[PrefillCPMetaData] = None,
+        forward_metadata: ForwardMetaData,
         c8_input_dict: Optional[Dict] = None,
         indexer_key_cache: Optional[torch.Tensor] = None,
         indexer_key_scale_cache: Optional[torch.Tensor] = None,
-        is_prefill: bool = True,
     ):
+        is_prefill = forward_metadata.is_prefill
+        actual_seq_lengths_kv = forward_metadata.actual_seq_lengths_kv
+        actual_seq_lengths_q = forward_metadata.actual_seq_lengths_cu_q
+        cp_metadata = forward_metadata.cp_metadata
+        enable_cp = cp_metadata is not None and cp_metadata.enabled
+        slot_mapping = None if enable_cp else forward_metadata.slot_mapping["FullAttention"]
         token_num = x.shape[0]
-        enable_cp = cp_metadata is not None and getattr(cp_metadata, "enabled", False)
         cos, sin = cos_sin
         cos = cos.view(-1, 1, 1, self.rope_head_dim)
         sin = sin.view(-1, 1, 1, self.rope_head_dim)
@@ -461,9 +440,8 @@ class Indexer(nn.Module):
         indexer_input.update({"actual_seq_lengths_query": actual_seq_lengths_q,
                             "actual_seq_lengths_kv": actual_seq_lengths_kv,
                             "k": key_states,
-                            "block_table": block_table,
                             "k_proj": k_proj,
-                            "is_prefill": is_prefill,
+                            "forward_metadata": forward_metadata,
                             })
 
         if enable_npugraph_and_multistream:
@@ -511,10 +489,15 @@ class Indexer(nn.Module):
         weights: torch.Tensor,
         actual_seq_lengths_query: torch.Tensor,
         actual_seq_lengths_kv: torch.Tensor,
-        block_table: Optional[torch.Tensor] = None,
-        is_prefill: bool = True,
+        forward_metadata: ForwardMetaData,
         **kwargs
     ):
+        is_prefill = forward_metadata.is_prefill
+        cp_metadata = forward_metadata.cp_metadata
+        if is_prefill and cp_metadata is not None and cp_metadata.enabled:
+            block_table = cp_metadata.global_block_table["FullAttention"]
+        else:
+            block_table = forward_metadata.block_table["FullAttention"]
         use_pto = self.enable_pypto and not is_prefill and not self.kv_cache_quant_mode == "int8"
         if not use_pto:
             q = q.view(-1, self.n_heads, self.head_dim)

@@ -13,7 +13,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from typing import Optional, Dict
 import torch
 
@@ -81,6 +81,29 @@ class PrefillCPMetaData:
 
 
 @dataclass
+class ParallelCommMetaData:
+    """Per-forward metadata for model-owned parallel communication.
+
+    - TP token alignment: Maximum token rows required by each TP communication
+      boundary.
+    - MoE chunk rounds: Number of synchronized Prefill MoE collective rounds,
+      independent of token-dimension padding.
+    - MTP Prefill: May carry a separate ``ForwardMetaData`` because its
+      ``kv_len`` has different semantics. The framework synchronizes this
+      communication metadata for global consumers.
+    """
+
+    # Maximum token rows used by the corresponding TP collective. ``None``
+    # means that the path is not enabled for the current forward.
+    embed_padded_tokens: Optional[int] = None
+    dense_padded_tokens: Optional[int] = None
+    o_proj_padded_tokens: Optional[int] = None
+
+    # Number of synchronized MoE chunk rounds for the current Prefill.
+    moe_num_chunks: Optional[int] = None
+
+
+@dataclass
 class ForwardMetaData:
     """Metadata passed during model forward pass"""
     is_prefill: bool = False
@@ -99,6 +122,9 @@ class ForwardMetaData:
     block_table: Optional[Dict[str, torch.Tensor]] = None
     slot_mapping: Optional[Dict[str, torch.Tensor]] = None
     cp_metadata: Optional[PrefillCPMetaData] = None
+    parallel_comm_metadata: ParallelCommMetaData = field(
+        default_factory=ParallelCommMetaData
+    )
 
 _forward_metadata = ForwardMetaData()
 

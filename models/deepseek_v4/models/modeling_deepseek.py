@@ -49,7 +49,7 @@ from executor.utils.stream_utils import (
     limit_core_num, npu_stream_switch, record_event, wait_event, record_stream)
 from executor.core.config import InferenceConfig, CommManager, PlatformVersion
 from executor.core.kv_cache.cache_info import CacheEntry, LayerCacheInfo, ModelCacheInfo
-from executor.utils.forward_metadata import ForwardMetaData
+from executor.utils.forward_metadata import ForwardMetaData, ParallelCommMetaData, get_forward_metadata
 from module.linear import (
     ColumnParallelLinear,
     ReplicatedLinear,
@@ -58,7 +58,7 @@ from module.linear import (
     )
 from module.fuse_moe_gmm import FusedMoEGMM
 from module.moe import MoE
-from module.utils import get_moe_num_chunks, split_moe_tensors
+from module.utils import build_prefill_tp_padding_metadata, get_moe_num_chunks, split_moe_tensors
 from module.quantization.utils.quant_utils import reshape_mx_scale
 from module.quantization import QuantizeMethodBase
 from module.quantization.compressed_tensors.compressed_tensors import CompressedTensorsConfig
@@ -1242,7 +1242,9 @@ class Attention(nn.Module):
         transpose to make the split dim to be the primary
         split o_a on group dim (batch); split o_b on group dim (reduce)
         '''
-        num_tokens = o.shape[0]
+        local_token_num = o.shape[0]
+        num_tokens = local_token_num
+        padded_token_num = get_forward_metadata().parallel_comm_metadata.o_proj_padded_tokens
         if is_prefill and self.cp_size > 1:
             rope_key = "c1a" if self.compress_ratio == 1 else "comp"
             cp_cos_sin = attn_metadata["cp_cos_sin"]
@@ -1278,6 +1280,14 @@ class Attention(nn.Module):
             o = o.view(num_tokens, self.num_groups_per_rank, -1).to(torch.bfloat16)
         # Full Attention TP already owns the head groups used by local wo_a.
         # Only the Attention DP path needs to exchange output groups.
+        if is_prefill and self.oproj_tp_size > 1 and not self.low_latency_tp and padded_token_num is not None:
+            if padded_token_num > local_token_num:
+                o = torch.cat([
+                    o,
+                    o.new_zeros((padded_token_num - local_token_num, *o.shape[1:])),
+                ], dim=0)
+            num_tokens = padded_token_num
+
         if self.oproj_tp_size > 1 and not self.low_latency_tp:
             # [num_tokens, tp_size, G/tp_size, ND/G] -> [tp_size, BS, G/tp_size, ND/G]
             o = o.view(num_tokens, self.oproj_tp_size, self.num_groups_per_rank // self.oproj_tp_size, -1)
@@ -1336,6 +1346,10 @@ class Attention(nn.Module):
             dist.reduce_scatter_tensor(reduce_scatter_output, x,
                                        group=self.comm_manager.get_group("oproj_tp_group"))
             x = reduce_scatter_output.view(num_tokens, x.shape[-1])
+
+        if is_prefill and num_tokens > local_token_num:
+            x = x[:local_token_num]
+
         return x
 
     def forward(
@@ -1445,7 +1459,6 @@ class DeepseekV3DecoderLayer(nn.Module):
         is_prefill: Optional[bool] = False,
         cur_topk_list: Optional[torch.Tensor] = None,
         input_ids: Optional[torch.Tensor] = None,
-        prefill_moe_global_chunks: Optional[int] = None,
         **kwargs,
     ) -> Tuple[torch.FloatTensor]:
         residual = hidden_states
@@ -1484,7 +1497,6 @@ class DeepseekV3DecoderLayer(nn.Module):
             cur_topk_list=cur_topk_list,
             gate_topk_fn=OpKernel.gate_topk,
             input_ids=input_ids,
-            prefill_moe_global_chunks=prefill_moe_global_chunks,
         )
         hidden_states = OpKernel.hc_post(hidden_states, residual, post, comb)
 
@@ -1641,9 +1653,11 @@ class DeepseekV3Model(DeepseekV3PreTrainedModel):
                 allgather_ratio = self.embed_tp_size // self.attn_tp_size
                 if is_prefill:
                     local_num_tokens = num_tokens
-                    max_num_tokens = torch.tensor([local_num_tokens], dtype=torch.long, device=input_ids.device)
-                    dist.all_reduce(max_num_tokens, op=dist.ReduceOp.MAX, group=embed_tp_group)
-                    max_num_tokens = int(max_num_tokens.item())
+                    max_num_tokens = get_forward_metadata().parallel_comm_metadata.embed_padded_tokens
+                    if max_num_tokens is None:
+                        raise RuntimeError(
+                            "DeepSeek-V4 Embed TP Prefill requires embed_padded_tokens metadata."
+                        )
 
                     padded_input_ids = input_ids
                     if local_num_tokens < max_num_tokens:
@@ -1835,7 +1849,9 @@ class DeepseekV3Model(DeepseekV3PreTrainedModel):
             attn_metadata.update({'cos_sin': cos_sin})
 
         residual = None
-        prefill_moe_global_chunks = self.get_prefill_moe_global_chunks(hidden_states, is_prefill)
+        if is_prefill:
+            moe_num_chunks = self.get_prefill_moe_global_chunks(hidden_states, is_prefill)
+            get_forward_metadata().parallel_comm_metadata.moe_num_chunks = moe_num_chunks
 
         label = f'decode_layer'
         if self.enable_multi_streams:
@@ -1856,7 +1872,6 @@ class DeepseekV3Model(DeepseekV3PreTrainedModel):
                     is_prefill=is_prefill,
                     cur_topk_list=cur_topk_list,
                     input_ids=input_ids,
-                    prefill_moe_global_chunks=prefill_moe_global_chunks,
                 )
                 if layer_idx in self.collect_layer_ids:
                     collected_hidden_states.append(hidden_states.mean(dim=1))
@@ -1909,11 +1924,11 @@ class DeepseekV3ModelMTPLayer(DeepseekV3Model):
         cur_topk_list: Optional[torch.Tensor] = None,
         mtp_layer_idx: Optional[int] = 0,
         input_ids: Optional[torch.Tensor] = None,
-        prefill_moe_global_chunks: Optional[int] = None,
         **kwargs,
     ) -> Tuple[torch.Tensor, torch.Tensor]:
-        if prefill_moe_global_chunks is None:
-            prefill_moe_global_chunks = self.get_prefill_moe_global_chunks(hidden_states, is_prefill)
+        if is_prefill:
+            moe_num_chunks = self.get_prefill_moe_global_chunks(hidden_states, is_prefill)
+            get_forward_metadata().parallel_comm_metadata.moe_num_chunks = moe_num_chunks
         # The MTP projections already provide distinct [T, hc_mult, H] streams.
         hidden_states = self.layers[str(self.mtp_start_layer_idx + mtp_layer_idx)](
             hidden_states,
@@ -1922,7 +1937,6 @@ class DeepseekV3ModelMTPLayer(DeepseekV3Model):
             is_prefill=is_prefill,
             cur_topk_list=cur_topk_list,
             input_ids=input_ids,
-            prefill_moe_global_chunks=prefill_moe_global_chunks,
         )
         prev_hidden_states = hidden_states.flatten(1)
         hidden_states = self.hc_head(hidden_states, self.hc_head_fn, self.hc_head_scale,
@@ -1992,6 +2006,10 @@ class DeepseekV3ForCausalLM(DeepseekV3PreTrainedModel):
             self.infer_config.model_config.custom_params.get("low_latency_tp", False)
         )
         self.get_parallel_settings()
+        self.enable_embed_tp_padding = self.embed_tp_size > 1 and self.attn_dp_size > self.embed_dp_size
+        # Low-latency TP uses fixed-shape full-world output reduction;
+        # it does not consume o_proj padding metadata.
+        self.enable_o_proj_tp_padding = self.oproj_tp_size > 1 and not self.low_latency_tp
         self.experts_per_rank = config.n_routed_experts // self.moe_ep_size
         self.top_k = config.num_experts_per_tok
         self.max_position_embeddings = get_max_position_embeddings(self.infer_config, is_mtp)
@@ -2374,6 +2392,26 @@ class DeepseekV3ForCausalLM(DeepseekV3PreTrainedModel):
         self.moe_dp_size = self.infer_config.parallel_config.world_size // self.moe_tp_size
         self.embed_dp_size = self.infer_config.parallel_config.embed_dp_size
 
+    def _get_prefill_tp_padding_metadata(
+        self,
+        input_ids: torch.Tensor,
+        forward_metadata: ForwardMetaData,
+    ) -> ParallelCommMetaData:
+        if not forward_metadata.is_prefill:
+            return ParallelCommMetaData()
+
+        cp_metadata = forward_metadata.cp_metadata
+        if self.cp_size > 1 or (cp_metadata is not None and cp_metadata.enabled):
+            return ParallelCommMetaData()
+
+        local_token_num = input_ids.shape[0]
+        get_group = self.comm_manager.get_group
+        return build_prefill_tp_padding_metadata(
+            input_ids.device,
+            embed=(local_token_num, get_group("embed_tp_group")) if self.enable_embed_tp_padding else None,
+            o_proj=(local_token_num, get_group("oproj_tp_group")) if self.enable_o_proj_tp_padding else None,
+        )
+
     def init_parallel_comm_group(self):
         if self.comm_manager is None:
             raise ValueError("DeepseekV3ForCausalLM requires comm_manager to initialize communication groups.")
@@ -2661,10 +2699,16 @@ class DeepseekV3ForCausalLM(DeepseekV3PreTrainedModel):
         prepare_prefill_cp_inputs(model_inputs, self.infer_config, self.window_size)
         model_inputs = dict(model_inputs)
 
+        forward_metadata = model_inputs["forward_metadata"]
+        forward_metadata.parallel_comm_metadata = self._get_prefill_tp_padding_metadata(
+            model_inputs["input_ids"],
+            forward_metadata,
+        )
+
         attn_metadata = self.attention_data.build_attn_metadata(
             model_inputs.get("input_ids"),
             model_inputs.get("position_ids"),
-            model_inputs.get("forward_metadata"),
+            forward_metadata,
         )
         attn_metadata.update({"metadata_event": self.metadata_event})
         model_inputs["attn_metadata"] = attn_metadata

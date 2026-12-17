@@ -45,7 +45,12 @@ from executor.core.kv_cache.cache_info import (
     OffloadWorkspaceMemoryInfo,
 )
 from executor.utils import superkernel_scope
-from executor.utils.forward_metadata import ForwardMetaData, PrefillCPMetaData
+from executor.utils.forward_metadata import (
+    ForwardMetaData,
+    ParallelCommMetaData,
+    PrefillCPMetaData,
+    get_forward_metadata,
+)
 from executor.utils.stream_utils import (
     create_stream)
 from module.linear import (
@@ -57,7 +62,7 @@ from module.linear import (
     )
 from module.fuse_moe_gmm import FusedMoEGMM
 from module.moe import MoE
-from module.utils import get_moe_num_chunks
+from module.utils import build_prefill_tp_padding_metadata, get_moe_num_chunks
 from module.quantization import QuantizeMethodBase
 from module.quantization.compressed_tensors.compressed_tensors_moe_gmm import (
     CompressedTensorW8A8Int8MoEGMMMethod,
@@ -152,11 +157,12 @@ class GlmMoeDsaMLP(GlmFFN):
             quant_config=config.quant_config,
             prefix=f"{prefix}.down_proj")
 
-    def forward(self, x, is_prefill=False, prefill_dense_padded_tokens: Optional[int] = None):
+    def forward(self, x, is_prefill=False):
         # input_DP + attention_TP + moe_EP
         if self.dense_tp_size > 1 and self.moe_ep_size > 1:
             token_num = x.shape[0]
-            padded_token_num = prefill_dense_padded_tokens if prefill_dense_padded_tokens is not None else token_num
+            padded_token_num = get_forward_metadata().parallel_comm_metadata.dense_padded_tokens
+            padded_token_num = padded_token_num if padded_token_num is not None else token_num
             if padded_token_num > token_num:
                 pad_x = x.new_zeros((padded_token_num - token_num, self.hidden_size))
                 x = torch.cat([x.view(token_num, self.hidden_size), pad_x], dim=0)
@@ -420,7 +426,6 @@ class GlmMoeDsaAttention(nn.Module):
         attn_output: torch.Tensor = None,
         absorb: bool = False,
         is_prefill: bool = False,
-        prefill_oproj_padded_tokens: Optional[int] = None,
     ):
         if absorb:
             # input shape [N//attn_tp_size, T, D]
@@ -435,8 +440,9 @@ class GlmMoeDsaAttention(nn.Module):
             attn_output = attn_output.reshape(-1, 1, self.num_heads // self.attn_tp_size * self.v_head_dim)
 
         local_token_num = attn_output.shape[0]
-        if is_prefill and self.o_proj_tp_size > 1 and prefill_oproj_padded_tokens is not None:
-            pad_tokens = prefill_oproj_padded_tokens - local_token_num
+        padded_token_num = get_forward_metadata().parallel_comm_metadata.o_proj_padded_tokens
+        if is_prefill and self.o_proj_tp_size > 1 and padded_token_num is not None:
+            pad_tokens = padded_token_num - local_token_num
             if pad_tokens > 0:
                 pad_shape = (pad_tokens, *attn_output.shape[1:])
                 attn_output = torch.cat([attn_output, attn_output.new_zeros(pad_shape)], dim=0)
@@ -485,7 +491,6 @@ class GlmMoeDsaAttention(nn.Module):
         block_table: Optional[torch.Tensor] = None,
         cp_metadata: Optional[PrefillCPMetaData] = None,
         offload_cache: Optional[OffloadCache] = None,
-        prefill_oproj_padded_tokens: Optional[int] = None,
         **kwargs,
     ) -> Tuple[torch.Tensor, Optional[torch.Tensor], Optional[Tuple[torch.Tensor]]]:
         input_kwargs = {
@@ -499,7 +504,6 @@ class GlmMoeDsaAttention(nn.Module):
             "block_table": block_table,
             "cp_metadata": cp_metadata,
             "offload_cache": offload_cache,
-            "prefill_oproj_padded_tokens": prefill_oproj_padded_tokens,
         }
         input_kwargs.update({"actual_seq_lengths_q": actual_seq_lengths_q})
         if is_prefill and cp_metadata is not None and cp_metadata.enabled:
@@ -519,7 +523,6 @@ class GlmMoeDsaAttention(nn.Module):
         block_table: Optional[torch.Tensor] = None,
         cp_metadata: Optional[PrefillCPMetaData] = None,
         offload_cache: Optional[OffloadCache] = None,
-        prefill_oproj_padded_tokens: Optional[int] = None,
         **kwargs,
     ):
         query_states, topk_indices = self.prepare_qkv(
@@ -549,7 +552,6 @@ class GlmMoeDsaAttention(nn.Module):
             attn_output,
             absorb=True,
             is_prefill=is_prefill,
-            prefill_oproj_padded_tokens=prefill_oproj_padded_tokens,
         )
         return output
 
@@ -565,7 +567,6 @@ class GlmMoeDsaAttention(nn.Module):
         block_table: Optional[torch.Tensor] = None,
         cp_metadata: Optional[PrefillCPMetaData] = None,
         offload_cache: Optional[OffloadCache] = None,
-        prefill_oproj_padded_tokens: Optional[int] = None,
         **kwargs,
     ):
         cp_compute_block_table = cp_metadata.global_block_table["FullAttention"]
@@ -621,7 +622,6 @@ class GlmMoeDsaAttention(nn.Module):
             attn_output,
             absorb=True,
             is_prefill=is_prefill,
-            prefill_oproj_padded_tokens=prefill_oproj_padded_tokens,
         )
         return output
 
@@ -1170,9 +1170,6 @@ class GlmMoeDsaDecoderLayer(nn.Module):
         block_table: Optional[torch.Tensor] = None,
         cp_metadata: Optional[PrefillCPMetaData] = None,
         offload_cache: Optional[OffloadCache] = None,
-        prefill_oproj_padded_tokens: Optional[int] = None,
-        prefill_dense_padded_tokens: Optional[int] = None,
-        prefill_moe_global_chunks: Optional[int] = None,
         **kwargs,
     ) -> Tuple[torch.FloatTensor]:
         hidden_states, residual = self.input_layernorm(hidden_states, past_residual)
@@ -1190,7 +1187,6 @@ class GlmMoeDsaDecoderLayer(nn.Module):
             block_table=block_table,
             cp_metadata=cp_metadata,
             offload_cache=offload_cache,
-            prefill_oproj_padded_tokens=prefill_oproj_padded_tokens,
         )
 
         # Fully Connected
@@ -1199,14 +1195,9 @@ class GlmMoeDsaDecoderLayer(nn.Module):
             hidden_states = self.mlp(
                 hidden_states.reshape(-1, self.hidden_size), is_prefill=is_prefill,
                 cur_topk_list=cur_topk_list,
-                prefill_moe_global_chunks=prefill_moe_global_chunks,
             ).reshape_as(hidden_states)
         else:
-            hidden_states = self.mlp(
-                hidden_states,
-                is_prefill=is_prefill,
-                prefill_dense_padded_tokens=prefill_dense_padded_tokens,
-            )
+            hidden_states = self.mlp(hidden_states, is_prefill=is_prefill)
 
         if is_prefill and self.enable_offload:
             offload_cache.d2h_event.wait()
@@ -1327,9 +1318,9 @@ class GlmMoeDsaModel(GlmMoeDsaPreTrainedModel):
                 allgather_ratio = self.embed_tp_size // self.attn_tp_size
                 if is_prefill:
                     local_num_tokens = num_tokens
-                    max_num_tokens = torch.tensor([local_num_tokens], dtype=torch.long, device=input_ids.device)
-                    dist.all_reduce(max_num_tokens, op=dist.ReduceOp.MAX, group=embed_tp_group)
-                    max_num_tokens = int(max_num_tokens.item())
+                    max_num_tokens = get_forward_metadata().parallel_comm_metadata.embed_padded_tokens
+                    if max_num_tokens is None:
+                        max_num_tokens = local_num_tokens
                     if local_num_tokens < max_num_tokens:
                         input_ids = F.pad(input_ids, (0, max_num_tokens - local_num_tokens), value=0)
                     all_input_ids = input_ids.new_empty(max_num_tokens * allgather_ratio)
@@ -1357,22 +1348,6 @@ class GlmMoeDsaModel(GlmMoeDsaPreTrainedModel):
         hidden_states = inputs_embeds
 
         return hidden_states
-
-    def get_prefill_oproj_padded_tokens(self, hidden_states):
-        if self.o_proj_tp_size == 1:
-            return None
-        local_token_num = hidden_states.shape[0]
-        max_token_num = torch.tensor([local_token_num], dtype=torch.long, device=hidden_states.device)
-        dist.all_reduce(max_token_num, op=dist.ReduceOp.MAX, group=self.comm_manager.get_group("oproj_tp_group"))
-        return int(max_token_num.item())
-
-    def get_prefill_dense_padded_tokens(self, hidden_states):
-        if self.dense_tp_size == 1 or self.moe_ep_size == 1:
-            return None
-        local_token_num = hidden_states.shape[0]
-        max_token_num = torch.tensor([local_token_num], dtype=torch.long, device=hidden_states.device)
-        dist.all_reduce(max_token_num, op=dist.ReduceOp.MAX, group=self.comm_manager.get_group("dense_tp_group"))
-        return int(max_token_num.item())
 
     def get_prefill_moe_global_chunks(self, hidden_states, is_prefill):
         if not is_prefill:
@@ -1422,12 +1397,9 @@ class GlmMoeDsaModel(GlmMoeDsaPreTrainedModel):
 
         cos_sin = self.rotary_emb(hidden_states, position_ids, kv_len, self.max_position_embeddings)
 
-        prefill_oproj_padded_tokens = None
-        prefill_dense_padded_tokens = None
-        prefill_moe_global_chunks = self.get_prefill_moe_global_chunks(hidden_states, is_prefill)
         if is_prefill:
-            prefill_oproj_padded_tokens = self.get_prefill_oproj_padded_tokens(hidden_states)
-            prefill_dense_padded_tokens = self.get_prefill_dense_padded_tokens(hidden_states)
+            moe_num_chunks = self.get_prefill_moe_global_chunks(hidden_states, is_prefill)
+            get_forward_metadata().parallel_comm_metadata.moe_num_chunks = moe_num_chunks
         residual = None
 
         label = f'decode_layer'
@@ -1451,9 +1423,6 @@ class GlmMoeDsaModel(GlmMoeDsaPreTrainedModel):
                     block_table=block_table,
                     cp_metadata=cp_metadata,
                     offload_cache=offload_cache,
-                    prefill_oproj_padded_tokens=prefill_oproj_padded_tokens,
-                    prefill_dense_padded_tokens=prefill_dense_padded_tokens,
-                    prefill_moe_global_chunks=prefill_moe_global_chunks,
                 )
 
         hidden_states, _ = self.norm(hidden_states, residual)
@@ -1497,12 +1466,9 @@ class GlmMoeDsaModelMTPLayer(GlmMoeDsaModel):
         offload_cache: Optional[OffloadCache] = None,
         **kwargs,
     ) -> torch.Tensor:
-        prefill_oproj_padded_tokens = None
-        prefill_dense_padded_tokens = None
-        prefill_moe_global_chunks = self.get_prefill_moe_global_chunks(hidden_states, is_prefill)
         if is_prefill:
-            prefill_oproj_padded_tokens = self.get_prefill_oproj_padded_tokens(hidden_states)
-            prefill_dense_padded_tokens = self.get_prefill_dense_padded_tokens(hidden_states)
+            moe_num_chunks = self.get_prefill_moe_global_chunks(hidden_states, is_prefill)
+            get_forward_metadata().parallel_comm_metadata.moe_num_chunks = moe_num_chunks
         return self.layers[str(self.mtp_start_layer_idx + mtp_layer_idx)](
             hidden_states,
             kv_len,
@@ -1517,9 +1483,6 @@ class GlmMoeDsaModelMTPLayer(GlmMoeDsaModel):
             block_table=block_table,
             cp_metadata=cp_metadata,
             offload_cache=offload_cache,
-            prefill_oproj_padded_tokens=prefill_oproj_padded_tokens,
-            prefill_dense_padded_tokens=prefill_dense_padded_tokens,
-            prefill_moe_global_chunks=prefill_moe_global_chunks,
         )
 
 
@@ -1544,6 +1507,9 @@ class GlmMoeDsaForCausalLM(GlmMoeDsaPreTrainedModel):
         custom_params = model_config.custom_params
         self.platform_version = model_config.platform_version.value
         self.get_parallel_settings()
+        self.enable_embed_tp_padding = self.attn_dp_size > self.embed_dp_size
+        self.enable_dense_tp_padding = self.dense_tp_size > 1 and self.moe_ep_size > 1
+        self.enable_o_proj_tp_padding = self.o_proj_tp_size > 1
         self.num_experts = config.n_routed_experts
         self.num_experts_per_tok = config.num_experts_per_tok
         self.pa_max_length = custom_params.get(
@@ -1653,6 +1619,35 @@ class GlmMoeDsaForCausalLM(GlmMoeDsaPreTrainedModel):
         self.moe_dp_size = parallel_config.moe_ep_size
         self.embed_dp_size = parallel_config.embed_dp_size
         self.dense_tp_size = parallel_config.dense_tp_size
+
+    def _get_prefill_tp_padding_metadata(
+        self,
+        input_ids: torch.Tensor,
+        forward_metadata: ForwardMetaData,
+    ) -> ParallelCommMetaData:
+        if not forward_metadata.is_prefill:
+            return ParallelCommMetaData()
+
+        cp_metadata = forward_metadata.cp_metadata
+        if self.cp_size > 1 or (cp_metadata is not None and cp_metadata.enabled):
+            return ParallelCommMetaData()
+
+        local_token_num = input_ids.shape[0]
+        get_group = self.comm_manager.get_group
+        return build_prefill_tp_padding_metadata(
+            input_ids.device,
+            embed=(local_token_num, get_group("embed_tp_group")) if self.enable_embed_tp_padding else None,
+            dense=(local_token_num, get_group("dense_tp_group")) if self.enable_dense_tp_padding else None,
+            o_proj=(local_token_num, get_group("oproj_tp_group")) if self.enable_o_proj_tp_padding else None,
+        )
+
+    def preprocess_model_inputs(self, model_inputs: Dict, is_prefill=False, is_mtp=False, **kwargs):
+        forward_metadata = model_inputs["forward_metadata"]
+        forward_metadata.parallel_comm_metadata = self._get_prefill_tp_padding_metadata(
+            model_inputs["input_ids"],
+            forward_metadata,
+        )
+        return model_inputs
 
     def check_model_settings(self):
         model_config = self.infer_config.model_config

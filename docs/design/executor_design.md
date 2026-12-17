@@ -362,7 +362,9 @@ bash executor/scripts/infer.sh --model <model> [--mode offline] [--yaml <name>]
             │       │       │       ├─ build_tensors_from_requests()  # 拼装 input_ids、seq_lens
             │       │       │       └─ 构建 position_ids、ForwardMetaData（内部调用 set_forward_metadata）
             │       │       ├─ Prefill：从 Store 取本批 visual_embeddings（启用 MM 时）
-            │       │       ├─ ModelWorker.inference()  # 调用 model.forward()
+            │       │       ├─ ModelWorker.inference()
+            │       │       │       ├─ model.preprocess_model_inputs()  # 可选，按模型需求自定义预处理输入
+            │       │       │       └─ model.forward()
             │       │       └─ _sample_tokens()            # argmax 采样
             │       │
             │       └─ _process_batch_output()       # 更新 request 状态，检查 EOS/max_len
@@ -385,8 +387,9 @@ Batch.seq_lens [num_requests]                             prefill 各 prompt 串
 ForwardMetaData { is_prefill, kv_len, attention_mask,  ← ExecutionEngine._build_model_inputs()：
                   actual_seq_lengths_kv/q (含 cu/list 变体),  内部 set_forward_metadata(...) 写入
                   prompt_tokens,
-                  block_table, slot_mapping }            paged 模式下 block_table / slot_mapping
+                  block_table, slot_mapping,             paged 模式下 block_table / slot_mapping
                                                          由 prepare_block_tables / prepare_slot_mapping 生成
+                  parallel_comm_metadata }               ← 模型按需补充
     │
     ▼
 model.forward(input_ids, position_ids, forward_metadata,  ← ModelWorker.inference() 调用
@@ -558,4 +561,5 @@ evalscope eval \
 | Packed Sequence | `Batch` 按请求顺序组织有效 token；`ExecutionEngine` 构造与 token 对齐的 `position_ids`，并通过 `ForwardMetaData` 提供请求长度边界和可选 KV Cache 索引，详见 [Packed Sequence 机制](packed_sequence_design.md) |
 | MM Encode | 按独立批次执行媒体编码，通过请求级 Store 将结果传给 Prefill，详见 [多模态编码设计](mm_encode_design.md) |
 | 图编译 | `ModelConfig.exe_mode ∈ {ge_graph, npugraph_ex}` 开启；`ExecutionEngine.warm_up()` 在 dummy prefill 后调用 `compile_model()`；模型需保证输入 shape 静态 |
+| 模型输入预处理 | 模型可选实现 `preprocess_model_inputs()`；`ModelWorker` 在 `model.forward()` 前调用，用于按模型需求自定义处理输入 |
 | Profiler | `ModelConfig.enable_profiler=True` 开启；`ProfilerManager` 自动插入 profiling 桩 |

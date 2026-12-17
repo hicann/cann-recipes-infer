@@ -52,7 +52,7 @@ from executor.core.kv_cache.cache_info import (
     OffloadWorkspaceMemoryInfo,
 )
 from executor.utils import superkernel_scope
-from executor.utils.forward_metadata import ForwardMetaData, PrefillCPMetaData
+from executor.utils.forward_metadata import ForwardMetaData, ParallelCommMetaData
 from module.linear import (
     ColumnParallelLinear,
     ReplicatedLinear,
@@ -62,6 +62,7 @@ from module.linear import (
     )
 from module.fuse_moe_gmm import FusedMoEGMM
 from module.moe import MoE
+from module.utils import build_prefill_tp_padding_metadata
 from module.quantization import QuantizeMethodBase
 from module.quantization.compressed_tensors.compressed_tensors_moe_gmm import (
     CompressedTensorW8A8Int8MoEGMMMethod,
@@ -111,11 +112,19 @@ class DeepseekV3DenseMLP(nn.Module):
             quant_config=config.quant_config,
             prefix=f"{prefix}.down_proj")
 
-    def forward(self, x, is_prefill=False, prefill_dense_padded_tokens: Optional[int] = None):
+    def forward(
+        self,
+        x,
+        forward_metadata: ForwardMetaData,
+    ):
         # input_DP + attention_TP + moe_EP
         if self.dense_tp_size > 1 and self.moe_ep_size > 1:
             token_num = x.shape[0]
-            padded_token_num = prefill_dense_padded_tokens if prefill_dense_padded_tokens is not None else token_num
+            padded_token_num = token_num
+            if forward_metadata.is_prefill:
+                metadata_tokens = forward_metadata.parallel_comm_metadata.dense_padded_tokens
+                if metadata_tokens is not None:
+                    padded_token_num = metadata_tokens
             if padded_token_num > token_num:
                 pad_x = x.new_zeros((padded_token_num - token_num, self.hidden_size))
                 x = torch.cat([x.view(token_num, self.hidden_size), pad_x], dim=0)
@@ -380,11 +389,11 @@ class DeepseekIndexerAttention(nn.Module):
 
     def mla_epilog(
         self,
+        forward_metadata: ForwardMetaData,
         attn_output: torch.Tensor = None,
         absorb: bool = False,
-        is_prefill: bool = False,
-        prefill_o_proj_padded_tokens: Optional[int] = None,
     ):
+        is_prefill = forward_metadata.is_prefill
         if absorb:
             # input shape [N//attn_tp_size, T(bs*q_len), D]
             # output shape [T(bs*q_len), N//attn_tp_size, D]
@@ -398,8 +407,13 @@ class DeepseekIndexerAttention(nn.Module):
             attn_output = attn_output.reshape(-1, 1, self.num_heads // self.attn_tp_size * self.v_head_dim)
 
         local_token_num = attn_output.shape[0]
-        if is_prefill and self.o_proj_tp_size > 1 and prefill_o_proj_padded_tokens is not None:
-            pad_tokens = prefill_o_proj_padded_tokens - local_token_num
+        padded_token_num = local_token_num
+        if is_prefill:
+            metadata_tokens = forward_metadata.parallel_comm_metadata.o_proj_padded_tokens
+            if metadata_tokens is not None:
+                padded_token_num = metadata_tokens
+        if is_prefill and self.o_proj_tp_size > 1:
+            pad_tokens = padded_token_num - local_token_num
             if pad_tokens > 0:
                 pad_shape = (pad_tokens, *attn_output.shape[1:])
                 attn_output = torch.cat([attn_output, attn_output.new_zeros(pad_shape)], dim=0)
@@ -438,18 +452,9 @@ class DeepseekIndexerAttention(nn.Module):
     def forward(
         self,
         hidden_states: torch.Tensor,
-        kv_len: torch.IntTensor = None,
-        actual_seq_lengths_kv: torch.Tensor = None,
-        actual_seq_lengths_q: torch.Tensor = None,
+        forward_metadata: ForwardMetaData,
         cos_sin: torch.Tensor = None,
-        position_ids: Optional[torch.LongTensor] = None,
-        is_prefill: bool = True,
-        output_attentions: bool = False,
-        slot_mapping: Optional[torch.Tensor] = None,
-        block_table: Optional[torch.Tensor] = None,
-        cp_metadata: Optional[PrefillCPMetaData] = None,
         offload_cache: Optional[OffloadCache] = None,
-        prefill_o_proj_padded_tokens: Optional[int] = None,
         **kwargs,
     ) -> Tuple[torch.Tensor, Optional[torch.Tensor], Optional[Tuple[torch.Tensor]]]:
         '''
@@ -457,98 +462,61 @@ class DeepseekIndexerAttention(nn.Module):
             hidden_states: [T, H]
             query states: [T, N, D]
         '''
+        cp_metadata = forward_metadata.cp_metadata
         input_kwargs = {
             "hidden_states": hidden_states,
             "cos_sin": cos_sin,
-            "kv_len": kv_len,
-            "position_ids": position_ids,
-            "actual_seq_lengths_kv": actual_seq_lengths_kv,
-            "is_prefill": is_prefill,
-            "slot_mapping": slot_mapping,
-            "block_table": block_table,
             "offload_cache": offload_cache,
-            "cp_metadata": cp_metadata,
-            "prefill_o_proj_padded_tokens": prefill_o_proj_padded_tokens,
+            "forward_metadata": forward_metadata,
         }
-        input_kwargs.update({"actual_seq_lengths_q": actual_seq_lengths_q})
-        if is_prefill and cp_metadata is not None and cp_metadata.enabled:
+        if forward_metadata.is_prefill and cp_metadata is not None and cp_metadata.enabled:
             return self.forward_absorb_cp(**input_kwargs)
         return self.forward_absorb(**input_kwargs)
 
     def forward_absorb(
         self,
         hidden_states: torch.Tensor,
-        kv_len: torch.IntTensor = None,
-        actual_seq_lengths_kv: torch.Tensor = None,
-        actual_seq_lengths_q: torch.Tensor = None,
+        forward_metadata: ForwardMetaData,
         cos_sin: torch.Tensor = None,
-        position_ids: Optional[torch.LongTensor] = None,
-        is_prefill: bool = True,
-        slot_mapping: Optional[torch.Tensor] = None,
-        block_table: Optional[torch.Tensor] = None,
-        cp_metadata: Optional[PrefillCPMetaData] = None,
         offload_cache: Optional[OffloadCache] = None,
-        prefill_o_proj_padded_tokens: Optional[int] = None,
         **kwargs,
     ):
         query_states, topk_indices = self.prepare_qkv(
             hidden_states=hidden_states,
             cos_sin=cos_sin,
-            kv_len=kv_len,
-            position_ids=position_ids,
-            actual_seq_lengths_kv=actual_seq_lengths_kv,
-            actual_seq_lengths_q=actual_seq_lengths_q,
-            is_prefill=is_prefill,
-            block_table=block_table,
-            cp_metadata=cp_metadata,
-            slot_mapping=slot_mapping,
-            offload_cache=offload_cache
+            forward_metadata=forward_metadata,
+            offload_cache=offload_cache,
         )
         attn_output = self.attn_func(
             query_states=query_states,
-            actual_seq_qlen=actual_seq_lengths_q,
-            actual_seq_lengths_kv=actual_seq_lengths_kv,
+            actual_seq_qlen=forward_metadata.actual_seq_lengths_cu_q,
+            actual_seq_lengths_kv=forward_metadata.actual_seq_lengths_kv,
             topk_indices=topk_indices,
-            is_prefill=is_prefill,
-            block_table=block_table,
+            forward_metadata=forward_metadata,
             offload_cache=offload_cache
         )
 
         output = self.mla_epilog(
-            attn_output,
+            attn_output=attn_output,
             absorb=True,
-            is_prefill=is_prefill,
-            prefill_o_proj_padded_tokens=prefill_o_proj_padded_tokens,
+            forward_metadata=forward_metadata,
         )
         return output
 
     def forward_absorb_cp(
         self,
         hidden_states: torch.Tensor,
-        kv_len: torch.IntTensor = None,
-        actual_seq_lengths_kv: torch.Tensor = None,
+        forward_metadata: ForwardMetaData,
         cos_sin: torch.Tensor = None,
-        position_ids: Optional[torch.LongTensor] = None,
-        is_prefill: bool = True,
-        slot_mapping: Optional[torch.Tensor] = None,
-        block_table: Optional[torch.Tensor] = None,
-        cp_metadata: Optional[PrefillCPMetaData] = None,
         offload_cache: Optional[OffloadCache] = None,
-        prefill_o_proj_padded_tokens: Optional[int] = None,
         **kwargs,
     ):
         # Prefill:[1, B*S, H] Decode:[B, S, H]
-        cp_compute_block_table = cp_metadata.global_block_table["FullAttention"]
+        cp_metadata = forward_metadata.cp_metadata
         query_states, topk_indices = self.prepare_qkv(
             hidden_states=hidden_states,
             cos_sin=cos_sin,
-            kv_len=kv_len,
-            position_ids=position_ids,
-            actual_seq_lengths_kv=actual_seq_lengths_kv,
-            is_prefill=is_prefill,
-            cp_metadata=cp_metadata,
-            slot_mapping=slot_mapping,
-            block_table=cp_compute_block_table,
+            forward_metadata=forward_metadata,
             offload_cache=offload_cache
         )
         # while enable cp, attention calc needs to split in half
@@ -572,8 +540,7 @@ class DeepseekIndexerAttention(nn.Module):
             actual_seq_qlen=cp_metadata.actual_seq_q_prev,
             actual_seq_lengths_kv=cp_metadata.kv_len_prev,
             topk_indices=topk_indices_prev,
-            is_prefill=is_prefill,
-            block_table=cp_compute_block_table,
+            forward_metadata=forward_metadata,
             offload_cache=offload_cache
         )
         attn_output_next = self.attn_func(
@@ -581,8 +548,7 @@ class DeepseekIndexerAttention(nn.Module):
             actual_seq_qlen=cp_metadata.actual_seq_q_next,
             actual_seq_lengths_kv=cp_metadata.kv_len_next,
             topk_indices=topk_indices_next,
-            is_prefill=is_prefill,
-            block_table=cp_compute_block_table,
+            forward_metadata=forward_metadata,
             offload_cache=offload_cache
         )
         attn_output = torch.cat([attn_output_prev, attn_output_next], dim=1)  # [T,N,D]
@@ -591,24 +557,22 @@ class DeepseekIndexerAttention(nn.Module):
         self.prefill_cp_rope_cache = None
 
         output = self.mla_epilog(
-            attn_output,
+            attn_output=attn_output,
             absorb=True,
-            is_prefill=is_prefill,
-            prefill_o_proj_padded_tokens=prefill_o_proj_padded_tokens,
+            forward_metadata=forward_metadata,
         )
         return output
 
     def mlaprolog_prefill(
         self,
         hidden_states: torch.Tensor,
+        forward_metadata: ForwardMetaData,
         cos_sin: torch.Tensor = None,
-        slot_mapping: Optional[torch.Tensor] = None,
-        cp_metadata: Optional[PrefillCPMetaData] = None,
         c8_input_dict: Optional[Dict] = None,
         offload_cache: Optional[OffloadCache] = None,
     ):
         token_num = hidden_states.shape[0]
-        mla_prolog_slot_mapping = slot_mapping
+        cp_metadata = forward_metadata.cp_metadata
         enable_cp = cp_metadata is not None and cp_metadata.enabled
         if enable_cp:
             cache_last_dim = self.config.kv_lora_rank + self.config.qk_rope_head_dim * 2 + 16 \
@@ -671,7 +635,7 @@ class DeepseekIndexerAttention(nn.Module):
             cache_mode = "PA_BSND"
             hidden_states = hidden_states.view(token_num, -1)
             mla_prolog_input_args.update({
-                "cache_index": mla_prolog_slot_mapping.view(-1),
+                "cache_index": forward_metadata.slot_mapping["FullAttention"].view(-1),
                 "rope_sin": sin.squeeze(1).squeeze(1),
                 "rope_cos": cos.squeeze(1).squeeze(1)
             })
@@ -813,8 +777,8 @@ class DeepseekIndexerAttention(nn.Module):
     def mlaprolog_decode(
         self,
         hidden_states: torch.Tensor,
+        forward_metadata: ForwardMetaData,
         cos_sin: torch.Tensor = None,
-        slot_mapping: Optional[torch.Tensor] = None,
         c8_input_dict: Optional[Dict] = None,
     ):
         token_num = hidden_states.shape[0]
@@ -841,7 +805,7 @@ class DeepseekIndexerAttention(nn.Module):
             "rope_cos": cos.squeeze(1).squeeze(1),
             "kv_cache": nope_cache,
             "kr_cache": rope_cache,
-            "cache_index": slot_mapping.view(-1),
+            "cache_index": forward_metadata.slot_mapping["FullAttention"].view(-1),
             "dequant_scale_w_uq_qr": dequant_scale_w_uq_qr,
             "rmsnorm_epsilon_cq": self.q_a_layernorm.variance_epsilon,
             "rmsnorm_epsilon_ckv": self.kv_a_layernorm.variance_epsilon,
@@ -871,32 +835,25 @@ class DeepseekIndexerAttention(nn.Module):
     def prepare_qkv(
         self,
         hidden_states: torch.Tensor,
+        forward_metadata: ForwardMetaData,
         cos_sin: torch.Tensor = None,
-        kv_len: torch.IntTensor = None,
-        position_ids: Optional[torch.LongTensor] = None,
-        actual_seq_lengths_kv: Optional[torch.Tensor] = None,
-        actual_seq_lengths_q: Optional[torch.Tensor] = None,
-        is_prefill: bool = True,
-        slot_mapping: Optional[torch.Tensor] = None,
-        block_table: Optional[torch.Tensor] = None,
-        cp_metadata: Optional[PrefillCPMetaData] = None,
         offload_cache: Optional[OffloadCache] = None,
         **kwargs,
     ):
         token_num = hidden_states.shape[0]
+        cp_metadata = forward_metadata.cp_metadata
 
         c8_input_dict = {}
-        if not is_prefill:
+        if not forward_metadata.is_prefill:
             q_nope, q_pe, qr, nope_cache, rope_cache = self.mlaprolog_decode(
-                    hidden_states=hidden_states, cos_sin=cos_sin,
-                    slot_mapping=slot_mapping,
-                    c8_input_dict=c8_input_dict
-                    )
+                hidden_states=hidden_states, cos_sin=cos_sin,
+                forward_metadata=forward_metadata,
+                c8_input_dict=c8_input_dict
+                )
         else:
             q_nope, q_pe, qr, nope_cache, rope_cache = self.mlaprolog_prefill(
                 hidden_states=hidden_states, cos_sin=cos_sin,
-                slot_mapping=slot_mapping,
-                cp_metadata=cp_metadata,
+                forward_metadata=forward_metadata,
                 c8_input_dict=c8_input_dict,
                 offload_cache=offload_cache
             )
@@ -932,24 +889,33 @@ class DeepseekIndexerAttention(nn.Module):
             q_nope.view(token_num, self.num_heads_per_rank, self.kv_lora_rank),
             q_pe.view(token_num, self.num_heads_per_rank, self.qk_rope_head_dim),
         )
-        topk_indices = self.indexer(hidden_states, qr, actual_seq_lengths_kv, kv_len, cos_sin, position_ids, \
-                                    query_states, \
-                                    slot_mapping, block_table, \
-                                    actual_seq_lengths_q, cp_metadata, c8_input_dict,
-                                    self.indexer_key_cache, self.indexer_key_scale_cache,
-                                    is_prefill)
+        topk_indices = self.indexer(
+            x=hidden_states,
+            qr=qr,
+            cos_sin=cos_sin,
+            query_states=query_states,
+            c8_input_dict=c8_input_dict,
+            indexer_key_cache=self.indexer_key_cache,
+            indexer_key_scale_cache=self.indexer_key_scale_cache,
+            forward_metadata=forward_metadata,
+        )
 
         return query_states, topk_indices
 
     def apply_attention_fusion(
         self,
         query_states, topk_indices,
+        forward_metadata: ForwardMetaData,
         actual_seq_qlen: torch.Tensor = None,
         actual_seq_lengths_kv: torch.Tensor = None,
-        is_prefill: bool = True,
-        block_table: Optional[torch.Tensor] = None,
         offload_cache: Optional[OffloadCache] = None,
     ):
+        is_prefill = forward_metadata.is_prefill
+        cp_metadata = forward_metadata.cp_metadata
+        if is_prefill and cp_metadata is not None and cp_metadata.enabled:
+            block_table = cp_metadata.global_block_table["FullAttention"]
+        else:
+            block_table = forward_metadata.block_table["FullAttention"]
         # repeat k/v heads if n_kv_heads < n_heads
         q_nope, q_pe = query_states
 
@@ -1091,20 +1057,11 @@ class DeepseekV3DecoderLayer(nn.Module):
     def forward(
         self,
         hidden_states: torch.Tensor,
-        kv_len: torch.IntTensor,
-        actual_seq_lengths_kv: torch.Tensor,
         cos_sin: torch.Tensor,
-        actual_seq_lengths_q: Optional[torch.Tensor] = None,
+        forward_metadata: ForwardMetaData,
         past_residual: Optional[torch.Tensor] = None,
-        position_ids: Optional[torch.LongTensor] = None,
-        is_prefill: Optional[bool] = False,
         cur_topk_list: Optional[torch.Tensor] = None,
-        slot_mapping: Optional[torch.Tensor] = None,
-        block_table: Optional[torch.Tensor] = None,
-        cp_metadata: Optional[PrefillCPMetaData] = None,
         offload_cache: Optional[OffloadCache] = None,
-        prefill_o_proj_padded_tokens: Optional[int] = None,
-        prefill_dense_padded_tokens: Optional[int] = None,
         **kwargs,
     ) -> Tuple[torch.FloatTensor]:
         hidden_states, residual = self.input_layernorm(hidden_states, past_residual)
@@ -1112,34 +1069,26 @@ class DeepseekV3DecoderLayer(nn.Module):
         # Self Attention
         hidden_states = self.self_attn(
             hidden_states=hidden_states,
-            kv_len=kv_len,
-            actual_seq_lengths_kv=actual_seq_lengths_kv,
             cos_sin=cos_sin,
-            actual_seq_lengths_q=actual_seq_lengths_q,
-            position_ids=position_ids,
-            is_prefill=is_prefill,
-            slot_mapping=slot_mapping,
-            block_table=block_table,
-            cp_metadata=cp_metadata,
             offload_cache=offload_cache,
-            prefill_o_proj_padded_tokens=prefill_o_proj_padded_tokens,
+            forward_metadata=forward_metadata,
         )
 
         # Fully Connected
         hidden_states, residual = self.post_attention_layernorm(hidden_states, residual)
         if self.is_moe:
             hidden_states = self.mlp(
-                hidden_states.reshape(-1, self.hidden_size), is_prefill=is_prefill,
+                hidden_states.reshape(-1, self.hidden_size),
+                is_prefill=forward_metadata.is_prefill,
                 cur_topk_list=cur_topk_list,
             ).reshape_as(hidden_states)
         else:
             hidden_states = self.mlp(
                 hidden_states,
-                is_prefill=is_prefill,
-                prefill_dense_padded_tokens=prefill_dense_padded_tokens,
+                forward_metadata=forward_metadata,
             )
 
-        if is_prefill and self.enable_offload:
+        if forward_metadata.is_prefill and self.enable_offload:
             offload_cache.d2h_event.wait()
 
         outputs = (residual, hidden_states)
@@ -1245,24 +1194,28 @@ class DeepseekV3Model(DeepseekV3PreTrainedModel):
     def set_input_embeddings(self, value):
         self.embed_tokens = value
 
-    def calc_input_embeddings(self, input_ids, is_prefill):
+    def calc_input_embeddings(
+        self,
+        input_ids,
+        forward_metadata: ForwardMetaData,
+    ):
+        is_prefill = forward_metadata.is_prefill
         num_tokens = input_ids.shape[0]
         attn_dp_size = self.attn_dp_size
         if self.embed_tp_size > 1:
             embed_tp_group = self.comm_manager.get_group("embed_tp_group")
             if attn_dp_size > self.embed_dp_size:
-                allgather_ratio = self.embed_tp_size // self.attn_tp_size
                 if is_prefill:
                     local_num_tokens = num_tokens
-                    max_num_tokens = torch.tensor([local_num_tokens], dtype=torch.long, device=input_ids.device)
-                    dist.all_reduce(max_num_tokens, op=dist.ReduceOp.MAX, group=embed_tp_group)
-                    max_num_tokens = int(max_num_tokens.item())
+                    max_num_tokens = forward_metadata.parallel_comm_metadata.embed_padded_tokens
+                    if max_num_tokens is None:
+                        max_num_tokens = local_num_tokens
                     if local_num_tokens < max_num_tokens:
                         input_ids = F.pad(input_ids, (0, max_num_tokens - local_num_tokens), value=0)
-                    all_input_ids = input_ids.new_empty(max_num_tokens * allgather_ratio)
+                    all_input_ids = input_ids.new_empty(max_num_tokens * self.embed_tp_size)
                     dist.all_gather_into_tensor(all_input_ids, input_ids, group=embed_tp_group)
                 else:
-                    all_input_ids = input_ids.new_empty(num_tokens * allgather_ratio)
+                    all_input_ids = input_ids.new_empty(num_tokens * self.embed_tp_size)
                     dist.all_gather_into_tensor(all_input_ids, input_ids, group=embed_tp_group)
                 embed_input_ids = all_input_ids
             else:
@@ -1286,75 +1239,42 @@ class DeepseekV3Model(DeepseekV3PreTrainedModel):
 
         return hidden_states
 
-    def select_prefill_cp_local_inputs(self, input_ids, position_ids, slot_mapping, cp_metadata, is_prefill):
-        if not (is_prefill and cp_metadata is not None and cp_metadata.enabled):
-            return input_ids, position_ids, slot_mapping
+    def select_prefill_cp_local_inputs(self, input_ids, position_ids, forward_metadata):
+        cp_metadata = forward_metadata.cp_metadata
+        if not (forward_metadata.is_prefill and cp_metadata is not None and cp_metadata.enabled):
+            return input_ids, position_ids
 
         local_indices = cp_metadata.local_indices
         input_ids = torch.index_select(input_ids, 0, local_indices)
         position_ids = torch.index_select(position_ids, 0, local_indices)
-        return input_ids, position_ids, None
-
-    def get_prefill_o_proj_padded_tokens(self, hidden_states):
-        if self.o_proj_tp_size == 1:
-            return None
-        local_token_num = hidden_states.shape[0]
-        max_token_num = torch.tensor([local_token_num], dtype=torch.long, device=hidden_states.device)
-        dist.all_reduce(
-            max_token_num,
-            op=dist.ReduceOp.MAX,
-            group=self.comm_manager.get_group("o_proj_tp_group"),
-        )
-        return int(max_token_num.item())
-
-    def get_prefill_dense_padded_tokens(self, hidden_states):
-        if self.dense_tp_size == 1 or self.moe_ep_size == 1:
-            return None
-        local_token_num = hidden_states.shape[0]
-        max_token_num = torch.tensor([local_token_num], dtype=torch.long, device=hidden_states.device)
-        dist.all_reduce(
-            max_token_num,
-            op=dist.ReduceOp.MAX,
-            group=self.comm_manager.get_group("dense_tp_group"),
-        )
-        return int(max_token_num.item())
+        return input_ids, position_ids
 
     @add_start_docstrings_to_model_forward(DEEPSEEKV3_INPUTS_DOCSTRING)
     def forward(
         self,
         input_ids: torch.LongTensor,
+        forward_metadata: ForwardMetaData,
         position_ids: Optional[torch.LongTensor] = None,
-        forward_metadata: Optional[ForwardMetaData] = None,
         cur_topk_list: Optional[torch.Tensor] = None,
         offload_cache: Optional[OffloadCache] = None,
         **kwargs,
     ):
-        is_prefill = forward_metadata.is_prefill
-        kv_len = forward_metadata.kv_len
-        actual_seq_lengths_kv = forward_metadata.actual_seq_lengths_kv
-        actual_seq_lengths_q = forward_metadata.actual_seq_lengths_cu_q
-        slot_mapping = forward_metadata.slot_mapping
-        block_table = forward_metadata.block_table
-        cp_metadata = getattr(forward_metadata, "cp_metadata", None)
-        if slot_mapping is not None:
-            slot_mapping = slot_mapping["FullAttention"]
-        if block_table is not None:
-            block_table = block_table["FullAttention"]
-
-        input_ids, position_ids, slot_mapping = self.select_prefill_cp_local_inputs(
-            input_ids, position_ids, slot_mapping, cp_metadata, is_prefill
+        input_ids, position_ids = self.select_prefill_cp_local_inputs(
+            input_ids, position_ids, forward_metadata
         )
-        inputs_embeds = self.calc_input_embeddings(input_ids, is_prefill)
+        inputs_embeds = self.calc_input_embeddings(
+            input_ids, forward_metadata
+        )
         hidden_states = inputs_embeds
 
         rotary_emb = self.rotary_emb if self.rotary_emb is not None else self.model.rotary_emb
-        cos_sin = rotary_emb(hidden_states, position_ids, kv_len, self.max_position_embeddings)
+        cos_sin = rotary_emb(
+            hidden_states,
+            position_ids,
+            forward_metadata.kv_len,
+            self.max_position_embeddings,
+        )
 
-        prefill_o_proj_padded_tokens = None
-        prefill_dense_padded_tokens = None
-        if is_prefill:
-            prefill_o_proj_padded_tokens = self.get_prefill_o_proj_padded_tokens(hidden_states)
-            prefill_dense_padded_tokens = self.get_prefill_dense_padded_tokens(hidden_states)
         residual = None
 
         label = f'decode_layer'
@@ -1362,24 +1282,15 @@ class DeepseekV3Model(DeepseekV3PreTrainedModel):
             option = "stream-fusion=1"
         else:
             option = "option_xxx2"
-        with superkernel_scope(self.enable_superkernel and not is_prefill, label, option):
+        with superkernel_scope(self.enable_superkernel and not forward_metadata.is_prefill, label, option):
             for decoder_layer in self.layers:
                 residual, hidden_states = decoder_layer(
                     hidden_states,
-                    kv_len,
-                    actual_seq_lengths_kv,
                     cos_sin=cos_sin,
-                    actual_seq_lengths_q=actual_seq_lengths_q,
                     past_residual=residual,
-                    position_ids=position_ids,
-                    is_prefill=is_prefill,
                     cur_topk_list=cur_topk_list,
-                    slot_mapping=slot_mapping,
-                    block_table=block_table,
-                    cp_metadata=cp_metadata,
                     offload_cache=offload_cache,
-                    prefill_o_proj_padded_tokens=prefill_o_proj_padded_tokens,
-                    prefill_dense_padded_tokens=prefill_dense_padded_tokens,
+                    forward_metadata=forward_metadata,
                 )
 
         hidden_states, _ = self.norm(hidden_states, residual)
@@ -1410,42 +1321,21 @@ class DeepseekV3ModelMTPLayer(DeepseekV3Model):
     def forward(
         self,
         hidden_states: torch.Tensor,
-        kv_len: torch.IntTensor,
-        actual_seq_lengths_kv: list,
         cos_sin: torch.Tensor,
-        actual_seq_lengths_q: Optional[torch.Tensor] = None,
+        forward_metadata: ForwardMetaData,
         past_residual: Optional[torch.Tensor] = None,
-        position_ids: Optional[torch.LongTensor] = None,
-        is_prefill: Optional[bool] = False,
         cur_topk_list: Optional[torch.Tensor] = None,
-        slot_mapping: Optional[torch.Tensor] = None,
-        block_table: Optional[torch.Tensor] = None,
         mtp_layer_idx: Optional[int] = 0,
         offload_cache: Optional[OffloadCache] = None,
-        cp_metadata: Optional[PrefillCPMetaData] = None,
         **kwargs,
     ) -> torch.Tensor:
-        prefill_o_proj_padded_tokens = None
-        prefill_dense_padded_tokens = None
-        if is_prefill:
-            prefill_o_proj_padded_tokens = self.get_prefill_o_proj_padded_tokens(hidden_states)
-            prefill_dense_padded_tokens = self.get_prefill_dense_padded_tokens(hidden_states)
         return self.layers[str(self.mtp_start_layer_idx + mtp_layer_idx)](
             hidden_states,
-            kv_len,
-            actual_seq_lengths_kv,
             cos_sin=cos_sin,
-            actual_seq_lengths_q=actual_seq_lengths_q,
             past_residual=past_residual,
-            position_ids=position_ids,
-            is_prefill=is_prefill,
             cur_topk_list=cur_topk_list,
-            slot_mapping=slot_mapping,
-            block_table=block_table,
             offload_cache=offload_cache,
-            prefill_o_proj_padded_tokens=prefill_o_proj_padded_tokens,
-            prefill_dense_padded_tokens=prefill_dense_padded_tokens,
-            cp_metadata=cp_metadata,
+            forward_metadata=forward_metadata,
         )
 
 
@@ -1464,6 +1354,12 @@ class DeepseekV3ForCausalLM(DeepseekV3PreTrainedModel):
         scheduler_config = self.infer_config.scheduler_config
         self.input_max_len = self.infer_config.data_config.input_truncated_len
         self.get_parallel_settings()
+        # Embed TP needs alignment when its group spans Attention-DP shards.
+        # Dense TP needs alignment when it gathers tokens from MoE-EP ranks.
+        # O-proj TP always exchanges token rows through its TP collectives.
+        self.enable_embed_tp_padding = self.embed_tp_size > 1 and self.attn_dp_size > self.embed_dp_size
+        self.enable_dense_tp_padding = self.dense_tp_size > 1 and self.moe_ep_size > 1
+        self.enable_o_proj_tp_padding = self.o_proj_tp_size > 1
         self.experts_per_rank = config.n_routed_experts // self.moe_ep_size
         self.top_k = config.num_experts_per_tok
         self.num_experts = config.n_routed_experts
@@ -1670,16 +1566,50 @@ class DeepseekV3ForCausalLM(DeepseekV3PreTrainedModel):
                 group_size=self.cp_size,
             )
 
+    def _get_prefill_tp_padding_metadata(
+        self,
+        input_ids: torch.Tensor,
+    ) -> ParallelCommMetaData:
+        """Build Prefill token alignment metadata for Embed, Dense and O-proj TP."""
+        if not (self.enable_embed_tp_padding or self.enable_dense_tp_padding or self.enable_o_proj_tp_padding):
+            return ParallelCommMetaData()
+
+        local_token_num = input_ids.shape[0]
+        get_group = self.comm_manager.get_group
+        return build_prefill_tp_padding_metadata(
+            input_ids.device,
+            embed=(local_token_num, get_group("embed_tp_group")) if self.enable_embed_tp_padding else None,
+            dense=(local_token_num, get_group("dense_tp_group")) if self.enable_dense_tp_padding else None,
+            o_proj=(local_token_num, get_group("o_proj_tp_group")) if self.enable_o_proj_tp_padding else None,
+        )
+
+    def preprocess_model_inputs(
+        self,
+        model_inputs: Dict,
+        **kwargs,
+    ):
+        """Prepare model-owned Prefill TP communication metadata."""
+        forward_metadata = model_inputs["forward_metadata"]
+        cp_metadata = forward_metadata.cp_metadata
+        cp_enabled = cp_metadata is not None and cp_metadata.enabled
+        parallel_comm_metadata = ParallelCommMetaData()
+        if forward_metadata.is_prefill and not cp_enabled:
+            parallel_comm_metadata = self._get_prefill_tp_padding_metadata(
+                model_inputs["input_ids"]
+            )
+        forward_metadata.parallel_comm_metadata = parallel_comm_metadata
+        return model_inputs
+
     def forward_lm_head(
         self,
         outputs,
-        is_prefill=True,
-        actual_seq_lengths_q=None,
+        forward_metadata: ForwardMetaData,
     ):
+        actual_seq_lengths_q = forward_metadata.actual_seq_lengths_cu_q
         num_tokens = outputs.shape[0]
         hidden_size = outputs.shape[-1]
         bs = actual_seq_lengths_q.shape[0]
-        if is_prefill:
+        if forward_metadata.is_prefill:
             # attention: SP + TP，moe：DP + EP
             if self.attn_tp_size > 1 and self.moe_ep_size > 1:
                 new_outputs = torch.empty_like(outputs).repeat(self.attn_tp_size, 1)
@@ -1720,7 +1650,8 @@ class DeepseekV3ForCausalLM(DeepseekV3PreTrainedModel):
         logits = logits.reshape(bs, q_len, -1).float()
         return logits
 
-    def restore_prefill_cp_outputs(self, outputs, cp_metadata):
+    def restore_prefill_cp_outputs(self, outputs, forward_metadata):
+        cp_metadata = forward_metadata.cp_metadata if forward_metadata.is_prefill else None
         if cp_metadata is None or not cp_metadata.enabled:
             return outputs
         gathered_outputs = outputs.new_empty([cp_metadata.local_token_num * cp_metadata.cp_size,
@@ -1738,7 +1669,7 @@ class DeepseekV3ForCausalLM(DeepseekV3PreTrainedModel):
         self,
         input_ids: torch.LongTensor = None,
         position_ids: Optional[torch.LongTensor] = None,
-        forward_metadata: Optional[ForwardMetaData] = None,
+        forward_metadata: ForwardMetaData = None,
         **kwargs
     ):
         if forward_metadata is None:
@@ -1753,14 +1684,11 @@ class DeepseekV3ForCausalLM(DeepseekV3PreTrainedModel):
         )
         prev_hidden_states = outputs
 
-        cp_metadata = forward_metadata.cp_metadata if forward_metadata.is_prefill else None
-        if cp_metadata is not None and cp_metadata.enabled:
-            outputs = self.restore_prefill_cp_outputs(outputs, cp_metadata)
+        outputs = self.restore_prefill_cp_outputs(outputs, forward_metadata)
 
         logits = self.forward_lm_head(
             outputs,
-            is_prefill=forward_metadata.is_prefill,
-            actual_seq_lengths_q=forward_metadata.actual_seq_lengths_cu_q,
+            forward_metadata=forward_metadata,
         )
 
         # Keep selected-cache status lifecycle local until the framework owns offload workspace.
@@ -1774,7 +1702,6 @@ class DeepseekV3ForCausalLM(DeepseekV3PreTrainedModel):
         **kwargs
     ):
         logits, prev_hidden_states = self.forward(
-            is_prefill=True,
             **kwargs
         )
         return logits, prev_hidden_states
@@ -1784,7 +1711,6 @@ class DeepseekV3ForCausalLM(DeepseekV3PreTrainedModel):
         **kwargs
     ):
         logits, prev_hidden_states = self.forward(
-            is_prefill=False,
             **kwargs
         )
         return logits, prev_hidden_states
@@ -1794,7 +1720,6 @@ class DeepseekV3ForCausalLM(DeepseekV3PreTrainedModel):
         **kwargs
     ):
         logits, prev_hidden_states = self.forward(
-            is_prefill=False,
             **kwargs
         )
         return logits, prev_hidden_states
@@ -2014,36 +1939,23 @@ class DeepseekV3ModelMTP(DeepseekV3ForCausalLM):
     def forward(
         self,
         input_ids: torch.LongTensor,
-        kv_len: torch.IntTensor = None,
-        actual_seq_lengths_kv: list = None,
-        actual_seq_lengths_q: Optional[torch.Tensor] = None,
         prev_hidden_states: Optional[torch.Tensor] = None,
         position_ids: Optional[torch.LongTensor] = None,
-        is_prefill: Optional[bool] = False,
         cur_topk_list: Optional[torch.Tensor] = None,
-        slot_mapping: Optional[torch.Tensor] = None,
-        offload_cache: Optional[OffloadCache] = None,
-        forward_metadata: Optional[ForwardMetaData] = None,
+        forward_metadata: ForwardMetaData = None,
         **kwargs
     ):
         if forward_metadata is not None:
-            is_prefill = forward_metadata.is_prefill
-            kv_len = forward_metadata.kv_len
-            actual_seq_lengths_kv = forward_metadata.actual_seq_lengths_kv
-            actual_seq_lengths_q = forward_metadata.actual_seq_lengths_cu_q
-            slot_mapping = forward_metadata.slot_mapping
-            block_table = forward_metadata.block_table
-            cp_metadata = getattr(forward_metadata, "cp_metadata", None)
-            if slot_mapping is not None:
-                slot_mapping = slot_mapping["FullAttention"]
-            if block_table is not None:
-                block_table = block_table["FullAttention"]
-
-            input_ids, position_ids, slot_mapping = self.model.select_prefill_cp_local_inputs(
-                input_ids, position_ids, slot_mapping, cp_metadata, is_prefill
+            input_ids, position_ids = self.model.select_prefill_cp_local_inputs(
+                input_ids, position_ids, forward_metadata
             )
-            hidden_states = self.model.calc_input_embeddings(input_ids, is_prefill)
-            cos_sin = self.rotary_emb(hidden_states, position_ids, kv_len, self.max_position_embeddings)
+            hidden_states = self.model.calc_input_embeddings(input_ids, forward_metadata)
+            cos_sin = self.rotary_emb(
+                hidden_states,
+                position_ids,
+                forward_metadata.kv_len,
+                self.max_position_embeddings,
+            )
 
             hidden_states = self.enorm(hidden_states)
             prev_hidden_states = self.hnorm(prev_hidden_states)
@@ -2053,33 +1965,24 @@ class DeepseekV3ModelMTP(DeepseekV3ForCausalLM):
 
             residual, hidden_states = self.model(
                 hidden_states,
-                kv_len,
-                actual_seq_lengths_kv,
-                actual_seq_lengths_q=actual_seq_lengths_q,
                 cos_sin=cos_sin,
                 past_residual=residual,
-                position_ids=position_ids,
-                is_prefill=is_prefill,
                 cur_topk_list=cur_topk_list,
-                slot_mapping=slot_mapping,
-                block_table=block_table,
                 offload_cache=self.offload_cache,
-                cp_metadata=cp_metadata,
+                forward_metadata=forward_metadata,
             )
 
             prev_hidden_states, _ = self.shared_head_norm(hidden_states, residual)
             prev_hidden_states = self.restore_prefill_cp_outputs(
-                prev_hidden_states,
-                cp_metadata if is_prefill else None,
+                prev_hidden_states, forward_metadata
             )
             logits = self.forward_lm_head(
                 outputs=prev_hidden_states,
-                is_prefill=is_prefill,
-                actual_seq_lengths_q=forward_metadata.actual_seq_lengths_cu_q,
+                forward_metadata=forward_metadata,
             )
 
             # Keep selected-cache status lifecycle local until the framework owns offload workspace.
-            if is_prefill and self.offload_cache is not None:
+            if forward_metadata.is_prefill and self.offload_cache is not None:
                 self.offload_cache.reinit_status()
 
             return logits, prev_hidden_states

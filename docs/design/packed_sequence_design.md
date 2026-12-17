@@ -109,6 +109,7 @@ model.forward(input_ids, position_ids, forward_metadata, **kwargs)
 | `block_table` | `dict[str, torch.Tensor]` 或 `None` | 每个 Cache 分组为 `[B, max_block_num]` | Paged KV Cache 中每个请求对应的物理 block 表。 |
 | `slot_mapping` | `dict[str, torch.Tensor]` 或 `None` | 每个 Cache 分组为 `[T]` | 当前 query token 到物理 cache slot 的映射。 |
 | `cp_metadata` | `PrefillCPMetaData` 或 `None` | — | 框架为 Prefill CP 构造的补齐、切分和 Cache 映射元数据；未启用 CP 时为 `None`。 |
+| `parallel_comm_metadata` | `ParallelCommMetaData` | — | Prefill 阶段 TP 通信对齐后的 token 数和 MoE 分块轮数。 |
 
 表中的 `B` 和 `T` 只统计当前批次补齐前的实际请求及其输入 token。实际执行时，框架可能根据执行阶段或并行配置扩展输入：Decode 阶段，`ExecutionEngine` 会将输入补齐到框架计算的单个 DP rank batch size，以保持固定的 batch shape，`input_ids`、`position_ids`、长度元数据、`block_table` 和 `slot_mapping` 的实际形状会相应扩展。启用 Prefill CP 时，框架会按 CP 计算要求补齐输入，并在 `forward_metadata` 中提供 `cp_metadata`。此时 `input_ids`、`position_ids` 的长度会相应扩展，而表中的 `T` 和普通长度字段仍描述补齐前的有效输入。
 
@@ -259,3 +260,5 @@ Prefill 采用 Packed Sequence 后，每个 Attention 数据并行（Attention D
 
 - **集合通信输入 shape 不一致**：当后续张量并行（TP）或专家并行（EP）通信组包含来自不同 Attention DP 副本的 rank 时，各 rank 参与通信的张量可能在 token 维上长度不同。对于要求输入 shape 一致的集合通信，需要在实现中处理这种差异。
 - **MoE chunk 数量不一致**：如果 chunk 数量根据各 rank 实际处理的 token 数计算，不同 rank 可能执行不同数量的 chunk。当 chunk 内包含集合通信时，需要保证组内通信调用的次数和顺序一致。
+
+对于要求输入形状一致的集合通信，模型可以在实际通信布局确定后，按照目标通信域内的最大 token 数临时补齐本地 token，并在通信或计算完成后恢复真实 token 范围。相关对齐信息通过 `ForwardMetaData.parallel_comm_metadata` 传递，不改变 `input_ids`、`position_ids` 以及请求长度字段的逻辑语义。`moe_num_chunks` 用于记录 Prefill MoE 集合通信需要同步的分块轮次，与 token 维补齐是两项独立的信息。`parallel_comm_metadata` 是可选的模型侧扩展，不要求所有模型统一使用。模型也可以沿用原有的参数传递或内部处理方式；接入该字段时，应根据自身的通信布局生成并使用相应的通信信息。

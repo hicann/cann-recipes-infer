@@ -36,6 +36,7 @@ from transformers import GenerationConfig
 from executor.core.config import InferenceConfig, CommManager
 from executor.core.tokenizer_registry import get_tokenizer
 from executor.core.kv_cache.cache_info import OffloadWorkspaceMemoryInfo
+from executor.utils.forward_metadata import get_forward_metadata
 from executor.model_loader.default_loader import DefaultModelLoader
 from executor.model_loader.dummy_loader import DummyModelLoader
 from module.quantization import (QUANTIZATION_METHODS, get_quant_config)
@@ -439,6 +440,13 @@ class ModelWorker:
                 model_inputs,
                 is_prefill=is_prefill,
                 is_mtp=is_mtp,
+            )
+            forward_metadata = model_inputs["forward_metadata"]
+            # MTP may use a separate ForwardMetaData because its kv_len has
+            # different semantics. Synchronize only per-forward communication
+            # metadata for consumers that read the global object.
+            get_forward_metadata().parallel_comm_metadata = (
+                forward_metadata.parallel_comm_metadata
             )
         return model_inputs
 
