@@ -55,7 +55,6 @@ from .modeling_deepseek import (
     KVCache,
     get_max_position_embeddings,
     get_megamoe_mode,
-    get_mega_operator_config,
 )
 from .modules import DeepseekV41RMSNorm, _init_rope
 from .modules import PACKED_KV_COMPUTE_DTYPE, get_kv_cache_dim
@@ -516,8 +515,8 @@ class DeepseekV41DSparkModel(DeepseekV41Model):
         nn.Module.__init__(self)
         self.config = config
         self.infer_config = infer_config
-        self.enable_mega_mhc, _ = get_mega_operator_config(infer_config)
         kernels = infer_config.model_config.custom_params.get("kernel_config", {})
+        self.enable_mega_mhc = kernels.get("mega_mhc") == "ascendc"
         self.use_attn_prologue = kernels.get("attn_prologue") == "ascendc"
         self.use_attn_epilogue = kernels.get("attn_epilogue") == "ascendc"
         self.comm_manager = kwargs.get("comm_manager")

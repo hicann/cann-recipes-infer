@@ -20,7 +20,6 @@ model_config:
       hc_post: tilelang
       engram: tilelang
       mega_mhc: ascendc
-      mega_attention_bnn: native
 
 data_config:
   dataset: "default_multimodal"

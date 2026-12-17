@@ -151,7 +151,6 @@ KV Cache 按三种精度持久化存储：压缩 KV（FP4，4 源层）、index 
 - **Mixed Quant Sparse Flash MLA**（`mixed_quant_sparse_flash_mla`）：融合 SWA 与压缩稀疏两路 KV 的混合注意力；
 - **Mega MLA V2**（`mega_mla_v2`）：复用 `mixed_quant_sparse_flash_mla_v2` 输出的连续压缩 KV，融合 Decode Reuse 层的 MLA 前处理、Attention 与输出投影；
 - **Mega-mHC**：融合相邻子层之间的 mHC Post、Pre 与 RMSNorm；
-- **Mega Attention BNN**（`mega_attention_dsl_bnn`）：融合主模型 DP Decode Reuse 层的 mHC、Attention 与 FFN 前处理。
 
 根据 CSA2 的三种层（Full / Reindex / Reuse），Attention 的计算流程分为三种，融合算子的组合也相应不同。三种层均保留各自的 SWA 计算（MLAProlog + 滑窗 Cache），计算流程图如下：
 
