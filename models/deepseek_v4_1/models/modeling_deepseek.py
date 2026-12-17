@@ -1234,10 +1234,11 @@ class DeepseekV41Model(DeepseekV41PreTrainedModel):
         exe_mode = self.infer_config.model_config.exe_mode
         self.engram_stream = None
         self.engram_layer_ids = ()
-        self.engram_ready_events = ()
-        self.engram_late_start_events = ()
-        self.engram_start_events = ()
-        self.engram_late_finish_events = ()
+        self.engram_ready_events = ()  # Each Engram consumer waits for its precomputed kv.
+        self.engram_late_start_events = ()  # Start late fetch after main-stream mHC in prefill.
+        self.engram_start_events = ()  # Start early fetch after main-stream mHC in prefill.
+        self.engram_early_finish_events = ()  # Finish early fetch and run wkv after Layer-0 in prefill.
+        self.engram_late_finish_events = ()  # Finish late fetch and run wkv after main-stream compute in prefill.
         self.engram_resource_events = None
         if self.enable_multi_streams and self.with_engram:
             self.engram_stream = create_stream("engram_precompute", exe_mode)
@@ -1247,6 +1248,7 @@ class DeepseekV41Model(DeepseekV41PreTrainedModel):
                 create_event(exe_mode, self.enable_multi_streams) for _ in self.engram_layer_ids)
             self.engram_late_start_events = (create_event(exe_mode, self.enable_multi_streams),)
             self.engram_start_events = (create_event(exe_mode, self.enable_multi_streams),)
+            self.engram_early_finish_events = (create_event(exe_mode, self.enable_multi_streams),)
             self.engram_late_finish_events = (create_event(exe_mode, self.enable_multi_streams),)
             # Resource events gate Cube/Vector overlap on Layer-0 (ev[5] =
             # post-GroupedMM boundary, consumed by the wkv wait on the side
@@ -1675,12 +1677,16 @@ class DeepseekV41Model(DeepseekV41PreTrainedModel):
             early_layer = self.layers[early]
             layer_hash_index = early_layer.engram.layer_hash_index
             layer_engram_hash = engram_hashes[:, :, layer_hash_index, :]
-            embeddings = early_layer.engram.precompute_embeddings(
-                layer_engram_hash, is_prefill=is_prefill)
-            side_pending['embeddings'] = embeddings
-            side_pending['stage'] = 'embeddings_done'
-
-        record_stream(self.enable_multi_streams, embeddings, self.engram_stream, exe_mode)
+            if is_prefill and early_layer.engram.multi_head_embedding.engram_offload:
+                side_pending['finish'] = early_layer.engram.multi_head_embedding.prefetch_offloaded(
+                    layer_engram_hash)
+                side_pending['stage'] = 'fetch_started'
+            else:
+                embeddings = early_layer.engram.precompute_embeddings(
+                    layer_engram_hash, is_prefill=is_prefill)
+                side_pending['embeddings'] = embeddings
+                side_pending['stage'] = 'embeddings_done'
+                record_stream(self.enable_multi_streams, embeddings, self.engram_stream, exe_mode)
 
         return pending, side_pending, engram_hashes
 
@@ -1706,7 +1712,7 @@ class DeepseekV41Model(DeepseekV41PreTrainedModel):
         _super_kernel_scope_begin(None, self.enable_superkernel)
         with npu_stream_switch(self.enable_multi_streams, self.engram_stream, exe_mode=exe_mode):
             wait_event(self.enable_multi_streams, self.engram_late_finish_events, 0, exe_mode)
-            embeddings = finish().reshape(
+            embeddings = finish().view(
                 -1, late_layer.engram.multi_head_embedding.embedding_dim * late_layer.engram.n_hash_cols)
             kv = late_layer.engram.precompute_kv(embeddings, is_prefill=is_prefill)
             record_event(self.enable_multi_streams, self.engram_ready_events, 1, exe_mode)
@@ -1775,13 +1781,22 @@ class DeepseekV41Model(DeepseekV41PreTrainedModel):
         # GroupedMM (Cube) finishes, avoiding Cube contention.  The main
         # stream continues to Layer-1 immediately.
         if (use_engram_ms and layer_idx == 0 and engram_side_pending is not None
-                and engram_side_pending.get('stage') == 'embeddings_done'
+                and engram_side_pending.get('stage') in ('embeddings_done', 'fetch_started')
                 and early is not None):
             early_layer = self.layers[early]
+            # Cover offload latency with Layer-0 before waiting or using Cube cores.
+            if is_prefill:
+                record_event(self.enable_multi_streams, self.engram_early_finish_events, 0, exe_mode)
             _super_kernel_scope_begin(None, self.enable_superkernel)
             with npu_stream_switch(self.enable_multi_streams, self.engram_stream, exe_mode=exe_mode):
+                if is_prefill:
+                    wait_event(self.enable_multi_streams, self.engram_early_finish_events, 0, exe_mode)
                 wait_event(self.engram_resource_events is not None,
                            self.engram_resource_events, 5, exe_mode)
+                if engram_side_pending['stage'] == 'fetch_started':
+                    engram_side_pending['embeddings'] = engram_side_pending['finish']().view(
+                        -1, early_layer.engram.multi_head_embedding.embedding_dim * early_layer.engram.n_hash_cols)
+                    engram_side_pending['finish'] = None
                 kv = early_layer.engram.precompute_kv(
                     engram_side_pending['embeddings'], is_prefill=is_prefill)
                 record_event(self.enable_multi_streams, self.engram_ready_events, 0, exe_mode)
@@ -1789,6 +1804,7 @@ class DeepseekV41Model(DeepseekV41PreTrainedModel):
             for tensor in kv:
                 record_stream(self.enable_multi_streams, tensor, self.engram_stream, exe_mode)
             pending_engram[early] = kv
+            engram_side_pending['stage'] = 'kv_ready'
 
         return hidden_states, pre_mix
 
