@@ -39,15 +39,14 @@ from transformers.utils import logging
 from executor.core.config import CommManager, InferenceConfig, PlatformVersion
 from executor.core.engine.sampler import Sampler
 from executor.core.kv_cache.cache_info import CacheEntry, LayerCacheInfo, ModelCacheInfo
+from executor.model_loader.weight_utils import default_weight_loader
+from executor.utils import weight_dequant, calc_moe_hccl_buffer_size
 from executor.utils.forward_metadata import get_forward_metadata
 from executor.utils.stream_utils import npu_stream_switch, record_event, wait_event, record_stream
-from executor.model_loader.weight_utils import default_weight_loader
 from module.fuse_moe_gmm import FusedMoEGMM
 from module.linear import ColumnParallelLinear, ReplicatedLinear, VocabParallelEmbedding
 
 from .configuration_deepseek import DeepseekV41Config
-from .modules.op_impls.mega_mhc import _mega_mhc_input
-
 from .modeling_deepseek import (
     Attention,
     DeepseekV41DecoderLayer,
@@ -61,9 +60,9 @@ from .modeling_deepseek import (
 from .modules import DeepseekV41RMSNorm, _init_rope
 from .modules import PACKED_KV_COMPUTE_DTYPE, get_kv_cache_dim
 from .modules.common_modules import initialize_packed_null_block
-from .modules.registry import OpKernel
+from .modules.op_impls.mega_mhc import _mega_mhc_input
 from .modules.op_impls.mhc import make_identity_pre_mix, hc_pre_mix
-from executor.utils import weight_dequant, calc_moe_hccl_buffer_size
+from .modules.registry import OpKernel
 
 
 logger = logging.get_logger(__name__)

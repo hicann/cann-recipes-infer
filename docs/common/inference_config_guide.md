@@ -25,6 +25,8 @@
 - `output_path`: 图编译缓存和部分结果文件（如离线 MMMU 结果）的目录；离线入口未指定时使用 `WORK_DIR` 和 `RES_PATH` 拼出的目录。`infer.sh` 写出的日志和执行器的 profiling 数据使用 `WORK_DIR` 与 `RES_PATH` 拼出的目录，不受该字段控制。
 - `dtype`: 计算使用的数据类型（默认 "bfloat16"）。
 - `with_ckpt`: 是否加载权重检查点（默认 True）。
+- `enable_load_weight_prefetch`: 是否启用 safetensors 权重文件预读（默认 `False`）。设为 `True` 时，在后台将文件预读到主机 page cache，按本节点 rank 分配预读文件，不保证预读先于权重消费完成。关闭时按需读取权重。
+- `enable_load_weight_stagger`: 是否按本地 rank 错开 safetensors 权重文件加载顺序（默认 `False`）。设为 `True` 时，各 rank 从不同文件位置开始循环加载全部文件；与预读开关独立生效，启用前需确认模型支持任意文件加载顺序。
 - `exe_mode`: 执行模式，可选 eager, ge_graph, npugraph_ex（默认 "eager"）。
 - `enable_static_kernel`: 指定npugraph_ex是否开启静态kernel（默认 False）。
 - `enable_cache_compile`: 是否启用缓存编译（默认 False）。
@@ -68,6 +70,7 @@ speculative_config:
 - `world_size`: 总进程数（默认 1）。
 - `global_rank`: **不支持yaml配置**。全局 Rank ID，可在脚本中获取环境变量后传入。
 - `local_rank`: **不支持yaml配置**。节点内 Rank ID，可在脚本中获取环境变量后传入。
+- `local_world_size`: **不支持yaml配置**。本节点启动的 worker 数（默认 0，表示未知），用于权重预读分工和文件错序；使用这两项优化时需要有效的本节点进程数。离线入口读取启动脚本设置的 `LOCAL_WORLD_SIZE`；在线入口使用 `WorkerManager` 传入的本节点 worker 数，并同步设置该环境变量。
 - `attn_tp_size`: Attention 层TP并行数（默认 1）。
 - `attn_dp_size`: **不支持配置**。Attention 层DP并行数，推导方式：`world_size // attn_tp_size`。
 - `cp_prefill_dp_size`: **不支持配置**。CP prefill 阶段内部使用的DP并行数，推导方式：`world_size // (attn_tp_size * cp_size)`。

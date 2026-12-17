@@ -276,7 +276,9 @@ def main():
     args = parse_args()
     with open(args.yaml_file_path, 'r') as f:
         yaml_dict = yaml.safe_load(f)
-    config = InferenceConfig.from_dict(yaml_dict, global_rank=global_rank, local_rank=local_rank)
+    config = InferenceConfig.from_dict(
+        yaml_dict, global_rank=global_rank, local_rank=local_rank,
+        local_world_size=int(os.getenv("LOCAL_WORLD_SIZE", "0")))
     if config.model_config.output_path == "":
         config.model_config.output_path = os.path.join(os.getenv("WORK_DIR", "."), os.getenv("RES_PATH", ""))
     logger.info("Inference Configuration")

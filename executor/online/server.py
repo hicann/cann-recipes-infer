@@ -172,6 +172,7 @@ def worker_main(  # pylint: disable=too-many-arguments
     os.environ["RANK"] = str(global_rank)
     os.environ["LOCAL_RANK"] = str(local_rank)
     os.environ["WORLD_SIZE"] = str(world_size)
+    os.environ["LOCAL_WORLD_SIZE"] = str(local_world_size)
 
     logger.info(
         f"Worker global_rank={global_rank}, local_rank={local_rank}/{world_size} "
@@ -207,6 +208,7 @@ def worker_main(  # pylint: disable=too-many-arguments
         yaml_dict,
         global_rank=global_rank,
         local_rank=local_rank,
+        local_world_size=local_world_size,
         disagg_config=disagg_config,
     )
     llm = OnlineInference(config, leader_addr)

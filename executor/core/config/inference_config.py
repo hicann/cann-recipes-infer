@@ -178,6 +178,8 @@ class ModelConfig:
         output_path: Path to save the output, log, profiling, graph cache etc. (default: "")
         dtype: Data type for model weights and computation (default: "bfloat16")
         with_ckpt: Whether to load checkpoint (default: True)
+        enable_load_weight_prefetch: Prefetch safetensors files into the host page cache (default: False)
+        enable_load_weight_stagger: Stagger safetensors file loading order by local rank (default: False)
         next_n: Legacy native-MTP proposal width (default: 0). When
             ``speculative_config`` is absent, a positive value is normalized to
             ``method="mtp"``. An explicit ``speculative_config`` takes
@@ -218,6 +220,8 @@ class ModelConfig:
     hadamard_weight_path: str = ""
 
     custom_params: dict = field(default_factory=dict)
+    enable_load_weight_prefetch: bool = False
+    enable_load_weight_stagger: bool = False
 
     @classmethod
     def from_dict(cls, model_config_dict: dict) -> "ModelConfig":
@@ -241,6 +245,8 @@ class ModelConfig:
             output_path=model_config_dict.get("output_path", ""),
             dtype=model_config_dict.get("dtype", "bfloat16"),
             with_ckpt=model_config_dict.get("with_ckpt", True),
+            enable_load_weight_prefetch=model_config_dict.get("enable_load_weight_prefetch", False),
+            enable_load_weight_stagger=model_config_dict.get("enable_load_weight_stagger", False),
             next_n=model_config_dict.get("next_n", 0),
             platform_version=PlatformVersion.from_value(platform_version_raw),
             exe_mode=model_config_dict.get("exe_mode", "eager"),
@@ -260,6 +266,10 @@ class ModelConfig:
 
     def _validate(self):
         """Validate model configuration consistency."""
+        if not isinstance(self.enable_load_weight_prefetch, bool):
+            raise ValueError("enable_load_weight_prefetch must be a boolean")
+        if not isinstance(self.enable_load_weight_stagger, bool):
+            raise ValueError("enable_load_weight_stagger must be a boolean")
         self.platform_version = PlatformVersion.from_value(self.platform_version)
         if self.exe_mode not in ["eager", "ge_graph", "npugraph_ex"]:
             raise ValueError(
@@ -387,6 +397,7 @@ class ParallelConfig:
         world_size: Total number of processes (default: 1)
         global_rank: Global rank of this process (default: 0)
         local_rank: Local rank on the node (default: 0)
+        local_world_size: Number of local processes supplied by the launcher (0 if unknown)
         attn_tp_size: Tensor parallelism size for attention (default: 1)
         offline_prefill_dp_group_size: Number of ranks sharing an offline Prefill batch (default: 1)
         moe_tp_size: Tensor parallelism size for MoE (default: 1)
@@ -418,13 +429,16 @@ class ParallelConfig:
 
     # Other parallelism
     cp_size: int = 1
+    local_world_size: int = 0
 
     @classmethod
-    def from_dict(cls, parallel_config_dict: dict, global_rank: int, local_rank: int) -> "ParallelConfig":
+    def from_dict(cls, parallel_config_dict: dict, global_rank: int, local_rank: int,
+                  local_world_size: int = 0) -> "ParallelConfig":
         """Create ParallelConfig from YAML-parsed dictionary."""
         parallel_config = cls(
             global_rank=global_rank,
             local_rank=local_rank,
+            local_world_size=local_world_size,
             world_size=parallel_config_dict.get("world_size", 1),
             attn_tp_size=parallel_config_dict.get("attn_tp_size", 1),
             offline_prefill_dp_group_size=parallel_config_dict.get(
@@ -645,6 +659,7 @@ class InferenceConfig:
         global_rank: int,
         local_rank: int,
         disagg_config: "DisaggConfig | None" = None,
+        local_world_size: int = 0,
     ) -> "InferenceConfig":
         """Create InferenceConfig from YAML-parsed dictionary."""
 
@@ -677,7 +692,8 @@ class InferenceConfig:
             parallel_config=ParallelConfig.from_dict(
                 yaml_dict.get("parallel_config", {}),
                 global_rank=global_rank,
-                local_rank=local_rank
+                local_rank=local_rank,
+                local_world_size=local_world_size
             ),
             scheduler_config=SchedulerConfig.from_dict(yaml_dict.get("scheduler_config", {})),
             disagg_config=disagg_config or DisaggConfig(),

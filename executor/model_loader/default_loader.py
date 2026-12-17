@@ -28,6 +28,7 @@ from torch import nn
 from transformers.utils import SAFE_WEIGHTS_INDEX_NAME, logging
 
 from .base_loader import BaseModelLoader
+from .weight_load_plan import WeightLoadPlan
 from .utils import (
     set_default_torch_dtype)
 from .weight_utils import (
@@ -65,6 +66,7 @@ class DefaultModelLoader(BaseModelLoader):
 
     def __init__(self):
         super().__init__()
+        self.weight_load_plan: WeightLoadPlan | None = None
 
     def _prepare_weights(
         self,
@@ -129,15 +131,17 @@ class DefaultModelLoader(BaseModelLoader):
             source.allow_patterns_overrides)
 
         weights_iterator = safetensors_weights_iterator(
-            hf_weights_files,
-            True,
-        )
+                hf_weights_files, True,
+                weight_load_plan=self.weight_load_plan)
 
         if self.counter_before_loading_weights == 0.0:
             self.counter_before_loading_weights = time.perf_counter()
         # Apply the prefix.
-        return ((source.prefix + name, tensor)
-                for (name, tensor) in weights_iterator)
+        try:
+            for name, tensor in weights_iterator:
+                yield source.prefix + name, tensor
+        finally:
+            weights_iterator.close()
 
     def get_all_weights(
         self,
@@ -167,8 +171,10 @@ class DefaultModelLoader(BaseModelLoader):
             model = model_cls(config, runner_settings, **kwargs)
 
             weights_to_load = {name for name, _ in model.named_parameters()}
-            loaded_weights = model.load_weights(
-                self.get_all_weights(model_path, model))
+            self.weight_load_plan = WeightLoadPlan(model)
+            weights = self.get_all_weights(model_path, model)
+            loaded_weights = model.load_weights(weights)
+
             self.counter_after_loading_weights = time.perf_counter()
             logger.info(
                 "Loading weights took %.2f seconds",
@@ -187,5 +193,4 @@ class DefaultModelLoader(BaseModelLoader):
                         # raise ValueError(
                         #     "Following weights were not initialized from "
                         #     f"checkpoint: {weights_not_loaded}")
-
         return model.eval()
