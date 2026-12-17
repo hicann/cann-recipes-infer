@@ -340,6 +340,8 @@ class MegaMlaV2Backend:
 
 def warmup_mega_mla_v2(owner, metadata, query_rows):
     """Compile Gather FA and MegaMLA V2 variants before graph capture can invoke them."""
+    if not owner.mega_mla_v2_layers:
+        return
     if torch.npu.is_current_stream_capturing():
         raise RuntimeError("Mega MLA V2 warmup must run before graph capture")
     metadata = dict(metadata)
@@ -384,12 +386,12 @@ def initialize_mega_mla_v2(owner):
             source_query_shapes[str(attn.compress_ratio)] = attn.mega_mlav2_backend.query_shape
         active_layers.append(attn.layer_idx)
         attn.forward = attn.forward_with_mega_decode
-    if not active_layers:
+    # Prologue peers also need the same per-step V2/fallback decision, even
+    # though only MLA ranks own Gather FA and Reuse kernels.
+    if not active_layers and not owner.low_latency_tp:
         return
     owner.mega_mla_v2_layers = tuple(active_layers)
-    owner.mega_mla_v2_metadata_event = torch.npu.Event() if owner.enable_multi_streams else None
+    owner.mega_mla_v2_metadata_event = torch.npu.Event() if active_layers and owner.enable_multi_streams else None
     owner.model.mega_mla_v2_source_query_shapes = dict(sorted(source_query_shapes.items()))
     owner.preprocess_model_inputs = owner.preprocess_mega_decode_inputs
-    owner.graph_cache_namespace = (
-        getattr(owner, "graph_cache_namespace", "dsv41") +
-        "_mega_mlav2_ascendc_v8")
+    owner.graph_cache_namespace = "dsv41_mega_mlav2" + ("_li_mla_colocated" if owner.low_latency_tp else "")

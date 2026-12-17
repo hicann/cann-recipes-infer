@@ -69,6 +69,7 @@ class AttnPrologueBackend:
             attention.q_norm.weight.detach(), attention.kv_norm.weight.detach(),
             attention_type=attention.attention_type, norm_eps=attention.eps,
         )
+        self._staging = {}
         self.instances = {}
         self.rope_rows = {}
         _BACKENDS[self.key, weights[0].device] = self
@@ -124,6 +125,23 @@ class AttnPrologueBackend:
             cos, sin = rope_cache[key]
         return standalone_attn_prologue(
             x, cos, sin, slots, cache, self.key, self.heads, self.rank)
+
+    def staging_buffers(self, tokens, device):
+        if tokens not in self._staging:
+            self._staging[tokens] = (
+                torch.empty((1, tokens, 1, self.win_cache_dim), dtype=torch.uint8, device=device),
+                torch.arange(tokens, dtype=torch.int64, device=device),
+            )
+        return self._staging[tokens]
+
+    def run_staged(self, x, cos, sin, rope_cache=None):
+        staging, slots = self.staging_buffers(x.shape[0], x.device)
+        qr, q = self.run(x, cos, sin, slots, staging, rope_cache)
+        return staging.view(x.shape[0], self.win_cache_dim), qr, q
+
+    def warmup_staged(self, tokens, device):
+        staging, _ = self.staging_buffers(tokens, device)
+        self.warmup(tokens, staging)
 
     def warmup(self, tokens, cache):
         if (tokens, cache.shape) in self.instances:

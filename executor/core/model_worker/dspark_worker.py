@@ -175,9 +175,10 @@ class DSparkWorker(BaseSpeculativeWorker):
 
             self.model.warmup_proposal_runtime(self.fused_model.batch_size * self.next_n, warmup_epilogue=True)
             parallel = self.infer_config.parallel_config
+            main_namespace = getattr(main_worker.model, "graph_cache_namespace", None)
             self.fused_model.compiled_forward = compile_model_forward(
                 self.fused_model.fused_forward, main_worker.infer_config,
-                cache_namespace=(
+                cache_namespace=(f"{main_namespace}/" if main_namespace else "") + (
                     f"fused_dspark/tp{parallel.attn_tp_size}_dp{parallel.attn_dp_size}_ep{parallel.moe_ep_size}_"
                     f"cp{parallel.cp_size}_rank{parallel.global_rank}_b{self.fused_model.batch_size}_n{self.next_n}_"
                     f"markovtp{self.infer_config.speculative_config.markov_lmhead_tp_size}"

@@ -157,7 +157,7 @@ class AttnMetaData(nn.Module):
             # Decoder layers execute serially, so every Attention instance can
             # reuse these event pools after its record/wait pairs complete.
             self.attention_events = {
-                "separate_mla": [torch.npu.Event() for _ in range(3)],
+                "separate_mla": [torch.npu.Event() for _ in range(6)],
                 "compressor": [torch.npu.Event() for _ in range(3)],
                 "indexer_weights": [torch.npu.Event() for _ in range(2)],
             }
@@ -202,7 +202,7 @@ class AttnMetaData(nn.Module):
 
     def get_state_block_size(self, ratio):
         """Mirror the block size of the RingCache state entry the model registers for this ratio."""
-        return ratio if self.next_n == 0 else self.next_n + 1
+        return self.next_n + ratio
 
     def build_cp_tmp_block_table(self, batch_size, block_num_per_batch, device):
         block_ids = torch.arange(

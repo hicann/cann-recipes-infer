@@ -518,6 +518,9 @@ class ModelWorker:
 
             if cache_namespace is None and decode_q_len is not None:
                 cache_namespace = f"decode_q_len_{decode_q_len}"
+            model_namespace = getattr(self.model, "graph_cache_namespace", None)
+            if model_namespace:
+                cache_namespace = (f"{model_namespace}/{cache_namespace}" if cache_namespace else model_namespace)
             compiled_model = compile_model_forward(
                 model_forward,
                 self.infer_config,
