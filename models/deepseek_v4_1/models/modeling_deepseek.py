@@ -77,7 +77,7 @@ from .modules.fused_runtime import prepare_decode_metadata, register_decode_back
 from .modules.compressor import write_compressed_kv
 from .modules.indexer import FusedIndexer
 from .modules.registry import OpKernel, auto_import_modules
-from .modules.mega_config import use_mega_kernel
+from .modules.mega_config import get_attn_mode, use_mega_mla
 from .modeling_deepseek_vision import DeepseekV41VisionModel
 from .modules.op_impls.mhc import make_identity_pre_mix, hc_pre_mix
 from .modules.op_impls.mega_mhc import _mega_mhc_input
@@ -244,7 +244,7 @@ class Attention(nn.Module):
         self.global_rank = kwargs["global_rank"]
         self.is_kv_source = layer_idx in config.kv_source_layers
         self.is_index_source = layer_idx in config.index_source_layers
-        self.use_mega_mla = use_mega_kernel(infer_config, "mega_mla")
+        self.use_mega_mla = use_mega_mla(infer_config)
         self.use_mega_mla_decode = (
             self.use_mega_mla
             and self.compress_ratio > 0
@@ -1265,7 +1265,7 @@ class DeepseekV41Model(DeepseekV41PreTrainedModel):
         self.config = config
         self.infer_config = infer_config
         kernels = infer_config.model_config.custom_params.get("kernel_config", {})
-        self.enable_mega_mhc = kernels.get("mega_mhc") == "ascendc"
+        self.enable_mega_mhc = kernels.get("mega_mhc", "ascendc") == "ascendc"
         self.comm_manager = comm_manager
         self.mm_quant_mode = (
             config.quant_config.mm_quant_mode
@@ -2352,7 +2352,7 @@ class DeepseekV41ForCausalLM(DeepseekV41PreTrainedModel):
         parallel_config = infer_config.parallel_config
         scheduler_config = infer_config.scheduler_config
 
-        if use_mega_kernel(infer_config, "mega_mla"):
+        if use_mega_mla(infer_config):
             if (config.hidden_size, config.q_lora_rank, config.head_dim, config.qk_rope_head_dim) != (
                 5120, 1280, 512, 64
             ):
@@ -2506,7 +2506,10 @@ class DeepseekV41ForCausalLM(DeepseekV41PreTrainedModel):
             raise ValueError(f"when cp enabled, {scheduler_config.cp_mini_batch=} should be positive")
 
     def check_model_settings(self):
-        self.update_op_kernel_dict(("hc_pre", "hc_post", "gate_topk", "indexer_prolog_qw"))
+        # hc_pre/hc_post stay bound for the last-layer / engram-adjacent / first-layer
+        # fallback paths not covered by the mega_mhc fusion.
+        op_types = ("attn_prologue", "attn_epilogue", "gate_topk", "indexer_prolog_qw", "hc_pre", "hc_post")
+        self.update_op_kernel_dict(op_types)
 
     def update_op_kernel_dict(self, op_types, kernel_overrides=None):
         """Bind requested implementations using kernel_config."""
@@ -2521,17 +2524,18 @@ class DeepseekV41ForCausalLM(DeepseekV41PreTrainedModel):
             if op_type in kernel_config:
                 kernel_impl = kernel_config[op_type]
                 used_kernel = f"{op_type}_{kernel_impl}_{platform_version}"
+                if used_kernel not in OpKernel.KERNEL_MAP:
+                    raise ValueError(
+                        f"Unsupported kernel implementation {used_kernel!r} for {op_type!r}."
+                    )
             else:
-                default_kernel = f"{op_type}_ascendc_{platform_version}"
-                used_kernel = (
-                    default_kernel
-                    if default_kernel in OpKernel.KERNEL_MAP
-                    else f"{op_type}_native_{platform_version}"
-                )
-            if used_kernel not in OpKernel.KERNEL_MAP:
-                raise ValueError(
-                    f"Unsupported kernel implementation {used_kernel!r} for {op_type!r}."
-                )
+                # No explicit key: default ascendc; tilelang when enable_tilelang; fall back to native.
+                kernel_impl = "tilelang" if kernel_config.get("enable_tilelang") else "ascendc"
+                if f"{op_type}_{kernel_impl}_{platform_version}" not in OpKernel.KERNEL_MAP:
+                    kernel_impl = "native"
+                if f"{op_type}_{kernel_impl}_{platform_version}" not in OpKernel.KERNEL_MAP:
+                    raise ValueError(f"No kernel implementation available for {op_type!r}.")
+                used_kernel = f"{op_type}_{kernel_impl}_{platform_version}"
             OpKernel.op_impl_apply(op_type, used_kernel)
             self.selected_op_kernels[op_type] = used_kernel
             logger.info("%s use impl %s", op_type, used_kernel)
@@ -2690,7 +2694,7 @@ class DeepseekV41ForCausalLM(DeepseekV41PreTrainedModel):
                 )
 
         # Skip draft model instances (e.g. DSpark passes is_dspark=True and has no shared compressed layers).
-        if not self.is_dspark and use_mega_kernel(self.infer_config, "mega_mla"):
+        if not self.is_dspark and use_mega_mla(self.infer_config):
             self._initialize_mega_mla()
 
         if self.megamoe_backend is not None:
@@ -2705,14 +2709,10 @@ class DeepseekV41ForCausalLM(DeepseekV41PreTrainedModel):
                     if release_layer is not None:
                         release_layer(module)
 
-        kernel_config = self.infer_config.model_config.custom_params.get("kernel_config", {})
-        mega_mlav2 = kernel_config.get("mega_mlav2", "native")
-        if mega_mlav2 not in ("native", "ascendc"):
-            raise ValueError("kernel_config.mega_mlav2 must be native or ascendc")
-        if mega_mlav2 == "ascendc" and not self.is_dspark:
+        if get_attn_mode(self.infer_config) == "mega_mla_continuous" and not self.is_dspark:
             from .modules.mega_mlav2 import initialize_mega_mla_v2
             initialize_mega_mla_v2(self)
-        elif not self.is_dspark:
+        if not self.is_dspark:
             self._initialize_mega_modules()
 
     @staticmethod
@@ -3055,7 +3055,7 @@ class DeepseekV41ForCausalLM(DeepseekV41PreTrainedModel):
         attn_metadata["kernel_metadata"]["c1a_qli_candidate_metadata"] = qli_candidate_metadata
         record_stream(enable_metadata_multi_streams, qli_candidate_metadata, main_stream)
 
-        if self.attention_data.use_mega_reindex and not self.is_dspark and not attn_metadata["is_prefill"]:
+        if self.attention_data.use_mega_indexer and not self.is_dspark and not attn_metadata["is_prefill"]:
             return
 
         candidate_lengths = torch.div(
@@ -3092,8 +3092,7 @@ class DeepseekV41ForCausalLM(DeepseekV41PreTrainedModel):
             attn, indexer = layer.attn, layer.attn.indexer
             if indexer is not None and indexer.compress_ratio == 1:
                 src = indexer.is_candidate_source
-                if ((src and self.attention_data.use_mega_full_index)
-                        or (indexer.uses_candidates and self.attention_data.use_mega_reindex)):
+                if self.attention_data.use_mega_indexer and (src or indexer.uses_candidates):
                     indexer.fused = FusedIndexer(attn)
                     has_mega = True
                     if src:
@@ -3416,8 +3415,8 @@ class DeepseekV41ForCausalLM(DeepseekV41PreTrainedModel):
 
     def _initialize_attention_projections(self):
         kernels = self.infer_config.model_config.custom_params.get("kernel_config", {})
-        prologue = kernels.get("attn_prologue", "native")
-        epilogue = kernels.get("attn_epilogue", "native")
+        prologue = kernels.get("attn_prologue", "ascendc")
+        epilogue = kernels.get("attn_epilogue", "ascendc")
         use_prologue = prologue == "ascendc"
         use_epilogue = epilogue == "ascendc"
         if not use_prologue and not use_epilogue:

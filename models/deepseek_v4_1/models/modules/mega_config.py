@@ -5,18 +5,27 @@
 from executor.core.config import PlatformVersion
 
 
-def use_mega_kernel(infer_config, name):
-    model = infer_config.model_config
-    kernels = model.custom_params.get("kernel_config", {})
-    # V2 uses the native compressor and indexer cache layout and owns shared-layer attention.
-    if name in ("mega_mla", "mega_compressor", "mega_full_index", "mega_reindex") and (
-        kernels.get("mega_mlav2") == "ascendc"
-    ):
+def get_attn_mode(infer_config):
+    """attn_mode selects the fused attention path; unset keeps the default native chain."""
+    mode = infer_config.model_config.custom_params.get("kernel_config", {}).get("attn_mode")
+    if mode is not None and mode not in ("mega_mla", "mega_mla_continuous"):
+        raise ValueError(
+            f"Unsupported kernel_config.attn_mode {mode!r}; "
+            "supported: ('mega_mla', 'mega_mla_continuous')")
+    return mode
+
+
+def use_mega_mla(infer_config):
+    """Fused MLA enabled via kernel_config.attn_mode: mega_mla."""
+    if get_attn_mode(infer_config) != "mega_mla":
         return False
-    backend = kernels.get(name, "native")
-    if backend not in ("native", "ascendc"):
-        raise ValueError(f"kernel_config.{name} must be native or ascendc")
-    if backend == "ascendc" and (model.platform_version != PlatformVersion.ASCEND_950
-                                 or model.exe_mode not in ("eager", "npugraph_ex")):
-        raise ValueError(f"{name} requires Ascend 950 in eager or npugraph_ex mode")
-    return backend == "ascendc"
+    model = infer_config.model_config
+    if model.platform_version != PlatformVersion.ASCEND_950 or model.exe_mode not in (
+            "eager", "npugraph_ex"):
+        raise ValueError("attn_mode mega_mla requires Ascend 950 in eager or npugraph_ex mode")
+    return True
+
+
+def use_mega_compress_index_fusion(infer_config):
+    """Fused compressor/indexer kernels only run on the low-latency TP path."""
+    return bool(infer_config.model_config.custom_params.get("low_latency_tp", False))

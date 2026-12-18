@@ -34,7 +34,7 @@ import torch_npu
 from executor.core.config import InferenceConfig, CommManager
 from executor.utils.stream_utils import record_event
 from module.linear import ReplicatedLinear
-from .mega_config import use_mega_kernel
+from .mega_config import use_mega_compress_index_fusion
 from .common_modules import (DeepseekV41RMSNorm, gather_cp_segments, get_cp_tmp_cache,
                              has_cp_decode_requests, scatter_cache_rows)
 
@@ -136,7 +136,8 @@ class Compressor(nn.Module):
         self.cp_size = self.infer_config.parallel_config.cp_size
         self.comm_manager = comm_manager
 
-        self.use_mega_compressor = use_mega_kernel(infer_config, "mega_compressor") and self.compress_ratio > 1
+        self.use_mega_compressor = (use_mega_compress_index_fusion(infer_config)
+                                    and self.compress_ratio > 1)
         if self.use_mega_compressor:
             if (config.hidden_size, head_dim) != (5120, 512):
                 raise ValueError("Mega Compressor requires hidden_size=5120 and head_dim=512")

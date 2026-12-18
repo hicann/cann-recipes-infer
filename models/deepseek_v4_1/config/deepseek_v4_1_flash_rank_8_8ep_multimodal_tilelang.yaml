@@ -16,10 +16,9 @@ model_config:
     engram_tp_size: 8
     kernel_config:
       megamoe: ascendc  # ascendc (both), native (off), prefill_ascendc, decode_ascendc, deepgemm (Prefill; native EP Decode).
-      gate_topk: tilelang
-      hc_post: tilelang
-      engram: tilelang
+      # hc_post/gate_topk/engram tilelang implementations.
       mega_mhc: ascendc
+      enable_tilelang: true
 
 data_config:
   dataset: "default_multimodal"

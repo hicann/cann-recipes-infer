@@ -21,7 +21,7 @@ from torch import nn
 import torch.nn.functional as F
 import torch.distributed as dist
 from executor.core.config import InferenceConfig, PlatformVersion
-from .mega_config import use_mega_kernel
+from .mega_config import use_mega_compress_index_fusion
 from .common_modules import (PACKED_KV_STORAGE_DTYPE, PACKED_KV_COMPUTE_DTYPE, get_kv_cache_dim,
                              gather_cp_segments, has_cp_decode_requests)
 from .indexer import MXFP4_VALUES_PER_BYTE, MXFP4_SCALE_GROUP_SIZE
@@ -139,9 +139,8 @@ class AttnMetaData(nn.Module):
         self.low_latency_tp = bool(
             self.infer_config.model_config.custom_params.get("low_latency_tp", False)
         )
-        self.use_mega_compressor = use_mega_kernel(infer_config, "mega_compressor")
-        self.use_mega_full_index = use_mega_kernel(infer_config, "mega_full_index")
-        self.use_mega_reindex = use_mega_kernel(infer_config, "mega_reindex")
+        self.use_mega_compressor = use_mega_compress_index_fusion(infer_config)
+        self.use_mega_indexer = use_mega_compress_index_fusion(infer_config)
         self.metadata_stream = torch.npu.Stream() if self.enable_multi_streams else None
         self.shared_expert_stream = torch.npu.Stream() if self.enable_multi_streams else None
         self.moe_events = {}
@@ -841,12 +840,12 @@ class AttnMetaData(nn.Module):
         # size from the split QLI cache and needs slots based on compressed
         # positions rather than the ordinary token positions.
         keys = attn_metadata["slot_mapping"].keys()
-        if self.use_mega_full_index or self.use_mega_reindex:
+        if self.use_mega_indexer:
             keys = dict.fromkeys((*keys, *attn_metadata["block_table"]))
         for key in keys:
             if not (key.startswith("c") and key.endswith("a_qsli_combined_kv")):
                 continue
-            if (self.use_mega_full_index or self.use_mega_reindex) and key == "c1a_qsli_combined_kv":
+            if self.use_mega_indexer and key == "c1a_qsli_combined_kv":
                 # Shared token-level slots: prefill write_prologue_k(storage_mode=1) splits 8 tokens/record.
                 table = attn_metadata["block_table"][key]
                 positions = attn_metadata["position_ids"].contiguous().view(-1).to(torch.int64)

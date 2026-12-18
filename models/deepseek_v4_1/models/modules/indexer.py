@@ -49,7 +49,7 @@ from module.linear import ReplicatedLinear
 from .common_modules import (DeepseekV41RMSNorm, apply_rotary_emb, gather_cp_segments, get_cmp_block_table,
                              get_cp_tmp_cache, has_cp_decode_requests, rotate_activation, scatter_cache_rows)
 from .fused_runtime import get_fused_rope, wait_fused_metadata
-from .mega_config import use_mega_kernel
+from .mega_config import use_mega_compress_index_fusion
 from .registry import OpKernel
 
 # MXFP4 layout used by the Indexer cache and QLI/QSLI operators.
@@ -658,7 +658,7 @@ class FusedIndexer:
 
     @staticmethod
     def uses_combined_cache(infer_config):
-        return any(use_mega_kernel(infer_config, key) for key in ("mega_full_index", "mega_reindex"))
+        return use_mega_compress_index_fusion(infer_config)
 
     # Small non-zero fill for warmup activations to avoid degenerate zero-scale RMSNorm/MXFP8 paths.
     _WARMUP_DUMMY_VALUE = 0.01

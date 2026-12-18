@@ -760,21 +760,27 @@ class InferenceConfig:
     MEGA_MLA_BLOCK_SIZE = 128
 
     def _validate_attn_projection_config(self):
-        """Validate attn_prologue, attn_epilogue, and mega_mla YAML options before model loading."""
+        """Validate attn_prologue, attn_epilogue, and attn_mode YAML options before model loading."""
         model_config = self.model_config
         custom_params = model_config.custom_params
         kernels = custom_params.get("kernel_config", {})
-        backends = {name: kernels.get(name, "native") for name in ("attn_prologue", "attn_epilogue", "mega_mla")}
+        attn_mode = kernels.get("attn_mode")
+        backends = {name: kernels.get(name, "native") for name in ("attn_prologue", "attn_epilogue")}
         for name, backend in backends.items():
             if backend not in ("native", "ascendc"):
                 raise ValueError(f"kernel_config.{name} must be native or ascendc, got {backend!r}")
-        if "ascendc" not in backends.values():
+        if bool(custom_params.get("low_latency_tp", False)):
+            if (model_config.platform_version != PlatformVersion.ASCEND_950
+                    or model_config.exe_mode not in ("eager", "npugraph_ex")):
+                raise ValueError(
+                    "low_latency_tp fusion kernels require Ascend 950 in eager or npugraph_ex mode")
+        if attn_mode is None and "ascendc" not in backends.values():
             return
         is_supported_platform = model_config.platform_version == PlatformVersion.ASCEND_950
         is_supported_exe_mode = model_config.exe_mode in ("eager", "npugraph_ex")
         if not is_supported_platform or not is_supported_exe_mode:
             raise ValueError("Fused attention kernels require Ascend 950 in eager or npugraph_ex mode")
-        if backends["mega_mla"] != "ascendc":
+        if attn_mode != "mega_mla":
             return
         if self.scheduler_config.block_size != self.MEGA_MLA_BLOCK_SIZE or self.parallel_config.cp_size != 1:
             raise ValueError(f"Paged Mega attention requires block_size={self.MEGA_MLA_BLOCK_SIZE} and cp_size=1")

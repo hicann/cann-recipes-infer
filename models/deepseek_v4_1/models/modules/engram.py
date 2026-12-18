@@ -42,7 +42,11 @@ from module.linear import VocabParallelEmbedding, ReplicatedLinear, set_weight_a
 
 def _get_engram_kernel(infer_config: InferenceConfig) -> str:
     kernel_config = infer_config.model_config.custom_params.get("kernel_config", {})
-    kernel = kernel_config.get("engram", "native")
+    kernel = kernel_config.get("engram")
+    if kernel is None and kernel_config.get("enable_tilelang"):
+        kernel = "tilelang"
+    if kernel is None:
+        kernel = "native"
     if kernel not in ("native", "tilelang", "ascendc"):
         raise ValueError(
             f"Unsupported kernel implementation {kernel!r} for 'engram'. "

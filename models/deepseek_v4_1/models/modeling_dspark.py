@@ -516,9 +516,9 @@ class DeepseekV41DSparkModel(DeepseekV41Model):
         self.config = config
         self.infer_config = infer_config
         kernels = infer_config.model_config.custom_params.get("kernel_config", {})
-        self.enable_mega_mhc = kernels.get("mega_mhc") == "ascendc"
-        self.use_attn_prologue = kernels.get("attn_prologue") == "ascendc"
-        self.use_attn_epilogue = kernels.get("attn_epilogue") == "ascendc"
+        self.enable_mega_mhc = kernels.get("mega_mhc", "ascendc") == "ascendc"
+        self.use_attn_prologue = kernels.get("attn_prologue", "ascendc") == "ascendc"
+        self.use_attn_epilogue = kernels.get("attn_epilogue", "ascendc") == "ascendc"
         self.comm_manager = kwargs.get("comm_manager")
         self.global_rank = kwargs.get("global_rank", 0)
         self.embed_tp_size = infer_config.parallel_config.embed_tp_size

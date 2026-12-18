@@ -21,15 +21,7 @@ model_config:
     low_latency_tp: True
     kernel_config:
       engram: ascendc
-      mega_mlav2: ascendc
-      mega_mla: native
-      indexer_prolog_qw: ascendc
-      attn_prologue: ascendc
-      attn_epilogue: ascendc
-      # Mega kernels (native/ascendc)
-      mega_compressor: ascendc
-      mega_full_index: ascendc
-      mega_reindex: ascendc
+      attn_mode: mega_mla_continuous  # mega_mla (fused MLA), mega_mla_continuous (Gather FA + fused MLA), unset (native attention chain).
       mega_mhc: ascendc
     enable_engram: True
     enable_multi_streams: True

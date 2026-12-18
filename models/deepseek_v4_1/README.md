@@ -177,12 +177,19 @@ scheduler_config:
 
 | 算子类型 | 可选实现 | Atlas A5 默认值 | 说明 |
 | --- | --- | --- | --- |
-| `hc_pre` | `ascendc` | `ascendc` | mHC 前处理。 |
-| `hc_post` | `ascendc` / `tilelang` | `ascendc` | mHC 后处理。 |
+| `hc_pre` | `ascendc` | `ascendc` | mHC 前处理（恒绑定；`enable_mega_mhc` 启用时常规边界被融合，末层 / engram 邻层 / 首层仍回退使用）。 |
+| `hc_post` | `ascendc` / `tilelang` | `ascendc` | mHC 后处理（恒绑定；`enable_mega_mhc` 启用时常规边界被融合，末层 / engram 邻层 / 首层仍回退使用）。 |
 | `gate_topk` | `ascendc` / `tilelang` | `ascendc` | MoE gate TopK。 |
 | `indexer_prolog_qw` | `native` / `ascendc` | `ascendc` | Lightning Indexer QW 前处理。 |
 | `megamoe` | `native` / `ascendc` / `prefill_ascendc` / `decode_ascendc` / `deepgemm` | MoE EP 默认 `ascendc`，其他默认 `native` | `ascendc` 开启 Prefill 和 Decode（不支持 MoE TP），`native` 关闭，`prefill_ascendc` 和 `decode_ascendc` 仅开启对应阶段，`deepgemm` 仅用于主模型 Prefill，主模型 Decode 和 DSpark 均走原生 EP 的 MC2 dispatch/combine，执行模式沿用 `exe_mode`。 |
 | `engram` | `native` / `tilelang` / `ascendc` | `native` | `ascendc` 使用 `cann_ops_transformer_experimental` 注册的 Engram Gate DSL 算子。TileLang 仅在 Prefill 生效。 |
+| `attn_mode` | `mega_mla` / `mega_mla_continuous` | 不配置（默认 native） | `mega_mla` 走融合 MLA 算子路径（要求 `block_size=128`、`cp_size=1`），`mega_mla_continuous` 走 MegaMLA V2 路径（V2 启用时旧 mega 融合键自动失效）；均要求 Ascend 950 `eager` / `npugraph_ex`，旧 `mega_mla` / `mega_mlav2` 键已废弃。 |
+| `enable_tilelang` | bool | `false` | `true` 时 `hc_post` / `gate_topk` / `engram` 在未显式配置单算子键的情况下选用 `tilelang` 实现；显式单算子键优先。 |
+| `mega_compressor` | — | 跟随 `low_latency_tp` | 压缩阶段融合算子，无独立开关，低时延 TP 路径（Ascend 950，`eager` / `npugraph_ex`）自动启用。 |
+| `mega_mhc` | `native` / `ascendc` | `ascendc` | 融合 HC pre/post 残差边界（含 Sinkhorn），优先于 `hc_pre` / `hc_post`；显式置 `native` 回退独立实现（依赖 `cann_ops_transformer.mega_mhc`）。仅作布尔开关，不参与算子注册绑定。 |
+| `attn_prologue` / `attn_epilogue` | `native` / `ascendc` | `ascendc` | attention 投影 / o_proj 融合算子，要求本地 H64 与完整 o_proj；显式置 `native` 回退原 op 链。 |
+| 低时延融合 indexer（full index + reindex） | — | 跟随 `low_latency_tp` | 无独立开关，低时延 TP 路径（Ascend 950，`eager` / `npugraph_ex`）自动启用。 |
+
 
 **DSpark 合图解码。** 8 卡多模态 TP、8EP 和 8EP/8CP 示例均设置 `speculative_config.enable_drafter_fused_decode: True`。该开关仅适用于 `deepseek_v4_1`、`method: dspark`、`num_speculative_tokens > 0`，不支持 P/D 分离或 Attention/FFN 分离（AFD）。支持 `eager` 和 `npugraph_ex`，其中 `npugraph_ex` 将主模型验证、拒绝采样和下一轮草稿生成编译为一张图。
 
