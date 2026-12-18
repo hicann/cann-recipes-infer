@@ -1,0 +1,30 @@
+diff --git a/python/sglang/srt/hardware_backend/npu/quantization/fused_moe_method_npu.py b/python/sglang/srt/hardware_backend/npu/quantization/fused_moe_method_npu.py
+index 4a893149e..35a305c5b 100644
+--- a/python/sglang/srt/hardware_backend/npu/quantization/fused_moe_method_npu.py
++++ b/python/sglang/srt/hardware_backend/npu/quantization/fused_moe_method_npu.py
+@@ -464,8 +464,25 @@ class NPUW4A4Int4DynamicMoEMethod(_NPUFusedMoEMethodBase):
+ class NPUW8A8Int8DynamicMoEMethod(_NPUFusedMoEMethodBase):
+ 
+     def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
++        # MTP keeps all experts on NPU: free the streaming slot around the NZ cast, then rebuild
++        # it from the post-cast shapes (w13 [E,H,2I], w2 [E,I,H]) so KV-pool sizing still sees it.
++        _sp = None
++        if getattr(layer, "is_nextn", False):
++            from sglang.srt.layers.moe import kt_stream_prefill as _sp_mod
++
++            if _sp_mod._SLOT_RESERVED:
++                _sp_mod._free_slot()
++                _sp = _sp_mod
++
+         layer.w13_weight.data = npu_format_cast(layer.w13_weight.data.transpose(1, 2))
+         layer.w2_weight.data = npu_format_cast(layer.w2_weight.data.transpose(1, 2))
++
++        if _sp is not None:
++            _sp.reserve_slot_depool(
++                layer.w13_weight.shape[0], layer.w13_weight.shape[1],
++                layer.w2_weight.shape[1], layer.w13_weight.device,
++            )
++
+         layer.w13_weight_scale = torch.nn.Parameter(
+             layer.w13_weight_scale.data.squeeze(-1), requires_grad=False
+         )

@@ -120,6 +120,8 @@ MXFP4 是官方发布的量化（训练侧已对齐），转 GGUF 全程 bit 级
 - **动态热专家常驻**（`KT_DYNAMIC_RESIDENT=1`）：按实际路由选取最热的专家常驻 NPU，替代静态前 32，覆盖的激活量约为静态方式的 3 倍。
 - **长序列 prefill 流式加载**（`KT_PREFILL_STREAM=1`）：长 prefill 将全部 256 专家流式搬上 NPU 计算，4096 prefill 约 14 s（hybrid 约 137 s，~8×）。
 - **depool + AscendC MXFP4 算子**（`KT_MXFP4_DEPOOL=1`）：不再常驻整份 W8A8 池，改由 device 端 AscendC kernel 在线转换（MXFP4 dequant + ND→NZ），显著降低内存占用。
+- **分块 H2D 转换**（`KT_MXFP4_H2D_CHUNK`，默认 64）：流式 prefill 每层按 64 专家一块做 RAW GGUF→NZ，设备上只留「一块 RAW 块 + 一块转换临时量」（3.94 GiB → 1.29 GiB），32 常驻配置下不再逐层 OOM 回退 hybrid（`sglang/0003`）。
+- **MTP 加载期 slot 让出**（`sglang/0006`）：MTP 层的 w13/w2 转 NZ 布局前临时释放 6.44 GB 的 depool 流式 slot、转换后按原形状重建，32 常驻 + MTP 可正常加载。
 - **GGUF dedup**（`KT_MXFP4_GGUF_DEDUP=1`）：NPU 侧复用 CPU 已 mmap 的 GGUF，省掉一份常驻。
 - **CPU↔NPU overlap**（`KT_SIDE_STREAM` / `KT_SHARED_EXPERTS_STREAM`）：CPU MoE 的 host callback 走侧流，与 NPU 上的专家计算重叠。
 

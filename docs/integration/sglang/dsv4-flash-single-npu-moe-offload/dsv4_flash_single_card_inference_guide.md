@@ -322,6 +322,7 @@ NPU_DEVICE_ID=<空闲卡> PORT=8020 \
 | `KT_DYNAMIC_RESIDENT` | 1 | 动态热专家常驻 |
 | `KT_PREFILL_STREAM` | 1 | 长 prefill 流式加载专家到 NPU |
 | `KT_PREFILL_STREAM_THRESHOLD` | 512 | 触发流式的 token 数阈值 |
+| `KT_MXFP4_H2D_CHUNK` | 64 | 流式 prefill 把 RAW GGUF 转进 NZ slot 时按多少专家分块 H2D，数值越低，峰值显存占用越小 |
 | `KT_SIDE_STREAM` / `KT_SHARED_EXPERTS_STREAM` | 1 | CPU MoE 与 NPU 计算重叠 |
 | `SGLANG_ENABLE_SPEC_V2` | False | 选择 SGLang 的 V2 投机执行路径；本身不启用 MTP，还需 §7.2 的 `--speculative-*` 参数 |
 | `KT_NSA_COMPRESSOR_MODE` | 由 CANN 版本派生 | `single`（CANN 9.0.0+，公开 18 参算子）/ `split`（CANN 8.5.0，私有 19 参算子）。启动脚本按已安装的 CANN 版本自动设置；显式设置则以显式值为准。设错会导致 NSA compressor 调用失败 |
@@ -345,11 +346,10 @@ export EXTRA_FLAGS="--context-length 16384 \
 --speculative-eagle-topk 1 \
 --speculative-num-draft-tokens 4"
 
-export KT_NUM_GPU_EXPERTS=16
+export KT_NUM_GPU_EXPERTS=32
 # 随后执行 §7 的启动命令
 ```
 
-MTP 增加 NPU 占用，上例使用已验证的 16 常驻配置；同配置改为 32 常驻时，MTP 权重 NZ 布局转换的临时分配触发 OOM。
 上例一次验证 4 行；较短配置将 steps / draft-tokens 改为 1 / 2，一次验证 2 行。
 验证行数不再加 1；专家 **K=6** 与投机分支宽度 `eagle-topk=1` 不同。
 移除五个 `--speculative-*` 参数并取消 `SGLANG_ENABLE_SPEC_V2` 后，重启即可关闭 MTP。
@@ -559,6 +559,7 @@ sglang/      → sglang @ 298193eb3
   0003-sglang-streaming-prefill-depool.patch       流式 prefill + depool + 动态常驻 + GGUF dedup
   0004-sglang-nsa-compressor-and-mem-pools.patch   NSA compressor 模式 + NPU 内存池
   0005-sglang-packaging.patch                      Ascend/NPU 打包配置
+  0006-sglang-mtp-load-slot-budget.patch           MTP 权重转 NZ 前让出 depool 流式 slot（32 常驻 + MTP 可加载）
 llama_cpp/   → llama.cpp @ a94e6ff87
   0001-fix-gguf-NumPy-2-GGUFReader.patch           gguf-py NumPy 2.0 兼容
   0002-add-ggml-type-mxfp4.patch                   注册 GGML_TYPE_MXFP4=39 + NEON kernel + 多激活点积
@@ -696,7 +697,8 @@ CPU MoE 的行内预取与优化 GEMV 恒定生效；triton 与 ascend 版本不
 
 ### G.1 长 prefill 的 HBM 预算
 
-单卡 HBM 的实测分配（A3，`KT_NUM_GPU_EXPERTS=32`，总容量 61.27 GiB）：
+单卡 HBM 的实测分配（A3，`KT_NUM_GPU_EXPERTS=32`，总容量 61.27 GiB，**未开 MTP**；开 MTP 时见 §7.2，
+MTP 权重再加约 8.2 GB，余量相应减少）：
 
 | 组成 | 大小 | 对应日志 |
 |---|---|---|

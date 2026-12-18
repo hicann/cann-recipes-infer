@@ -1,9 +1,9 @@
 diff --git a/python/sglang/srt/layers/moe/kt_stream_prefill.py b/python/sglang/srt/layers/moe/kt_stream_prefill.py
 new file mode 100644
-index 000000000..bfc7c9dec
+index 000000000..8c8e5bb9a
 --- /dev/null
 +++ b/python/sglang/srt/layers/moe/kt_stream_prefill.py
-@@ -0,0 +1,1126 @@
+@@ -0,0 +1,1160 @@
 +# SPDX-License-Identifier: Apache-2.0
 +"""Streaming prefill for KT MoE: stream ALL routed experts per layer DDR->HBM.
 +
@@ -250,7 +250,17 @@ index 000000000..bfc7c9dec
 +    return mxfp4_layer_to_nz_slots_blk
 +
 +
++def _convert_proj_blk_fn():
++    """Convert one projection's RAW GGUF blocks into a slice of the reserved NZ slot."""
++    _mxfp4_op_dir_on_path()
++    from mxfp4_fused_op import convert_proj_blk
++    return convert_proj_blk
++
++
 +_KT_BLK_KERNEL = os.environ.get("KT_MXFP4_BLK_KERNEL", "1") == "1"
++
++# Experts per H2D chunk on the GGUF-dedup streaming path; 0 = old full-layer behaviour.
++_KT_H2D_CHUNK = int(os.environ.get("KT_MXFP4_H2D_CHUNK", "64"))
 +
 +# Module-level singletons (shared across all layers / wrapper instances).
 +_POOL: dict = {}            # layer_idx -> (w13_host_nz, w2_host_nz, s13_bf16_npu, s2_bf16_npu)
@@ -707,6 +717,8 @@ index 000000000..bfc7c9dec
 +        return
 +    _SLOT["w13"] = torch.empty(E, H, 2 * I, dtype=torch.int8, device=dev)
 +    _SLOT["w2"] = torch.empty(E, I, H, dtype=torch.int8, device=dev)
++    _SLOT["s13b"] = torch.empty((E, 2 * I), dtype=torch.bfloat16, device=dev)
++    _SLOT["s2b"] = torch.empty((E, H), dtype=torch.bfloat16, device=dev)
 +    _SLOT_RESERVED = True
 +    print(f"[KT_STREAM][depool] reserved ND streaming slot {tuple(_SLOT['w13'].shape)}+"
 +          f"{tuple(_SLOT['w2'].shape)} "
@@ -828,6 +840,24 @@ index 000000000..bfc7c9dec
 +        logger.warning("[KT_STREAM] reserve/build at load failed (%s); lazy fallback", repr(e)[:160])
 +
 +
++def _convert_layer_chunked(par, dev, E, H, I, slot13, slot2):
++    """Convert one layer's RAW GGUF blocks into the reserved slot in H2D chunks."""
++    conv = _convert_proj_blk_fn()
++    s13b, s2b = _SLOT["s13b"], _SLOT["s2b"]
++    b13h, b2h = _MX_PP["w13"][par], _MX_PP["w2"][par]
++    for c in range(0, E, _KT_H2D_CHUNK):
++        ce = min(c + _KT_H2D_CHUNK, E)
++        b13 = b13h[c:ce].to(dev, non_blocking=True)
++        _, osc = conv(b13, H, out_nz=slot13[c:ce])
++        s13b[c:ce] = osc
++        del b13, osc
++        b2 = b2h[c:ce].to(dev, non_blocking=True)
++        _, osc = conv(b2, I, out_nz=slot2[c:ce])
++        s2b[c:ce] = osc
++        del b2, osc
++    return slot13, s13b, slot2, s2b
++
++
 +def _streaming_forward(layer_idx, x, topk_output, top_k):
 +    from sglang.srt.hardware_backend.npu.quantization.fused_moe_method_npu import (
 +        npu_fused_experts,
@@ -854,12 +884,16 @@ index 000000000..bfc7c9dec
 +            else:
 +                _fill_stage(layer_idx)
 +                par = layer_idx % 2
-+            blk13 = _MX_PP["w13"][par].to(dev, non_blocking=True)
-+            blk2 = _MX_PP["w2"][par].to(dev, non_blocking=True)
-+            if _KT_BLK_KERNEL:
++            if _KT_BLK_KERNEL and slot13 is not None and slot2 is not None and _KT_H2D_CHUNK > 0:
++                w13, s13b, w2, s2b = _convert_layer_chunked(par, dev, E, H, I, slot13, slot2)
++                blk13 = blk2 = None      # already converted
++            else:
++                blk13 = _MX_PP["w13"][par].to(dev, non_blocking=True)
++                blk2 = _MX_PP["w2"][par].to(dev, non_blocking=True)
++            if _KT_BLK_KERNEL and blk13 is not None:
 +                w13, s13b, w2, s2b = _mxfp4_convert_blk_fn()(blk13, blk2, H, I,
 +                                                             out_w13=slot13, out_w2=slot2)
-+            else:
++            elif not _KT_BLK_KERNEL:
 +                def _di(d):
 +                    E_, OUT_, n17 = d.shape
 +                    nbq = n17 // 17

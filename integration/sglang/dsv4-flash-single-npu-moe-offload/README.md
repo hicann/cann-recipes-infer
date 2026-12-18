@@ -70,7 +70,7 @@ GPQA 单次采样的标准误约 ±3.3pp，故以多轮均值为准。
 | 项目 | 上游 | 许可证 | 修改方 | 本交付的修改 |
 |---|---|---|---|---|
 | ktransformers | `kvcache-ai/ktransformers` @ `d7b5b49` | Apache-2.0 | Huawei (2026) | `main_repo/*.patch`（kt-kernel：Ascend NPU 后端、CPU MoE MXFP4 kernel） |
-| sglang | `iforgetmyname/sglang` @ `298193eb3` | Apache-2.0 | Huawei (2026) | `sglang/*.patch`（NPU KV/triton 回退、KT EP CPU MoE offload、流式 prefill + depool、NSA compressor 兼容、打包） |
+| sglang | `iforgetmyname/sglang` @ `298193eb3` | Apache-2.0 | Huawei (2026) | `sglang/*.patch`（NPU KV/triton 回退、KT EP CPU MoE offload、流式 prefill + depool、NSA compressor 兼容、MTP 加载预算、打包） |
 | llama.cpp | `ggerganov/llama.cpp` @ `a94e6ff`(b3173) | MIT | Huawei (2026) | `llama_cpp/*.patch`（GGUF NumPy2 修复、新增 ggml MXFP4 类型） |
 
 > 上述对 Apache-2.0 项目（ktransformers / sglang）的改动，依 Apache-2.0 §4(b) 标注为
@@ -90,4 +90,3 @@ GPQA 单次采样的标准误约 ±3.3pp，故以多轮均值为准。
 ## 快速开始
 
 端到端步骤（获取镜像与权重 → 启动容器 → clone 三仓至上述 SHA 并设置 third_party → 应用补丁 → 编译 → 转换 GGUF → 启动服务 → 连贯性验收）详见 [`../../../docs/integration/sglang/dsv4-flash-single-npu-moe-offload/dsv4_flash_single_card_inference_guide.md`](../../../docs/integration/sglang/dsv4-flash-single-npu-moe-offload/dsv4_flash_single_card_inference_guide.md)。
-

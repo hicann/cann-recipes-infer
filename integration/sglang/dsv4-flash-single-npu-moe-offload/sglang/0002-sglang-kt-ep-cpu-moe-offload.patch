@@ -963,15 +963,17 @@ index 7f71c837e..767b2df29 100644
          if (
              self.tp_size > 1
 diff --git a/python/sglang/srt/models/deepseek_v4.py b/python/sglang/srt/models/deepseek_v4.py
-index e6439460c..49306dd89 100644
+index e6439460c..d3607f0f4 100644
 --- a/python/sglang/srt/models/deepseek_v4.py
 +++ b/python/sglang/srt/models/deepseek_v4.py
-@@ -857,7 +857,23 @@ class DeepseekV4MoE(nn.Module):
+@@ -857,7 +857,24 @@ class DeepseekV4MoE(nn.Module):
                  config, "routing_method_type", RoutingMethodType.DeepSeekV3
              ),
              prefix=add_prefix("experts", prefix),
+-        )
 +            enable_kt_offload=not is_nextn,
-         )
++        )
++        self.experts.is_nextn = is_nextn
 +        if get_global_server_args().kt_weight_path is not None:
 +            uses_kt = isinstance(self.experts.quant_method, KTEPWrapperMethod)
 +            if is_nextn and uses_kt:
