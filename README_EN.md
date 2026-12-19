@@ -26,6 +26,7 @@
 
 ## 📰 Latest News
 
+- [2026/12] [openPangu-2.1-Pro](models/openPangu_2_1/README_en.md) now supports **MXFP W4A4 inference with SoScale quantization** on Ascend 950DT. Prefill supports graph replay for short sequences and dynamic context parallelism (CP) for long sequences, while decoding uses per-stream core allocation and fused operators. The two deployment options target either low latency with high throughput or ultra-low latency.
 - [2026/11] [Kimi K3.1 Pro](models/kimi_k3_1/README.md) has **day-zero inference support** on Ascend 950PR/DT, with DSA fused operators, Indexer multistream execution, LI MXFP8 and SFA FP8 KV quantization, and prefill context parallelism (CP).
 - [2026/10] [Kimi K3](models/kimi_k3_1/README.md) adds MegaKDA, ReplaySSM, SuperKernel, and W8A8C8 quantization on Ascend 950PR/DT. Combined with multistream optimizations, these deliver an **approximately 2.8× inference speedup**.
 - [2026/10] [LongCat-Next](models/longcat_next/README.md) now supports NPU inference on Ascend Atlas A3, including text, image, and speech generation.

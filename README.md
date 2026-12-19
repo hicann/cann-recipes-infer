@@ -26,6 +26,7 @@
 
 ## 📰 最新动态
 
+- [2026/12] [openPangu-2.1-Pro](models/openPangu_2_1/README.md) 在昇腾 950DT 上支持 **基于 SoScale 的 MXFP W4A4 量化推理**，Prefill 支持短序列入图和长序列动态CP并行，Decode 采用多流控核及融合算子，支持低时延高吞吐和极低时延两种部署策略。
 - [2026/11] [Kimi K3.1 Pro](models/kimi_k3_1/README.md) 模型在昇腾 950PR/DT 系列上已 **Day0 支持推理部署**，接入 DSA 融合算子、Indexer 多流、LI MXFP8 与 SFA FP8 KV 量化，并支持 Prefill CP
 - [2026/10] [Kimi K3](models/kimi_k3_1/README.md) 在昇腾 950PR/DT 系列上新增 MegaKDA、ReplaySSM、SuperKernel 与 W8A8C8 量化支持，结合多流优化实现 **约 2.8× 推理加速**
 - [2026/10] [LongCat-Next](models/longcat_next/README.md) 多模态模型在昇腾 Atlas A3 系列完成 NPU 推理适配，支持文本、图像和语音生成。
