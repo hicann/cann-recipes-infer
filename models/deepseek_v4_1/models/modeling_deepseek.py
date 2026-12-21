@@ -259,8 +259,7 @@ class Attention(nn.Module):
         )
         # V2 shared layers consume locally gathered KV; source ranks pair LI/FA
         # with a dedicated prologue peer instead of transferring LI's critical path.
-        kernels = infer_config.model_config.custom_params.get("kernel_config", {})
-        self.li_on_mla_card = self.use_separate_mla and kernels.get("mega_mlav2") == "ascendc"
+        self.li_on_mla_card = self.use_separate_mla and get_attn_mode(infer_config) == "mega_mla_continuous"
         self.runs_decode_prologue = not self.li_on_mla_card or self.global_rank % 2 == 1
         self.local_q_heads = self.low_latency_tp and not self.use_separate_mla
         self.is_mla_rank = not self.use_separate_mla or self.global_rank % 2 == 0
@@ -2254,8 +2253,7 @@ class DeepseekV41ForCausalLM(DeepseekV41PreTrainedModel):
         self.init_parallel_comm_group()
         if self.low_latency_tp:
             kwargs["separate_mla_stream"] = create_stream("separate_mla")
-            kernels = self.infer_config.model_config.custom_params.get("kernel_config", {})
-            compressor_rank = 0 if kernels.get("mega_mlav2") == "ascendc" else 1
+            compressor_rank = 0 if get_attn_mode(self.infer_config) == "mega_mla_continuous" else 1
             if self.global_rank % 2 == compressor_rank:
                 kwargs["separate_mla_compressor_stream"] = create_stream("separate_mla_compressor")
         self.megamoe_context = None
