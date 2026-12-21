@@ -29,7 +29,7 @@ class WeightLoadPlan:
         self.enable_load_weight_stagger = getattr(model_config, 'enable_load_weight_stagger', False)
         config = getattr(model, 'config', None)
         self.num_experts = getattr(config, 'n_routed_experts', None)
-        if getattr(model, 'is_mtp', False):
+        if getattr(model, 'is_mtp', False) or getattr(model, 'is_dspark', False):
             self.num_experts = getattr(config, 'dspark_n_routed_experts', 0) or self.num_experts
         self.local_expert_ids = self._compute_local_expert_ids(model)
 
