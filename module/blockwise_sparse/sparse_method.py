@@ -1,5 +1,21 @@
+# coding=utf-8
+# Copyright (c) Huawei Technologies Co., Ltd. 2026.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
+from functools import lru_cache
 import json
 import math
 import os
@@ -124,6 +140,112 @@ class SparsePredictorManager():
 
 sparse_predictor_manager = SparsePredictorManager()
 
+BLITZ_BACKEND = "blitz_sparse_attention"
+QBSA_BACKEND = "quant_block_sparse_attn"
+BSA_BACKEND = "block_sparse_attn"
+QBSA_BLOCK_SIZE = 128
+QBSA_MAX_KV_HEADS = 8
+QBSA_QUANT_MODE_MXFP8 = 2
+QBSA_MASK_MODE_NONE = 0
+# Ring overlap alternates between local and remote KV lengths.
+KV_LAYOUT_CACHE_SIZE = 2
+
+
+@lru_cache(maxsize=1)
+def _load_qbsa_ops():
+    if not hasattr(torch.ops.custom, "npu_quant_block_sparse_attn"):
+        path = Path(os.environ["QBSA_CUSTOM_OPS_PATH"])
+        if path.is_dir():
+            path = next(iter(sorted(path.glob("custom_ops_lib*.so"))), path)
+        torch.ops.load_library(str(path))
+    return torch.ops.custom.npu_quant_block_sparse_attn, torch.ops.custom.npu_quant_block_sparse_attn_metadata
+
+
+@lru_cache(maxsize=KV_LAYOUT_CACHE_SIZE)
+def _block_counts(q_len, kv_len, block_size_q, block_size_k):
+    return math.ceil(q_len / block_size_q), math.ceil(kv_len / block_size_k)
+
+
+@lru_cache(maxsize=KV_LAYOUT_CACHE_SIZE)
+def _qbsa_layout(batch, q_len, kv_len, kv_blocks, device):
+    q_blocks, num_blocks = _block_counts(q_len, kv_len, QBSA_BLOCK_SIZE, QBSA_BLOCK_SIZE)
+    int32_kwargs = dict(dtype=torch.int32, device=device)
+    cu_seqlens_q = torch.arange(0, (batch + 1) * q_len, q_len, **int32_kwargs)
+    seqused_kv = torch.full((batch,), kv_len, **int32_kwargs)
+    block_table = torch.arange(batch * num_blocks, **int32_kwargs).view(batch, num_blocks)
+    offsets = torch.arange(kv_blocks, device=device)
+    return q_blocks, block_table, cu_seqlens_q, seqused_kv, offsets
+
+
+def quant_block_sparse_attention(q, k, v, sabi, scale, kv_blocks, *, return_lse=False):
+    """Run MXFP8 attention in groups of at most QBSA_MAX_KV_HEADS heads."""
+    attention_op, metadata_op = _load_qbsa_ops()
+    batch, heads, q_len, head_dim = q.shape
+    kv_len = k.shape[2]
+    q_blocks, block_table, cu_seqlens_q, seqused_kv, offsets = _qbsa_layout(
+        batch, q_len, kv_len, kv_blocks, k.device
+    )
+    num_blocks = block_table.shape[1]
+    # Only the layout is fixed. TopK and Ring SVG can select different blocks on each call.
+    indices = (sabi[:, :, :q_blocks, :, None] * kv_blocks + offsets).flatten(-2)
+    indices = torch.where((indices < 0) | (indices >= num_blocks), -1, indices)
+    indices = indices.sort(dim=-1, descending=True).values.to(torch.int32)  # valid ids first, -1 last
+    seq_lens = (indices >= 0).sum(dim=-1, dtype=torch.int32)
+    kv = [
+        F.pad(x, (0, 0, 0, num_blocks * QBSA_BLOCK_SIZE - kv_len))
+        .reshape(batch, heads, num_blocks, QBSA_BLOCK_SIZE, head_dim)
+        .permute(0, 2, 1, 3, 4)
+        .contiguous()
+        .reshape(batch * num_blocks, heads, QBSA_BLOCK_SIZE, head_dim)  # (physical block, N, 128, D)
+        for x in (k, v)
+    ]
+    query = q.transpose(1, 2).reshape(batch * q_len, heads, head_dim)
+    attention = torch.empty_like(q)
+    if return_lse:
+        lse = torch.empty((batch, heads, q_len), dtype=torch.float32, device=q.device)
+    common_kwargs = dict(
+        cu_seqlens_q=cu_seqlens_q, seqused_kv=seqused_kv,
+        quant_mode=QBSA_QUANT_MODE_MXFP8, mask_mode=QBSA_MASK_MODE_NONE,
+    )
+    for head_start in range(0, heads, QBSA_MAX_KV_HEADS):
+        group = slice(head_start, head_start + QBSA_MAX_KV_HEADS)
+        group_heads = min(QBSA_MAX_KV_HEADS, heads - head_start)
+        # Q/K share scales along the head dimension, V along the token dimension.
+        (query_fp8, q_descale), (key_fp8, k_descale), (value_fp8, v_descale) = (
+            torch_npu.npu_dynamic_mx_quant(x[:, group].contiguous(), dst_type=torch.float8_e4m3fn, axis=axis)
+            for x, axis in ((query, -1), (kv[0], -1), (kv[1], 2))
+        )
+        group_indices, group_seq_lens = (x[:, group].contiguous() for x in (indices, seq_lens))
+        metadata = metadata_op(group_seq_lens, group_heads, group_heads, head_dim, batch_size=batch, **common_kwargs)
+        group_out, group_lse = attention_op(
+            query_fp8, key_fp8, value_fp8, q_descale.view(torch.float8_e8m0fnu), k_descale.view(torch.float8_e8m0fnu),
+            v_descale.view(torch.float8_e8m0fnu), None, group_indices, group_seq_lens,
+            None, scale, QBSA_BLOCK_SIZE, QBSA_BLOCK_SIZE, block_table=block_table, metadata=metadata, **common_kwargs,
+            return_softmax_lse=return_lse,
+        )
+        attention[:, group] = group_out.view(batch, q_len, group_heads, head_dim).permute(0, 2, 1, 3)
+        if return_lse:
+            lse[:, group] = group_lse.view(batch, q_len, group_heads).transpose(1, 2)
+    return (attention, lse) if return_lse else attention
+
+
+def block_sparse_attention(q, k, v, sabi, scale, block_size_q, block_size_k, *, return_lse=False, block_mask=None):
+    """Run non-quantized attention, reusing the SVG block mask when available."""
+    batch, heads, kv_len, _ = k.shape
+    if block_mask is None:
+        q_blocks, k_blocks = _block_counts(q.shape[2], kv_len, block_size_q, block_size_k)
+        sabi = sabi[:, :, :q_blocks, :]
+        mask = torch.zeros((batch, heads, q_blocks, k_blocks + 1), dtype=torch.int8, device=sabi.device)
+        # -1 and ids past the end of the sequence land in the extra column, which is dropped.
+        mask.scatter_(-1, torch.where((sabi >= 0) & (sabi < k_blocks), sabi, k_blocks).to(torch.int64), 1)
+        block_mask = mask[..., :k_blocks].contiguous()
+    attention, lse = torch_npu.npu_block_sparse_attention(
+        q.contiguous(), k.contiguous(), v.contiguous(), block_mask, [block_size_q, block_size_k],
+        q_input_layout="BNSD", kv_input_layout="BNSD", num_key_value_heads=heads, scale_value=scale, inner_precise=0,
+        softmax_lse_flag=int(return_lse),
+    )
+    return (attention, lse) if return_lse else attention
+
 
 def sync_and_get_time(start_time=None, use_syn=True):
     if use_syn:
@@ -136,6 +258,8 @@ def sync_and_get_time(start_time=None, use_syn=True):
 
 
 class BaseSparsePredictor(ABC):
+    method_name = None
+
     def __init__(self, sparse_config: Dict[str, Any], sparse_params: Optional[Dict[str, Any]] = None):
         self.sparse_params = sparse_params or {}
         self.sparse_config = sparse_config
@@ -143,6 +267,20 @@ class BaseSparsePredictor(ABC):
         # ---------- Common parameters ----------
         self.block_size_q = int(sparse_config["block_size_Q"])
         self.block_size_k = int(sparse_config["block_size_K"])
+        if self.block_size_q <= 0 or self.block_size_k <= 0:
+            raise ValueError(
+                f"block_size_Q and block_size_K must be positive, got {self.block_size_q}, {self.block_size_k}"
+            )
+
+        self.attn_backend = sparse_config.get(self.method_name, {}).get("attn_backend", BLITZ_BACKEND)
+        # The operator only sees physical blocks after we expand the logical KV block ids.
+        if self.attn_backend == QBSA_BACKEND and (
+            self.block_size_q != QBSA_BLOCK_SIZE or self.block_size_k % QBSA_BLOCK_SIZE
+        ):
+            raise ValueError(
+                f"{QBSA_BACKEND} needs block_size_Q = {QBSA_BLOCK_SIZE} "
+                f"and block_size_K divisible by {QBSA_BLOCK_SIZE}."
+            )
 
         # ---------- Network structure parameters ----------
         self.double_stream_layers = self.sparse_params.get("double_stream_layers")
@@ -447,7 +585,7 @@ class BaseSparsePredictor(ABC):
             start = max(0, block_num_q - suffix_blocks)
             rows = block_num_q - start
             sabi[:, :, start:, :] = full_k.expand(q.shape[0], q.shape[1], rows, block_num_k)
-        return sabi.to(device=q.device, dtype=torch.uint16).contiguous()
+        return sabi
 
     def _run_ring_topk_sparse_part(
         self,
@@ -455,8 +593,6 @@ class BaseSparsePredictor(ABC):
         k,
         v,
         *,
-        batch_size,
-        num_heads,
         scale,
         dense_prefix_len,
         dense_suffix_len,
@@ -467,57 +603,32 @@ class BaseSparsePredictor(ABC):
             q_dense_prefix_len=dense_prefix_len,
             q_dense_suffix_len=dense_suffix_len,
         )
-        return self._call_blitz_sparse_attention(
-            q,
-            k,
-            v,
-            sabi=sabi,
-            actual_seq_lengths=[int(q.shape[2])] * batch_size,
-            actual_seq_lengths_kv=[int(k.shape[2])] * batch_size,
-            num_heads=num_heads,
-            scale=scale,
-            return_lse=True,
-        )
+        return self._sparse_attention(q, k, v, sabi=sabi, scale=scale, return_lse=True)
 
-    def _call_blitz_sparse_attention(
-        self,
-        q,
-        k,
-        v,
-        *,
-        sabi,
-        actual_seq_lengths,
-        actual_seq_lengths_kv,
-        num_heads,
-        scale,
-        return_lse: bool = False,
-    ):
-        kwargs = dict(
-            sabi=sabi,
-            actual_seq_lengths=actual_seq_lengths,
-            actual_seq_lengths_kv=actual_seq_lengths_kv,
-            num_heads=num_heads,
-            num_key_value_heads=num_heads,
-            input_layout="BNSD",
-            scale_value=scale,
-            atten_mask=None,
-            sparse_mode=0,
-            block_shape=[self.block_size_q, self.block_size_k],
-        )
-        if return_lse:
-            kwargs["softmax_lse_flag"] = True
-        out = torch_bsa.blitz_sparse_attention(q.contiguous(), k.contiguous(), v.contiguous(), **kwargs)
-        if isinstance(out, tuple):
-            if len(out) >= 2:
-                return out[0], out[1]
-            return out[0], None
-        return out, None
-
-    @staticmethod
-    def _take_attention_output(attn_out):
-        if isinstance(attn_out, tuple):
-            return attn_out[0]
-        return attn_out
+    def _sparse_attention(self, q, k, v, *, sabi, scale, return_lse=False, block_mask=None):
+        """Attend to unpadded BNSD inputs. Each SABI row lists KV block ids followed by -1 padding."""
+        if self.attn_backend == BLITZ_BACKEND:
+            batch, heads, q_len, _ = q.shape
+            out = torch_bsa.blitz_sparse_attention(
+                q.contiguous(), k.contiguous(), v.contiguous(),
+                sabi=sabi.to(device=q.device, dtype=torch.uint16).contiguous(),
+                actual_seq_lengths=[q_len] * batch, actual_seq_lengths_kv=[k.shape[2]] * batch,
+                num_heads=heads, num_key_value_heads=heads, input_layout="BNSD", scale_value=scale,
+                atten_mask=None, sparse_mode=0, block_shape=[self.block_size_q, self.block_size_k],
+                softmax_lse_flag=return_lse,
+            )
+            attn = out[0] if isinstance(out, tuple) else out
+            lse = out[1] if isinstance(out, tuple) and len(out) > 1 else None
+            return (attn, lse) if return_lse else attn
+        if self.attn_backend == QBSA_BACKEND:
+            return quant_block_sparse_attention(
+                q, k, v, sabi, scale, kv_blocks=self.block_size_k // QBSA_BLOCK_SIZE, return_lse=return_lse
+            )
+        if self.attn_backend == BSA_BACKEND:
+            return block_sparse_attention(
+                q, k, v, sabi, scale, self.block_size_q, self.block_size_k, return_lse=return_lse, block_mask=block_mask
+            )
+        raise ValueError(f"Unknown sparse attention backend: {self.attn_backend}")
 
     @staticmethod
     def _replace_prefix_with_dense_attention(
@@ -613,7 +724,7 @@ class BaseSparsePredictor(ABC):
         txt_q, txt_k, txt_v = block_args["txt_q"], block_args["txt_k"], block_args["txt_v"]
         pre_attn_layout, post_attn_layout = MEMORY_LAYOUT["BNSD"]
         q_full = torch.cat([q_img_local, txt_q], dim=1).contiguous()
-        b, _, n, d = q_full.shape
+        _, _, n, d = q_full.shape
         scale = softmax_scale if softmax_scale is not None else 1.0 / math.sqrt(d)
         q1 = pre_attn_layout(q_full).contiguous()
         k_local = pre_attn_layout(k_img_local).contiguous()
@@ -659,8 +770,6 @@ class BaseSparsePredictor(ABC):
             q1,
             k_local,
             v_local,
-            batch_size=b,
-            num_heads=n,
             scale=scale,
             dense_prefix_len=local_sink_len,
             dense_suffix_len=0,
@@ -681,8 +790,6 @@ class BaseSparsePredictor(ABC):
             q1,
             k_other,
             v_other,
-            batch_size=b,
-            num_heads=n,
             scale=scale,
             dense_prefix_len=local_sink_len,
             dense_suffix_len=int(txt_q.shape[1]),
@@ -988,9 +1095,11 @@ class BaseSparsePredictor(ABC):
 
 
 class TopKPredictor(BaseSparsePredictor):
+    method_name = "TopK"
+
     def __init__(self, sparse_config, sparse_params=None):
         super().__init__(sparse_config, sparse_params)
-        topk_config = sparse_config['TopK'] # [uncond, cond]
+        topk_config = sparse_config[self.method_name]
         logger.info(topk_config)
         self.predictor_name = topk_config['predictor_name']
 
@@ -1210,8 +1319,7 @@ class TopKPredictor(BaseSparsePredictor):
         n_k = k.shape[-2]
         txt_token_len_q = max(n_q - img_token_len_q, 0)
         txt_token_len_k = max(n_k - img_token_len_k, 0)
-        block_num_q = math.ceil(n_q / self.block_size_q)
-        block_num_k = math.ceil(n_k / self.block_size_k)
+        block_num_q, block_num_k = _block_counts(n_q, n_k, self.block_size_q, self.block_size_k)
 
         sink_txt_blocks_q, must_keep_indices_q, sink_txt_blocks_k, must_keep_indices_k = \
             self.get_must_keep_blocks_indices(
@@ -1351,9 +1459,11 @@ def block2sabi(block_mask):
 
 
 class SVGPredictor(BaseSparsePredictor):
+    method_name = "SVG"
+
     def __init__(self, sparse_config, sparse_params=None):
         super().__init__(sparse_config, sparse_params)
-        svg_config = sparse_config['SVG']
+        svg_config = sparse_config[self.method_name]
         logger.info(svg_config)
 
         self.sparse_time_step = svg_config['sparse_time_step']
@@ -1362,6 +1472,7 @@ class SVGPredictor(BaseSparsePredictor):
         self.sample_mse_max_row = svg_config['sample_mse_max_row']
         self.attention_masks = []
         self.sabi_tensor = None
+        self._svg_bsa_mask = None
         self._svg_mask_cache_key = None
 
     def sparsity_to_width(self, sparsity, num_frame, frame_size):
@@ -1443,10 +1554,11 @@ class SVGPredictor(BaseSparsePredictor):
             attention_mask[-context_length:, :] = 1
             attention_mask[:, -context_length:] = 1
 
-            context_blocks_q = math.ceil((context_length) / block_size_q)
-            context_blocks_k = math.ceil((context_length) / block_size_k)
-            block_mask[-context_blocks_q:, :] = False
-            block_mask[:, -context_blocks_k:] = False
+            # Include partial image/text blocks and any extra blocks needed by the text suffix.
+            img_len = num_frame * frame_size
+            block_mask = F.pad(block_mask, (0, num_block_k - block_mask.shape[1], 0, num_block_q - block_mask.shape[0]))
+            block_mask[img_len // block_size_q:, :] = False
+            block_mask[:, img_len // block_size_k:] = False
         else:
             pixel_attn_mask = (
                 pixel_attn_mask.reshape(frame_size, num_frame, frame_size, num_frame)
@@ -1468,6 +1580,7 @@ class SVGPredictor(BaseSparsePredictor):
         frame_width = self.sparsity_to_width(self.sparsity, num_frames, frame_size)
         context_length_cu = s - num_frames * frame_size
         cache_key = (
+            b, h, self.attn_backend,
             int(s),
             int(num_frames),
             int(frame_size),
@@ -1483,13 +1596,12 @@ class SVGPredictor(BaseSparsePredictor):
 
             self.attention_masks = [spatial_mask, temporal_mask]
             base_sabi_tensor = block2sabi(block_mask)
-            block_num_q, block_num_k = base_sabi_tensor.shape[0], base_sabi_tensor.shape[1]
-            self.sabi_tensor = base_sabi_tensor.unsqueeze(0).unsqueeze(0).expand(b, h, block_num_q, block_num_k)
+            self.sabi_tensor = base_sabi_tensor.expand(b, h, -1, -1)
+            # SVG marks excluded blocks, while BSA expects 1 for selected blocks.
+            self._svg_bsa_mask = None
+            if self.attn_backend == BSA_BACKEND:
+                self._svg_bsa_mask = (~block_mask).to(device=device, dtype=torch.int8).expand(b, h, -1, -1).contiguous()
             self._svg_mask_cache_key = cache_key
-        elif self.sabi_tensor is None or self.sabi_tensor.shape[0] != b or self.sabi_tensor.shape[1] != h:
-            base_sabi_tensor = self.sabi_tensor[0, 0]
-            block_num_q, block_num_k = base_sabi_tensor.shape[0], base_sabi_tensor.shape[1]
-            self.sabi_tensor = base_sabi_tensor.unsqueeze(0).unsqueeze(0).expand(b, h, block_num_q, block_num_k)
 
         mse_result = self.sample_mse(q, k, v, context_length_cu)
         pattern = (mse_result["spatial"] < mse_result["temporal"]).flatten()
@@ -1732,25 +1844,7 @@ class HunyuanVideoTopKAdapter(TopKPredictor):
             img_token_len_k=img_token_len_k if img_token_len_k is not None else self.img_token_len,
             sparsity_override=sparsity_override,
         )
-        sabi_tensor = sabi_tensor.to(device=q1.device, dtype=torch.uint16).contiguous()
-        actseqlen = [cu_seqlens_q[1]] * b
-        actseqlenkv = [cu_seqlens_kv[1]] * b
-        attn1, _ = torch_bsa.blitz_sparse_attention(
-            q1,
-            k1,
-            v1,
-            sabi=sabi_tensor,
-            actual_seq_lengths=[cu_seqlens_q[1]] * b,
-            actual_seq_lengths_kv=[cu_seqlens_kv[1]] * b,
-            num_heads=n,
-            num_key_value_heads=n,
-            input_layout="BNSD",
-            scale_value=scale,
-            atten_mask=None,
-            sparse_mode=0,
-            softmax_lse_flag=False,
-            block_shape=[self.block_size_q, self.block_size_k],
-        )
+        attn1 = self._sparse_attention(q1, k1, v1, sabi=sabi_tensor, scale=scale)
         attn1 = self.move_sink_frame_back(attn1, sink_frame_len_q_eff)
         attn1 = self._replace_prefix_with_dense_attention(
             attn1,
@@ -1777,6 +1871,7 @@ class HunyuanVideoTopKAdapter(TopKPredictor):
 class HunyuanVideoSVGAdapter(SVGPredictor):
     def __init__(self, sparse_config, sparse_params=None):
         super().__init__(sparse_config, sparse_params)
+        self._ring_svg_cache_key = None
         self.ring_svg_overlap = bool(sparse_config["SVG"].get("ring_sparse_overlap", False))
         self.ring_sample_mse_rows = int(sparse_config["SVG"].get("ring_sample_mse_rows", 64))
         self.update_sparse_params(sparse_params)
@@ -1835,6 +1930,12 @@ class HunyuanVideoSVGAdapter(SVGPredictor):
         frame_size = frame_patch_h * frame_patch_w
         width_splits = self._split_patched_width(frame_patch_w, world_size)
         rank = int(runtime_attn.ring_rank)
+        cache_key = (
+            device, rank, world_size, frame_num, frame_patch_h, frame_patch_w, img_q_len, img_kv_len,
+            q_len, kv_len, self.block_size_q, self.block_size_k, self.sparsity,
+        )
+        if self._ring_svg_cache_key == cache_key:
+            return self._ring_svg_metadata
         width_start, width_len = sum(width_splits[:rank]), width_splits[rank]
 
         local_ids = torch.arange(img_q_len, device=device, dtype=torch.long)
@@ -1893,7 +1994,7 @@ class HunyuanVideoSVGAdapter(SVGPredictor):
             block_ids = block_ids.view(1, block_num_k).expand_as(selected)
             sabi = torch.where(selected, block_ids, torch.full_like(block_ids, block_num_k))
             sabi = torch.sort(sabi, dim=-1).values
-            return torch.where(sabi < block_num_k, sabi, -1).to(dtype=torch.uint16).contiguous()
+            return torch.where(sabi < block_num_k, sabi, -1)
 
         metadata = {
             "frame_num": frame_num,
@@ -1904,6 +2005,8 @@ class HunyuanVideoSVGAdapter(SVGPredictor):
             "spatial_sabi": build_sabi_template(torch.stack(spatial_rows)),
             "temporal_sabi": build_sabi_template(torch.stack(temporal_rows)),
         }
+        self._ring_svg_metadata = metadata
+        self._ring_svg_cache_key = cache_key
         return metadata
 
     def _build_ring_svg_pattern(
@@ -2008,8 +2111,7 @@ class HunyuanVideoSVGAdapter(SVGPredictor):
         q_exec = pre_attn_layout(q_full).contiguous()
         k_exec = pre_attn_layout(k_full).contiguous()
         v_exec = pre_attn_layout(v_full).contiguous()
-        b, n, s_q, d = q_exec.shape
-        s_kv = int(k_exec.shape[2])
+        d = q_exec.shape[-1]
         scale = softmax_scale if softmax_scale is not None else 1.0 / math.sqrt(d)
         sabi_tensor = self._build_ring_svg_local_sabi(
             runtime_attn,
@@ -2019,16 +2121,7 @@ class HunyuanVideoSVGAdapter(SVGPredictor):
             img_q_len=int(q_img_local.shape[1]),
             img_kv_len=int(k_img_global.shape[1]),
         )
-        out_full, _ = self._call_blitz_sparse_attention(
-            q_exec,
-            k_exec,
-            v_exec,
-            sabi=sabi_tensor.to(device=q_exec.device, dtype=torch.uint16).contiguous(),
-            actual_seq_lengths=[s_q] * b,
-            actual_seq_lengths_kv=[s_kv] * b,
-            num_heads=n,
-            scale=scale,
-        )
+        out_full = self._sparse_attention(q_exec, k_exec, v_exec, sabi=sabi_tensor, scale=scale)
         return post_attn_layout(out_full).contiguous()
 
     def get_must_keep_blocks_indices(self, **kwargs):
@@ -2113,8 +2206,6 @@ class HunyuanVideoSVGAdapter(SVGPredictor):
         frame_size = self.img_token_len // self.frame_num
         q_meta = q_global
         pattern, sabi_tensor = self.get_final_sabi(q_meta, k_global, v_global, self.frame_num, frame_size)
-        img_blocks_q = math.ceil(self.img_token_len / self.block_size_q)
-        sabi_tensor = sabi_tensor[:, :, :img_blocks_q, :].contiguous()
         return {"pattern": pattern, "sabi": sabi_tensor}
 
     def attention(self, q,
@@ -2137,7 +2228,7 @@ class HunyuanVideoSVGAdapter(SVGPredictor):
             joint_q_local_bnsd: Optional[torch.Tensor] = None,
             ):
         frame_num = self.frame_num
-        frame_size = (q.shape[1] - self.context_length) // frame_num
+        frame_size = self.img_token_len // frame_num
 
         b, s, n, d = q.shape
         if (cu_seqlens_q is None) != (cu_seqlens_kv is None):
@@ -2162,8 +2253,6 @@ class HunyuanVideoSVGAdapter(SVGPredictor):
                 scale=scale,
             )[0]
         else:
-            actseqlen = [cu_seqlens_q[1]] * b
-            actseqlenkv = [cu_seqlens_kv[1]] * b
             q1, k1, v1 = q, k, v
             qkv1 = torch.cat([q1, k1, v1], dim=1).contiguous()
             qkv1 = self._apply_local_seq_remap_tensor(
@@ -2203,23 +2292,10 @@ class HunyuanVideoSVGAdapter(SVGPredictor):
                     k1[0, h] = self.rearrange_x(k_h, frame_num, frame_size).contiguous()
                     v1[0, h] = self.rearrange_x(v_h, frame_num, frame_size).contiguous()
 
-            sabi_tensor = sabi_tensor.contiguous()
-            sabi_tensor = sabi_tensor.to(q.device).to(torch.uint16)
-            attn1, _ = torch_bsa.blitz_sparse_attention(
-                q1, k1, v1,
-                sabi=sabi_tensor,
-                actual_seq_lengths=actseqlen,
-                actual_seq_lengths_kv=actseqlenkv,
-                num_heads=n,
-                num_key_value_heads=n,
-                input_layout="BNSD",
-                scale_value=scale,
-                atten_mask=None,
-                sparse_mode=0,
-                softmax_lse_flag=False,
-                block_shape=[self.block_size_q, self.block_size_k],
-            )
-            attn1 = self._take_attention_output(attn1)
+            block_mask = self._svg_bsa_mask if sabi_tensor is self.sabi_tensor else None
+            if block_mask is None:
+                sabi_tensor = sabi_tensor.contiguous().to(q.device)
+            attn1 = self._sparse_attention(q1, k1, v1, sabi=sabi_tensor, scale=scale, block_mask=block_mask)
             for h in range(n):
                 if pattern[h] == False:
                     attn1_h = attn1[0, h]

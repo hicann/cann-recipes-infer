@@ -66,14 +66,14 @@ cd cann-recipes-infer/models/hunyuan-video
 # 安装Python依赖，仅支持python 3.11
 pip install -r requirements.txt
 ```
-块稀疏算法基于[blitz_sparse_attention算子](https://gitcode.com/cann/ops-transformer/blob/master/experimental/attention/blitz_sparse_attention/README.md)实现，运行前需要依据参考文档编译算子。编译算子运行命令如下：
+Atlas A2/A3 使用默认的 `blitz_sparse_attention` 后端时，按以下步骤编译算子。Atlas A5 请跳过这一步，按[块稀疏 Attention](#块稀疏-attention)中的说明选择 BSA 或 QBSA。
 
 ```bash
 git clone https://gitcode.com/cann/ops-transformer.git
 cd ops-transformer
 
 # 安装依赖
-yum install patch  #centos/euleros使用yum 
+yum install patch  #centos/euleros使用yum
 # apt install patch   #ubuntu/debian使用apt
 
 pip install -r requirements.txt
@@ -253,10 +253,19 @@ dit_cache:
 
 在启动 YAML 顶层加 `sparse:` 段即可启用（单卡参考 `config/single_sparse.yaml`，多卡参考 `config/sp8_sparse.yaml`），`sparse.method` 可选 `no_sparse / TopK / SVG`；无 `sparse:` 段或 `method: no_sparse` 时稀疏分支关闭。`block_size_Q/K`、`model`、以及 `params.TopK / params.SVG` 各自的策略参数全部内联到同一份 yaml 中，不再依赖独立的 `sparse_config.yaml`。
 
+TopK 和 SVG 分别在 `sparse.params.TopK` 和 `sparse.params.SVG` 下设置 `attn_backend`。后端只影响选中块的注意力计算。未设置时默认使用 Blitz，程序不会根据硬件自动切换。
+
+| 硬件平台 | `attn_backend` | 适用场景及依赖 |
+| --- | --- | --- |
+| Atlas A2/A3 | [`blitz_sparse_attention`](https://gitcode.com/cann/ops-transformer/blob/master/experimental/attention/blitz_sparse_attention/docs/aclnnBlitzSparseAttention.md) | 默认后端，需按上文编译 Blitz。 |
+| Atlas A5（950PR/950DT） | [`block_sparse_attn`](https://gitcode.com/cann/ops-transformer/blob/master/attention/block_sparse_attention/docs/aclnnBlockSparseAttention.md) | 非量化推理（BF16/FP16），使用 `torch_npu.npu_block_sparse_attention`，无需额外编译扩展。 |
+| Atlas A5（950PR/950DT） | [`quant_block_sparse_attn`](https://gitcode.com/cann/ops-transformer/blob/master/experimental/attention/quant_block_sparse_attn/docs/QuantBlockSparseAttnMx.md) | MXFP8 量化推理，需安装 QBSA 算子包及 PyTorch 扩展。将 `QBSA_CUSTOM_OPS_PATH` 指向 `custom_ops_lib*.so` 文件或其所在目录。 |
+
+本模型的 `head_dim` 为 128。两种 A5 后端均可使用样例的 `block_size_Q: 128` 和 `block_size_K: 512`。QBSA 要求 Q 块长为 128，KV 块长为 128 的倍数。SVG 还要求两种块长都能整除 512。其他规格见表中算子文档。
+
 约束与注意事项：
 - **支持单卡、Ulysses 多卡和 Ring Attention 多卡**：`hyvideo/sparse/sparse_block.py` 已适配 Ulysses 序列并行的 all-to-all 通信，`sample_video.py` 在 `ulysses_degree > 1` 时会自动调用 `apply_head_reorder_for_load_balance` 做 head 级负载均衡。Ring + TopK 支持普通路径和 overlap 路径；Ring + SVG overlap 暂复用普通 Ring + SVG 路径。详见[优化文档](https://gitcode.com/cann/cann-recipes-infer/blob/master/docs/models/hunyuan-video/hunyuan_video_optimization.md)联合优化章节。
 - **与 Dit-Cache 互斥**：`sample_video.py` 启用 sparse 时会替换**所有** double/single block 的 forward，会覆盖 FBCache / TeaCache / TaylorSeer 设置的 block forward；同时启用时只有 sparse 生效，故 `single_sparse.yaml` / `sp8_sparse.yaml` 都固定 `dit_cache.method: NoCache`。
-- **算子依赖**：基于[blitz_sparse_attention 算子](https://gitcode.com/cann/ops-transformer/blob/master/experimental/attention/blitz_sparse_attention/README.md)实现，运行前需依据参考文档编译算子库。
 - **TopK 前置**：选择 `TopK` 时需先运行 `module/blockwise_sparse/offline_profiling/offline_profiling_hyvideo.py` 生成 sparsity 文件（路径由 yaml 中 `sparse.params.TopK.sparsity_files_path` 指定，规格须与 `video-size / video-length` 一致——单卡默认 `320*480*65`，多卡默认 `720*1280*129`），详见[优化文档](https://gitcode.com/cann/cann-recipes-infer/blob/master/docs/models/hunyuan-video/hunyuan_video_optimization.md) `TopK` 章节。
 
 ### 性能分析

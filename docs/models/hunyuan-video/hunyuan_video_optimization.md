@@ -15,8 +15,8 @@ HunyuanVideo基于DiT架构，在生成一个5s的720p视频（共129帧），�
 | NPU开箱，FA融合算子适配 | 融合算子 | 使用CANN内部的[FIA融合算子](https://www.hiascend.com/document/detail/zh/Pytorch/730/apiref/torchnpuCustomsapi/docs/context/torch_npu-npu_fused_infer_attention_score.md)替代transformer中attention计算，算子内部通过tiling策略减少运行时的动态内存，并且加速attention计算。 |
 | NPU RMS Norm融合算子适配 | 融合算子 | RMSNorm(Root Mean Square Layer Normalization, 均方根层归一化)是一种更高效的layernorm策略，使用CANN内部的[RMSNorm融合算子](https://www.hiascend.com/document/detail/zh/Pytorch/730/apiref/torchnpuCustomsapi/docs/context/%EF%BC%88beta%EF%BC%89torch_npu-npu_rms_norm.md)替代小算子实现，减少小算子运行时不必要的内部开销（例如搬运、算子头尾开销），实现加速效果。 |
 | NPU ROPE融合算子适配 | 融合算子 | Rotary Position Embedding (RoPE) 旋转位置编码，通过对输入特征进行二维平面旋转注入位置信息。使用CANN内部的[npu_rotary_mul融合算子](https://www.hiascend.com/document/detail/zh/Pytorch/730/apiref/torchnpuCustomsapi/docs/context/torch_npu-npu_rotary_mul.md)替代小算子实现，加速原理同上。|
-| Ulysses序列并行 | 提高算力 | 将超长序列高效地切分到多个NPU上并行处理，每张卡负责处理自己负责的序列长度。具体在Attention以外的部分，Ulysses序列并行方法切的是序列长度，在Attention计算时改为切head num，以保证attention完整被计算 | 
-| Ring Attention序列并行 | 提高算力 | 与Ulysses序列并行类似，但是在attention计算时，每张卡仍然负责处理自己负责的序列长度。为了保证attention完整被计算，需要在卡和卡之间循环传递KV块。 | 
+| Ulysses序列并行 | 提高算力 | 将超长序列高效地切分到多个NPU上并行处理，每张卡负责处理自己负责的序列长度。具体在Attention以外的部分，Ulysses序列并行方法切的是序列长度，在Attention计算时改为切head num，以保证attention完整被计算 |
+| Ring Attention序列并行 | 提高算力 | 与Ulysses序列并行类似，但是在attention计算时，每张卡仍然负责处理自己负责的序列长度。为了保证attention完整被计算，需要在卡和卡之间循环传递KV块。 |
 | FBCache | 减少计算量 | DiT生成的原理是将噪声通过多个DiT时间步还原为符合语义的图像或视频。FBCache方法通过缓存两次DiT时间步的残差，在合适的时候用残差代替DiT时间步的实际输出。通过实际上减少推理步数来减少计算量，提高推理性能。FBCache使用第一个DiT Block的输出判断能否复用残差。 |
 | TeaCache | 减少计算量 | 与FBCache类似，区别在与TeaCache使用第一个img modulate的输出判断能否复用残差。 |
 | Ulysses Anything Attention | 功能泛化 | 扩展Ulysses序列并行，支持任意头数配置，通过动态填充和对齐机制，突破标准Ulysses要求头数必须被并行度整除的限制。 |
@@ -277,13 +277,13 @@ MXFP8量化注意力通过将注意力计算中的Q、K、V张量量化为MXFP8�
 def npu_mxfp8_quant(x, dst_type=torch.float8_e4m3fn, output_layout="TND", axis=-1):
     """Perform MXFP8 dynamic quantization for NPU fused attention."""
     b, s, n, d = x.shape
-    
+
     if output_layout == "TND":
         x_tnd = x.contiguous().view(b * s, n, d)
         x_quant, x_scale = torch_npu.npu_dynamic_mx_quant(
             x_tnd, dst_type=dst_type, axis=axis
         )
-    
+
     return x_quant, x_scale
 ```
 
@@ -295,14 +295,14 @@ def npu_mxfp8_attn(q, k, v, dst_type=torch.float8_e4m3fn, softmax_scale=None):
     b, s, n, d = q.shape
     kv_s = k.shape[1]
     out_dtype = q.dtype
-    
+
     if softmax_scale is None:
         softmax_scale = 1.0 / math.sqrt(d)
-    
+
     q_quant, q_scale = npu_mxfp8_quant(q, dst_type=dst_type, output_layout="TND")
     k_quant, k_scale = npu_mxfp8_quant(k, dst_type=dst_type, output_layout="TND")
     v_quant, v_scale = npu_mxfp8_quant(v, dst_type=dst_type, output_layout="TND", axis=0)
-    
+
     attn_out = torch_npu.npu_fused_infer_attention_score_v2(
         q_quant, k_quant, v_quant,
         actual_seq_qlen=_actual_seq_lens(b, s, q.device),
@@ -326,7 +326,7 @@ def npu_mxfp8_attn(q, k, v, dst_type=torch.float8_e4m3fn, softmax_scale=None):
         dequant_scale_value_dtype=torch_npu.float8_e8m0fnu,
         out_dtype=out_dtype
     )[0]
-    
+
     return attn_out.contiguous().view(b, s, n, d)
 ```
 
@@ -492,7 +492,7 @@ else:
 ```python
 {
     "cache_forward": "NoCache", # 设置Cache方案，可选FBCache和TeaCache，否则不启用Cache。默认不启动Cache。
-    "comment": "choose from FBCache/TeaCache, otherwise use NoCache", 
+    "comment": "choose from FBCache/TeaCache, otherwise use NoCache",
     "FBCache":{
             "cache_name": "FBCache", # dit cache的名字
             "rel_l1_thresh": 0.05,  # FBCache阈值，阈值越大跳过越多，精度损失越大，需要平衡性能和精度
@@ -540,7 +540,7 @@ def _sync_scalar_for_sp(self, value: float) -> float:
 
 
 
-该优化方法基于[blitz_sparse_attention算子](https://gitcode.com/cann/ops-transformer/blob/master/experimental/attention/blitz_sparse_attention/README.md)实现，运行前需要依据参考文档编译算子（若更新CANN包需要重新编译）。若需要使用 Ring + TopK + overlap 的 LSE 合并路径，需要使用最新的 `ops-transformer` 主仓编译稀疏算子。编译算子运行命令如下：
+默认后端 [blitz_sparse_attention](https://gitcode.com/cann/ops-transformer/blob/master/experimental/attention/blitz_sparse_attention/README.md) 需要提前编译，更新 CANN 包后需要重新编译。使用该后端的 Ring + TopK + overlap 路径时，请使用最新的 `ops-transformer` 主仓编译以支持 LSE 合并。以下步骤仅适用于默认后端。
 
  ```bash
  git clone https://gitcode.com/cann/ops-transformer.git
@@ -611,6 +611,9 @@ sparse:
       sample_mse_max_row: 5000       # 采样长度
       context_length: 256            # context 长度
 ```
+
+在 `sparse.params.TopK` 或 `sparse.params.SVG` 下设置 `attn_backend`。Atlas A2/A3 默认使用 `blitz_sparse_attention`。Atlas A5（950PR/950DT）使用 `block_sparse_attn` 做非量化推理，或使用 `quant_block_sparse_attn` 做 MXFP8 量化推理。安装步骤和输入规格见[后端选择](../../../models/hunyuan-video/README.md#块稀疏-attention)。
+
 不同块稀疏 Attention算法的性能数据如下：
 | Method   | Sparsity | DiT Time (s) | E2E Time (s) | DiT Speedup | E2E Speedup |
 |----------|----------|-------------:|-------------:|------------:|------------:|
@@ -618,10 +621,23 @@ sparse:
 | TopK     | 76%      | **1839.48**  | **1963.52**  | **1.88×**   | **1.82×**   |
 | SVG      | 80%      | 2036.18      | 2167.55      | 1.70×       | 1.65×       |
 
+#### Atlas A5 单卡性能
+
+在 Ascend 950DT 单卡上使用 CANN 9.3.0 和 torch_npu 2.13.0，生成 1280 × 720、129 帧视频。各组均使用 BF16 模型，固定 seed 为 42，采样 30 步，开启 CPU offload，关闭 DiT 缓存。稀疏组全程启用稀疏注意力，Q 和 KV 块长分别为 128 和 512。TopK 每层每头的离线稀疏度设为 0.2，SVG 的 `sparsity` 设为 0.8。
+
+| 选块方法 | 注意力后端 | DiT 耗时（秒） | 生成耗时（秒） | DiT 加速比 | 生成加速比 |
+| --- | --- | ---: | ---: | ---: | ---: |
+| — | 稠密注意力 | 1588.47 | 1848.60 | 1.00× | 1.00× |
+| TopK | BSA（BF16） | 1028.39 | 1311.64 | 1.54× | 1.41× |
+| TopK | QBSA（MXFP8） | 794.91 | 1142.74 | 2.00× | 1.62× |
+| SVG | BSA（BF16） | 387.31 | 705.96 | 4.10× | 2.62× |
+| SVG | QBSA（MXFP8） | 360.06 | 728.89 | 4.41× | 2.54× |
+
+各组在同一台服务器上同时运行，每组使用一张卡，测量一次。加速比以同配置的稠密注意力为基准。生成耗时包含文本编码、DiT 和 VAE 解码，不含权重加载和视频文件编码。开启 CPU offload 时，VAE 解码耗时受主机负载影响。
 
 ### TopK/SVG + 序列并行联合优化
 
-在 HunyuanVideo 的长序列场景下，块稀疏 Attention 可以与 Ulysses 或 Ring Attention 叠加使用，同时获得“多卡并行”和“减少实际 attention 计算量”两方面收益。整体思路是：先保持原序列并行的 query/key/value 分布方式，再在每个 attention 前构造适配当前并行布局的稀疏 metadata，最后调用 `blitz_sparse_attention` 执行块稀疏计算。
+在 HunyuanVideo 的长序列场景下，块稀疏 Attention 可以与 Ulysses 或 Ring Attention 叠加使用，同时获得“多卡并行”和“减少实际 attention 计算量”两方面收益。整体思路是：先保持原序列并行的 query/key/value 分布方式，再在每个 attention 前构造适配当前并行布局的稀疏 metadata，最后调用所选后端执行块稀疏计算。
 
 Ulysses 路径在 attention 前后复用 all-to-all 通信。通信后每张卡拥有完整序列和部分 head，因此 TopK/SVG 可以在完整序列语义上构造 `sabi/pattern`；同时保留 UAA（Ulysses Anything Attention）能力，支持任意 head 数和更灵活的视频尺寸。针对 TopK，还根据不同 head 的稀疏度和计算量做 head 级负载均衡，减少多卡拖尾。
 
@@ -641,9 +657,9 @@ Ring 路径保留本卡 query 分片，并聚合全局 key/value。Ring + TopK �
 
 从上述数据可以看出：
 
-1. 相比稠密 attention，异构稀疏在单卡与多卡场景下都能显著降低 DiT 计算耗时，例如单卡从 `3587s` 降至 `2160s`，四卡从 `904s` 降至 `576s`，八卡从 `464s` 降至 `335s`。  
-2. 四卡场景下，负载均衡带来的收益较小，仅将异构稀疏耗时从 `576s` 进一步优化到 `564s`，绝对收益约 `12s`，说明此时 head 负载已经相对均衡。  
-3. 八卡场景下，负载均衡收益更明显，可将异构稀疏耗时从 `335s` 降低到 `321s`，绝对收益约 `14s`，相对降幅约 `4.2%`，说明并行度提升后，head 级别的计算不均衡更加突出。  
+1. 相比稠密 attention，异构稀疏在单卡与多卡场景下都能显著降低 DiT 计算耗时，例如单卡从 `3587s` 降至 `2160s`，四卡从 `904s` 降至 `576s`，八卡从 `464s` 降至 `335s`。
+2. 四卡场景下，负载均衡带来的收益较小，仅将异构稀疏耗时从 `576s` 进一步优化到 `564s`，绝对收益约 `12s`，说明此时 head 负载已经相对均衡。
+3. 八卡场景下，负载均衡收益更明显，可将异构稀疏耗时从 `335s` 降低到 `321s`，绝对收益约 `14s`，相对降幅约 `4.2%`，说明并行度提升后，head 级别的计算不均衡更加突出。
 4. Ulysses 与 TopK/SVG 结合后，既能利用多卡序列并行提升吞吐，也能通过块稀疏进一步减少 FA 实际计算量；以八卡为例，相较稠密计算可取得 `1.39x` 到 `1.45x` 的整体加速。
 
 #### Ring Attention + TopK/SVG 性能数据
