@@ -32,11 +32,11 @@ model_config:
     # KEY_VALUE empty-expert fix.
     enable_sparse_grouplist: True
     # Enable the DSpark Markov head AutoFuse optimization when needed.
-    enable_dspark_markov_head_autofuse: False
+    enable_dspark_markov_head_autofuse: True
 
 speculative_config:
   enable_drafter_fused_decode: True
-  num_speculative_tokens: 5
+  num_speculative_tokens: 7
   method: "dspark"
   markov_lmhead_tp_size: 8
   draft_model_path: ""
