@@ -190,6 +190,7 @@ scheduler_config:
 | `attn_prologue` / `attn_epilogue` | `native` / `ascendc` | `ascendc` | attention 投影 / o_proj 融合算子，要求本地 H64 与完整 o_proj；显式置 `native` 回退原 op 链。 |
 | 低时延融合 indexer（full index + reindex） | — | 跟随 `low_latency_tp` | 无独立开关，低时延 TP 路径（Ascend 950，`eager` / `npugraph_ex`）自动启用。 |
 
+使用 `attn_mode: mega_mla_continuous` 时，除安装 `requirements.txt` 中的 `cannbot-dsl` 外，还需安装配套的 [CANNBot-DSL Native 算子包](https://gitcode.com/cann/cannbot-dsl/blob/master/packaging/README.md)（DS41 组或全量包）。请确认该包提供 `ops.mega_mla_continuous`，并在更新后重新预热。源层继续使用 `mixed_quant_sparse_flash_mla_v2` 生成连续 KV 和有效长度。
 
 **DSpark 合图解码。** 8 卡多模态 TP、8EP 和 8EP/8CP 示例均设置 `speculative_config.enable_drafter_fused_decode: True`。该开关仅适用于 `deepseek_v4_1`、`method: dspark`、`num_speculative_tokens > 0`，不支持 P/D 分离或 Attention/FFN 分离（AFD）。支持 `eager` 和 `npugraph_ex`，其中 `npugraph_ex` 将主模型验证、拒绝采样和下一轮草稿生成编译为一张图。
 

@@ -74,13 +74,15 @@ Tp切分的范围覆盖Q-B, SFA, O-projection。其中O-A切分在Batch轴，O-B
 
 **Prolog异构分卡部署**
 
-在全局TP的基础上，Prolog利用模型结构中固有的Prolog、LI和Compressor多条独立数据通路进行异构分卡部署：一半NPU作为 MLA Worker，执行MLA Prolog、Compressor CSA、SFA 和O Projection计算；其余NPU作为Indexer Worker，执行Compressor LI、LI权重路径和索引计算。MLA Worker和Indexer Worker两两结对。Indexer Worker生成 `topk_indices` 后将其通过`send\recv`点对点通信传递给结队的MLA Worker，由MLA Worker执行SFA和后续输出路径；利用CANN的多流能力，MLA Worker并行执行自身的计算和与LI Worker之间的通信，使得通信开销可以被掩盖。
+在全局TP的基础上，`mega_mla_continuous` 路径在Decode阶段将8张卡两两配对。Full Index和ReIndex层中，奇数卡执行MLA Prolog，将Q和窗口KV发送给配对的偶数卡。偶数卡并行执行Indexer，得到Top-K索引后在本卡完成Gather FA和输出投影。
 
 <p align="center">
-  <img src="./figures/attention_deployment_strategy.png" width="70%" alt="attn_deploy">
+  <img src="./figures/attention_deployment_strategy.png" width="100%" alt="源层异构分卡与Reuse层Q Head TP切分">
 </p>
 
-上图上半部分展示全局GBS=1 TP：Prolog/SFA/O-proj按Q Head做Tp切分，MoE做Expert TP部署。下半部分展示 Prolog 异构分卡：MLA Worker与Indexer Worker分别执行对应链路，并通过Top-K索引传递完成协同。
+如上图所示，源层完成Attention AllReduce后，偶数卡通过独立通信流将连续KV和有效长度发送给配对的奇数卡，通信可与mHC和MoE计算重叠。后续Reuse层按Q Head做TP8切分，每卡计算8个头，同组内仅首个Reuse层等待通信完成。
+
+Prefill及回退到普通Attention时，Reuse层仍使用分页KV，各卡计算完整的64个头，再取本卡的8个头做输出投影。
 
 ### MoE 部署策略
 
@@ -112,20 +114,21 @@ GBS=1 场景下，每个专家接收的Token数较少，本实践使能了稀疏
 | `moe_tp_size` | `8` | MOE模块的Tp并行度 |
 
 
-仓库中的统一配置入口为 [`low_latency_tp 8 卡 YAML 配置`](../../../models/deepseek_v4_1/config/deepseek_v4_1_flash_rank_8_1bs_tp_multimodal.yaml)。
+仓库中的统一配置入口为 [`low_latency_tp 8 卡 YAML 配置`](../../../models/deepseek_v4_1/config/deepseek_v4_1_flash_rank_8_1bs_tp.yaml)。
 
 ## 算子优化
 
 
 ### Attention 融合算子
 
-Attention的融合边界由层类型和跨卡依赖决定。例如，索引源层需要先把索引交给MLA Rank，共享层则可直接复用已有索引。下图红色虚线框标出各段计算，中央箭头标出跨`rank`传递的KV和索引。
+Attention的融合边界由层类型和跨卡依赖决定。如下图所示，Full Index层更新压缩KV和Top-K索引，ReIndex层复用压缩KV并更新索引。Gather FA按索引收集连续KV，供后续Reuse层直接复用。
 
-![源层与共享层的分卡部署，以及Attention模块各融合算子的输入输出边界](./figures/megakernel_deployment.png)
+![源层Gather FA与Reuse层Mega MLA Continuous的融合边界](./figures/megakernel_deployment.png)
 
 | 算子 | 融合范围与输出 |
 | --- | --- |
 | MegaMLA | 包括MLA Prolog与SFA计算；适用在共享层，压缩KV和索引由对应源层提供，直接做为Mega算子的输入。 |
+| Mega MLA Continuous | 在Reuse层复用Gather FA输出的连续KV和有效长度，融合MLA Prolog、稀疏注意力和输出投影。 |
 | MegaCompress | 融合KV、Gate投影、压缩组Pooling和RMSNorm，更新历史状态，并将压缩表示经 RoPE、量化后写入压缩 KV Cache。 |
 | MegaFullIndex | L20层融合Indexer的Q、逐头权重和K投影、向量后处理及索引打分。更新Index K Cache，输出当前层的 Top-512 和后续层复用的候选块。 |
 | MegaReIndex | L24、L28、L32、L36复用L20的Index K和候选掩码，融合本层Query与权重的计算、候选打分、逐头归约和Top-K选择，刷新本层的注意力索引。 |

@@ -23,7 +23,7 @@
 
 """ PyTorch DeepSeek model."""
 import os
-from typing import Optional, Tuple, Dict, Iterable, Set
+from typing import NamedTuple, Optional, Tuple, Dict, Iterable, Set
 from enum import Enum, auto
 import torch
 import torch.nn.functional as F
@@ -77,7 +77,7 @@ from .modules.fused_runtime import prepare_decode_metadata, register_decode_back
 from .modules.compressor import write_compressed_kv
 from .modules.indexer import FusedIndexer
 from .modules.registry import OpKernel, auto_import_modules
-from .modules.mega_config import get_attn_mode, use_mega_mla
+from .modules.mega_config import use_mega_mla, use_mega_mla_continuous, use_tp8_reuse
 from .modeling_deepseek_vision import DeepseekV41VisionModel
 from .modules.op_impls.mhc import make_identity_pre_mix, hc_pre_mix
 from .modules.op_impls.mega_mhc import _mega_mhc_input
@@ -92,12 +92,22 @@ _ENGRAM_LATE_WAIT_OFFSET = 3
 HADAMARD_SIZE = 128
 MATMUL_MAX_AXIS_VALUE = 65535
 
-SEPARATE_MLA_KV = 0
-SEPARATE_MLA_INDICES = 1
-SEPARATE_MLA_DONE = 2
-SEPARATE_MLA_PROLOG = 3
-SEPARATE_MLA_PROLOG_KV = 4
-SEPARATE_MLA_PROLOG_READY = 5
+
+class _MlaMessage(NamedTuple):
+    tag_offset: int
+    ready_event: Optional[int] = None
+
+
+SEPARATE_MLA_KV = _MlaMessage(tag_offset=0, ready_event=0)
+SEPARATE_MLA_INDICES = _MlaMessage(tag_offset=1, ready_event=1)
+SEPARATE_MLA_PROLOG = _MlaMessage(tag_offset=3, ready_event=3)
+SEPARATE_MLA_PROLOG_KV = _MlaMessage(tag_offset=4, ready_event=4)
+# Both Gather FA outputs share the source layer's transfer event.
+SEPARATE_MLA_GATHER_KV = _MlaMessage(tag_offset=6)
+SEPARATE_MLA_GATHER_LENGTHS = _MlaMessage(tag_offset=7)
+SEPARATE_MLA_TAG_STRIDE = 8
+MLA_EVENT_DONE = 2
+MLA_EVENT_PROLOG_READY = 5
 
 
 def _super_kernel_scope_begin(name: Optional[str], enabled: bool) -> None:
@@ -244,22 +254,24 @@ class Attention(nn.Module):
         self.global_rank = kwargs["global_rank"]
         self.is_kv_source = layer_idx in config.kv_source_layers
         self.is_index_source = layer_idx in config.index_source_layers
+        self.is_index_source_kv_share = self.is_index_source and not self.is_kv_source
         self.use_mega_mla = use_mega_mla(infer_config)
+        self.tp8_reuse_enabled = use_tp8_reuse(infer_config)
         self.use_mega_mla_decode = (
-            self.use_mega_mla
+            (self.use_mega_mla or self.tp8_reuse_enabled)
             and self.compress_ratio > 0
             and not self.is_kv_source
             and not self.is_index_source
         )
         self.mega_mla_backend = None
+        self.gather_transfer_ready = None
         self.use_separate_mla = (
             self.low_latency_tp
             and self.compress_ratio > 0
             and not self.use_mega_mla_decode
         )
-        # V2 shared layers consume locally gathered KV; source ranks pair LI/FA
-        # with a dedicated prologue peer instead of transferring LI's critical path.
-        self.li_on_mla_card = self.use_separate_mla and get_attn_mode(infer_config) == "mega_mla_continuous"
+        # Source layers pair LI and Gather FA on even ranks with the prologue on odd ranks.
+        self.li_on_mla_card = self.use_separate_mla and use_mega_mla_continuous(infer_config)
         self.runs_decode_prologue = not self.li_on_mla_card or self.global_rank % 2 == 1
         self.local_q_heads = self.low_latency_tp and not self.use_separate_mla
         self.is_mla_rank = not self.use_separate_mla or self.global_rank % 2 == 0
@@ -375,8 +387,6 @@ class Attention(nn.Module):
 
         self.compressor = None
         self.indexer = None
-        index_source_kv_share_layers = list(set(config.index_source_layers) - set(config.kv_source_layers))
-        self.is_index_source_kv_share = layer_idx in index_source_kv_share_layers
         if self.is_kv_source and runs_indexer:
             self.compressor = Compressor(config, self.infer_config, layer_idx, self.compress_ratio,
                                          head_dim=self.head_dim, prefix=f"{prefix}.compressor",
@@ -387,7 +397,6 @@ class Attention(nn.Module):
                                    **kwargs)
         import custom_ops  # Registers the repository's KV quantization writer.
         self.sparse_attn_ops = torch.ops.cann_ops_transformer.ds41.mixed_quant_sparse_flash_mla
-        self.global_rank = kwargs.get("global_rank")
 
         self.attn_prologue_backend = None
         self.attn_epilogue_backend = None
@@ -621,19 +630,17 @@ class Attention(nn.Module):
         return self.select_local_attn_heads(self.sparse_attn_ops(**fa_kwargs)[0])
 
     def select_local_attn_heads(self, output):
-        if self.local_q_heads:
-            start = self.attn_tp_rank * self.num_heads_per_rank
-            return output[:, start:start + self.num_heads_per_rank].contiguous()
-        return output
+        if not self.low_latency_tp:
+            return output
+        start = self.attn_tp_rank * self.num_heads_per_rank
+        return output[:, start:start + self.num_heads_per_rank].contiguous()
 
     def sparse_attn_low_latency(self, q, win_kv, cmp_kv, cmp_sparse_indices, attn_metadata, is_prefill):
         if self.is_index_source and not self.li_on_mla_card:
-            wait_event(True, attn_metadata["attention_events"]["separate_mla"], SEPARATE_MLA_DONE)
+            wait_event(True, attn_metadata["attention_events"]["separate_mla"], MLA_EVENT_DONE)
         fa_kwargs = self.prepare_fa_kwargs(q, win_kv, cmp_kv, cmp_sparse_indices, attn_metadata, is_prefill)
         fa_kwargs["sinks"] = self.full_attn_sink if self.attn_tp_size > 1 else self.attn_sink.detach()
-        output = self.sparse_attn_ops(**fa_kwargs)[0]
-        start = self.attn_tp_rank * self.num_heads_per_rank
-        return output[:, start:start + self.num_heads_per_rank].contiguous()
+        return self.select_local_attn_heads(self.sparse_attn_ops(**fa_kwargs)[0])
 
     def attn_post(
         self,
@@ -732,48 +739,47 @@ class Attention(nn.Module):
             shard = loaded_weight.narrow(0, rank * self.num_heads_per_rank, self.num_heads_per_rank)
         default_weight_loader(param, shard)
 
-    def separate_mla_send_recv(self, tensor, is_prefill, payload):
+    def separate_mla_send_recv(self, tensor, is_prefill, payload: _MlaMessage):
         group = self.comm_manager.get_group("separate_mla_pair")
+        peer = self.separate_mla_peer_rank
+        if is_prefill:
+            sender = self.is_mla_rank if self.li_on_mla_card else not self.is_mla_rank
+            dist.broadcast(tensor, src=self.global_rank if sender else peer, group=group)
+            return
+
         if self.li_on_mla_card:
-            if is_prefill:
-                source = self.global_rank if self.is_mla_rank else self.separate_mla_peer_rank
-                dist.broadcast(tensor, src=source, group=group)
-                return
             is_prologue = payload in (SEPARATE_MLA_PROLOG, SEPARATE_MLA_PROLOG_KV)
             send = not self.is_mla_rank if is_prologue else self.is_mla_rank
-            tag = self.layer_idx * 5 + payload
-            if send:
-                dist.send(tensor, dst=self.separate_mla_peer_rank, group=group, tag=tag)
-            else:
-                dist.recv(tensor, src=self.separate_mla_peer_rank, group=group, tag=tag)
-        elif is_prefill:
-            source = self.separate_mla_peer_rank if self.is_mla_rank else self.global_rank
-            dist.broadcast(tensor, src=source, group=group)
-        elif self.is_mla_rank:
-            dist.recv(tensor, src=self.separate_mla_peer_rank, group=group, tag=self.layer_idx * 2 + payload)
+            stride = SEPARATE_MLA_TAG_STRIDE
         else:
-            dist.send(tensor, dst=self.separate_mla_peer_rank, group=group, tag=self.layer_idx * 2 + payload)
+            send = not self.is_mla_rank
+            stride = 2  # Only paged KV and indices cross ranks in this mode.
+        tag = self.layer_idx * stride + payload.tag_offset
+        if send:
+            dist.send(tensor, dst=peer, group=group, tag=tag)
+        else:
+            dist.recv(tensor, src=peer, group=group, tag=tag)
 
-    def separate_mla_send(self, tensor, attn_metadata, is_prefill, payload):
+    def separate_mla_send(self, tensor, attn_metadata, is_prefill, payload: _MlaMessage):
         separate_mla_events = attn_metadata["attention_events"]["separate_mla"]
-        record_event(True, separate_mla_events, payload)
+        record_event(True, separate_mla_events, payload.ready_event)
         record_stream(True, tensor, self.separate_mla_stream)
         with npu_stream_switch(True, self.separate_mla_stream):
-            wait_event(True, separate_mla_events, payload)
+            wait_event(True, separate_mla_events, payload.ready_event)
             self.separate_mla_send_recv(tensor, is_prefill, payload)
-            record_event(True, separate_mla_events, SEPARATE_MLA_DONE)
+            record_event(True, separate_mla_events, MLA_EVENT_DONE)
 
     def process_li_rank_inputs(self, x, attn_metadata, is_prefill, kv_cache):
-        """Receive source-layer KV and indices before their first FA consumer."""
+        """Receive new paged KV rows and, for paged attention, the source indices."""
         separate_mla_events = attn_metadata["attention_events"]["separate_mla"]
         indices = (torch.empty((x.shape[0], self.config.index_topk), dtype=torch.int32, device=x.device)
-                   if self.is_index_source else None)
+                   if self.is_index_source and not attn_metadata.get("use_mega_mla_continuous", False) else None)
         # The receiver reuses the KV event to mark its input/buffer readiness.
-        record_event(True, separate_mla_events, SEPARATE_MLA_KV)
+        record_event(True, separate_mla_events, SEPARATE_MLA_KV.ready_event)
         # Sequential None-scope pairs: the exclusion closes around the KV write so it stays fusable.
         _super_kernel_scope_begin(None, self.enable_sk_attn)
         with npu_stream_switch(True, self.separate_mla_stream):
-            wait_event(True, separate_mla_events, SEPARATE_MLA_KV)
+            wait_event(True, separate_mla_events, SEPARATE_MLA_KV.ready_event)
             if self.is_kv_source:
                 slots = attn_metadata['slot_mapping'][f'c{self.compress_ratio}a_cmp_kv']
                 kv = x.new_empty((slots.numel(), self.head_dim))
@@ -785,7 +791,7 @@ class Attention(nn.Module):
             # Index-source layers receive fresh indices; other layers use None and reuse cached indices.
             if indices is not None:
                 self.separate_mla_send_recv(indices, is_prefill, SEPARATE_MLA_INDICES)
-            record_event(True, separate_mla_events, SEPARATE_MLA_DONE)
+            record_event(True, separate_mla_events, MLA_EVENT_DONE)
         _super_kernel_scope_end(None, self.enable_sk_attn)
         if indices is not None:
             record_stream(True, indices, self.separate_mla_stream)
@@ -811,7 +817,7 @@ class Attention(nn.Module):
         if self.use_mega_mla:
             kv_cache.shared_idx = indices
         self.separate_mla_send(indices, attn_metadata, is_prefill, SEPARATE_MLA_INDICES)
-        wait_event(True, attn_metadata["attention_events"]["separate_mla"], SEPARATE_MLA_DONE)
+        wait_event(True, attn_metadata["attention_events"]["separate_mla"], MLA_EVENT_DONE)
 
     def decode_indexer(self, x, attn_metadata, kv_cache):
         """Overlap Q/W preparation with compressed KV and Indexer K updates."""
@@ -866,12 +872,21 @@ class Attention(nn.Module):
         _super_kernel_scope_end(None, self.enable_sk_attn)
         return self.indexer.select_indices(q, q_scale, weights, attn_metadata, kv_cache)
 
+    def needs_peer_paged_inputs(self, metadata):
+        if not self.tp8_reuse_enabled:
+            return False
+        if not metadata.get("use_mega_mla_continuous", False):
+            return True
+        # Fused DSpark always pads target decode to [batch, next_n + 1].
+        # Otherwise keep the peer's KV history for a possible odd-row fallback.
+        return self.is_kv_source and not self.infer_config.speculative_config.enable_drafter_fused_decode
+
     def compress_and_send_kv(self, x, attn_metadata, is_prefill, kv_cache, latent_ready_events=None):
         kv, latent = self.compressor.compressor_prolog(
             x, attn_metadata, kv_cache, latent_ready_events=latent_ready_events,
         )
         if kv.numel():
-            if not self.li_on_mla_card:
+            if not self.li_on_mla_card or self.needs_peer_paged_inputs(attn_metadata):
                 self.separate_mla_send(kv.contiguous(), attn_metadata, is_prefill, SEPARATE_MLA_KV)
             if self.use_mega_mla or self.li_on_mla_card:
                 slots = attn_metadata['slot_mapping'][f'c{self.compress_ratio}a_cmp_kv']
@@ -901,18 +916,18 @@ class Attention(nn.Module):
         rows = window.new_empty((x.shape[0], window.shape[-1]))
         slots = metadata["cache_slot_mapping"]["win_kv"]
         events = metadata["attention_events"]["separate_mla"]
-        record_event(True, events, SEPARATE_MLA_PROLOG)
+        record_event(True, events, SEPARATE_MLA_PROLOG.ready_event)
         with npu_stream_switch(True, self.separate_mla_stream):
-            wait_event(True, events, SEPARATE_MLA_PROLOG)
+            wait_event(True, events, SEPARATE_MLA_PROLOG.ready_event)
             self.separate_mla_send_recv(rows, False, SEPARATE_MLA_PROLOG_KV)
             scatter_cache_rows(window, slots, rows)
             self.separate_mla_send_recv(q, False, SEPARATE_MLA_PROLOG)
-            record_event(True, events, SEPARATE_MLA_PROLOG_READY)
+            record_event(True, events, MLA_EVENT_PROLOG_READY)
         for tensor in (q, rows, slots):
             record_stream(True, tensor, self.separate_mla_stream)
         return q
 
-    def prepare_colocated_source(self, x, metadata, is_prefill, cache):
+    def prepare_li_on_mla_card(self, x, metadata, is_prefill, cache):
         if is_prefill:
             window, qr, q = self.compute_win_cache(x, cache, metadata)
         else:
@@ -925,33 +940,34 @@ class Attention(nn.Module):
             else:
                 indices = self.decode_indexer(x, metadata, cache)
             cache.shared_idx = indices.contiguous()
-        elif self.is_kv_source:
-            self.compress_and_send_kv(x, metadata, is_prefill, cache)
+            if self.tp8_reuse_enabled and not metadata.get("use_mega_mla_continuous", False):
+                self.separate_mla_send(cache.shared_idx, metadata, is_prefill, SEPARATE_MLA_INDICES)
         if not is_prefill:
-            wait_event(True, metadata["attention_events"]["separate_mla"], SEPARATE_MLA_PROLOG_READY)
+            wait_event(True, metadata["attention_events"]["separate_mla"], MLA_EVENT_PROLOG_READY)
         return window, q
 
-    def forward_colocated_li_mla(self, x, metadata, is_prefill, cache):
-        source = self.is_kv_source or self.is_index_source
-        # V2 owns shared-layer prologues on the MLA ranks. Unsupported shapes
-        # fall back to the same paired topology as prefill and ordinary decode.
-        paired_prologue = not is_prefill and (source or not metadata.get("use_mega_mla_continuous", False))
+    def forward_li_on_mla_card(self, x, metadata, is_prefill, cache):
+        paired_prologue = not is_prefill and (
+            self.is_index_source or not metadata.get("use_mega_mla_continuous", False)
+        )
         if self.is_mla_rank:
-            window, q = self.prepare_colocated_source(x, metadata, is_prefill, cache)
+            window, q = self.prepare_li_on_mla_card(x, metadata, is_prefill, cache)
             out = self.sparse_attn_low_latency(q, window, cache.cmp_cache, cache.shared_idx, metadata, is_prefill)
             output = self.attn_post(out, metadata)
         else:
             if paired_prologue:
                 self.send_decode_prologue(x, metadata, cache)
+            if self.needs_peer_paged_inputs(metadata):
+                cache.shared_idx = self.process_li_rank_inputs(x, metadata, is_prefill, cache)
             output = torch.zeros_like(x)
         dist.all_reduce(output, group=self.comm_manager.get_group("oproj_tp_group"))
-        if paired_prologue and not self.is_mla_rank:
-            wait_event(True, metadata["attention_events"]["separate_mla"], SEPARATE_MLA_DONE)
+        if self.tp8_reuse_enabled or (paired_prologue and not self.is_mla_rank):
+            wait_event(True, metadata["attention_events"]["separate_mla"], MLA_EVENT_DONE)
         return output
 
     def forward_separate_mla(self, x, attn_metadata, is_prefill, kv_cache):
         if self.li_on_mla_card:
-            return self.forward_colocated_li_mla(x, attn_metadata, is_prefill, kv_cache)
+            return self.forward_li_on_mla_card(x, attn_metadata, is_prefill, kv_cache)
         if self.is_mla_rank:
             win_kv, q = self.attention_prolog_mla_rank(x, attn_metadata, is_prefill, kv_cache)
             o = self.sparse_attn_low_latency(
@@ -967,22 +983,44 @@ class Attention(nn.Module):
 
     def forward_with_mega_decode(self, x, attn_metadata=None, is_prefill=True, kv_cache=None, **kwargs):
         if attn_metadata is None or not attn_metadata.get("use_mega_mla_continuous", False):
+            # TP8 Reuse runs full-head paged attention on each rank, then selects local heads for projection.
             return Attention.forward(self, x, attn_metadata, is_prefill, kv_cache, **kwargs)
-        return self.forward_mega_decode(x, attn_metadata, kv_cache)
+        if self.is_mla_rank:
+            output = self.forward_mega_decode(x, attn_metadata, kv_cache)
+        else:
+            output = self.forward_li_on_mla_card(x, attn_metadata, False, kv_cache)
+        if self.gather_transfer_ready is not None:
+            self.start_gathered_kv_transfer(attn_metadata, x.shape[0], kv_cache.cmp_cache)
+        return output
+
+    def start_gathered_kv_transfer(self, metadata, tokens, compressed):
+        """Overlap the paired KV transfer with the source layer's mHC and MoE."""
+        step = metadata["mega_mla_continuous_inputs"]
+        if not self.is_mla_rank:
+            from .modules.mega_mla_continuous import allocate_gathered_kv
+            step["compressed"] = allocate_gathered_kv(compressed, tokens, self.config.index_topk)
+        gathered, lengths = step["compressed"]
+        done = metadata["attention_events"]["separate_mla"][MLA_EVENT_DONE]
+        # Keep both transfers on the pair stream. Dynamo cannot trace isend/irecv by default.
+        self.gather_transfer_ready.record()
+        record_stream(True, gathered, self.separate_mla_stream)
+        record_stream(True, lengths, self.separate_mla_stream)
+        with npu_stream_switch(True, self.separate_mla_stream):
+            self.gather_transfer_ready.wait()
+            self.separate_mla_send_recv(gathered, False, SEPARATE_MLA_GATHER_KV)
+            self.separate_mla_send_recv(lengths, False, SEPARATE_MLA_GATHER_LENGTHS)
+            done.record()
+        step["gather_done"] = done
 
     def forward_mega_decode(self, x, attn_metadata, kv_cache):
         backend = self.mega_mla_continuous_backend
         if self.low_latency_tp:
             if backend.is_producer:
-                if self.li_on_mla_card:
-                    window, q = self.prepare_colocated_source(x, attn_metadata, False, kv_cache)
-                else:
-                    window, q = self.attention_prolog_mla_rank(x, attn_metadata, False, kv_cache)
-                if self.is_index_source and not self.li_on_mla_card:
-                    wait_event(True, attn_metadata["attention_events"]["separate_mla"], SEPARATE_MLA_DONE)
+                window, q = self.prepare_li_on_mla_card(x, attn_metadata, False, kv_cache)
                 out = backend.produce(q, attn_metadata, window, kv_cache.cmp_cache, kv_cache.shared_idx)
-                start = self.attn_tp_rank * self.num_heads_per_rank
-                output = self.attn_post(out[:, start:start + self.num_heads_per_rank].contiguous(), attn_metadata)
+                output = self.attn_post(self.select_local_attn_heads(out), attn_metadata)
+                if self.needs_peer_paged_inputs(attn_metadata):
+                    wait_event(True, attn_metadata["attention_events"]["separate_mla"], MLA_EVENT_DONE)
             else:
                 output = backend.run(x, attn_metadata, kv_cache.win_kv)
             dist.all_reduce(output, group=self.comm_manager.get_group("oproj_tp_group"))
@@ -2253,7 +2291,7 @@ class DeepseekV41ForCausalLM(DeepseekV41PreTrainedModel):
         self.init_parallel_comm_group()
         if self.low_latency_tp:
             kwargs["separate_mla_stream"] = create_stream("separate_mla")
-            compressor_rank = 0 if get_attn_mode(self.infer_config) == "mega_mla_continuous" else 1
+            compressor_rank = 0 if use_mega_mla_continuous(self.infer_config) else 1
             if self.global_rank % 2 == compressor_rank:
                 kwargs["separate_mla_compressor_stream"] = create_stream("separate_mla_compressor")
         self.megamoe_context = None
@@ -2707,7 +2745,7 @@ class DeepseekV41ForCausalLM(DeepseekV41PreTrainedModel):
                     if release_layer is not None:
                         release_layer(module)
 
-        if get_attn_mode(self.infer_config) == "mega_mla_continuous" and not self.is_dspark:
+        if use_mega_mla_continuous(self.infer_config) and not self.is_dspark:
             from .modules.mega_mla_continuous import initialize_mega_mla_continuous
             initialize_mega_mla_continuous(self)
         if not self.is_dspark:

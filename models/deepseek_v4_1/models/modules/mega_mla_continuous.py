@@ -2,9 +2,12 @@
 # Licensed under the Apache License, Version 2.0.
 """Decode attention with local output projection."""
 
-from typing import List, Optional, Tuple
+import importlib
+from typing import Optional, Tuple
 
 import torch
+
+from .mega_config import use_tp8_reuse
 
 
 # Mega MLA Continuous fixes the normalization epsilon internally.
@@ -103,57 +106,19 @@ def _source_attention(
     return out, gathered.view(q.shape[0], cmp_idx.shape[-1], *compressed.shape[-2:]), lengths
 
 
+def allocate_gathered_kv(compressed, tokens, topk, *, zero=False):
+    allocate = compressed.new_zeros if zero else compressed.new_empty
+    return (
+        allocate((tokens, topk, *compressed.shape[-2:]), dtype=torch.uint8),
+        allocate((tokens,), dtype=torch.int32),
+    )
+
+
 @_source_attention.register_fake
 def _source_attention_fake(q, window, compressed, win_idx, cmp_idx, win_table, cmp_table,
                            cu_q, used_q, used_win, win_lengths, cmp_lengths,
                            sink, tiling, scale):
-    return (torch.empty_like(q),
-            cmp_idx.new_empty((q.shape[0], cmp_idx.shape[-1], *compressed.shape[-2:]), dtype=torch.uint8),
-            cmp_idx.new_empty((q.shape[0],), dtype=torch.int32))
-
-
-@torch.library.custom_op("dsv41::mega_mla_continuous", mutates_args=("win_cache",))
-def _mega_mla_continuous(
-    x: torch.Tensor, gfq: torch.Tensor, gfk: torch.Tensor,
-    weights: List[torch.Tensor], scales: List[torch.Tensor],
-    win_cache: torch.Tensor, cmp: torch.Tensor, lengths: torch.Tensor,
-    ranges: torch.Tensor, sink: torch.Tensor,
-    cos: torch.Tensor, sin: torch.Tensor, slots: torch.Tensor,
-    win_table: torch.Tensor, cu_q: torch.Tensor, used_q: torch.Tensor, used_win: torch.Tensor,
-    woa: torch.Tensor, sa: torch.Tensor, wob: torch.Tensor, sb: torch.Tensor,
-    grid: int, dynamic_t: bool = True,
-) -> torch.Tensor:
-    from ops.mega_mla_continuous import mega_mla_continuous
-
-    query_rows = x.shape[0]
-    dynamic_t = (dynamic_t and query_rows <= DYNAMIC_PROFILE_MAX_QUERY_ROWS
-                 and grid >= DYNAMIC_PROFILE_MIN_CUBE_CORES)
-    query_down_weight, kv_weight, query_up_weight = weights
-    query_down_scale, kv_scale, query_up_scale = scales
-    return mega_mla_continuous(
-        hidden_states=x, hidden_states_scale=None,
-        query_norm_weight=gfq, kv_norm_weight=gfk,
-        query_down_proj_weight=query_down_weight, kv_proj_weight=kv_weight,
-        query_up_proj_weight=query_up_weight,
-        query_down_proj_scale=query_down_scale.view(torch.float8_e8m0fnu),
-        kv_proj_scale=kv_scale.view(torch.float8_e8m0fnu),
-        query_up_proj_scale=query_up_scale.view(torch.float8_e8m0fnu),
-        win_kv=win_cache.view(torch.uint8), window_cache_slots=slots,
-        win_kv_ranges=ranges, cmp_kv=cmp, seqused_gather_cmp_kv=lengths,
-        attn_sink=sink, rope_cos=cos, rope_sin=sin,
-        woa=woa, descale_woa=sa.view(torch.float8_e8m0fnu),
-        wob=wob, descale_wob=sb.view(torch.float8_e8m0fnu),
-        block_table=win_table, cu_seqlens_qo=cu_q, seqused_q=used_q, cache_seqlens=used_win, grid=grid,
-        dynamic_t=dynamic_t,
-    )
-
-
-@_mega_mla_continuous.register_fake
-def _mega_mla_continuous_fake(
-    x, gfq, gfk, weights, scales, win_cache, cmp, lengths, ranges,
-    sink, cos, sin, slots, win_table, cu_q, used_q, used_win, woa, sa, wob, sb, grid, dynamic_t=True,
-):
-    return x.new_empty(x.shape, dtype=torch.bfloat16)
+    return torch.empty_like(q), *allocate_gathered_kv(compressed, q.shape[0], cmp_idx.shape[-1])
 
 
 def prepare_source_inputs(metadata, source_query_shapes, slots, stream=None, main_stream=None):
@@ -223,13 +188,13 @@ class MegaMlaContinuousBackend:
 
     def __init__(self, attention, is_producer):
         self.is_producer = is_producer
+        self.topk = attention.config.index_topk
         if self.is_producer:
             self.query_shape = (attention.q_num_heads, attention.head_dim)
             self.ratio = attention.compress_ratio
-            self.topk = attention.config.index_topk
             self.scale = attention.softmax_scale
-            # Register the FA and metadata operators before graph capture.
-            import cann_ops_transformer_experimental.ops.attention.mixed_quant_sparse_flash_mla_v2
+            # Register both source operators before graph capture.
+            importlib.import_module("cann_ops_transformer_experimental.ops.attention.mixed_quant_sparse_flash_mla_v2")
 
             sink = attention.full_attn_sink if attention.full_attn_sink is not None else attention.attn_sink
             self.sink = sink.detach().float().reshape(1, -1).contiguous()
@@ -244,9 +209,10 @@ class MegaMlaContinuousBackend:
             raise ValueError("Mega MLA Continuous requires MXFP8 weights, "
                              f"rms_norm_eps={MEGA_MLA_CONTINUOUS_RMS_NORM_EPS}")
 
-        self.dynamic_t = not attention.infer_config.model_config.enable_static_kernel
         from cannbotdsl import get_platform_info
         self.grid = int(get_platform_info().cube_core_num)
+        self.dynamic_t = (not attention.infer_config.model_config.enable_static_kernel
+                          and self.grid >= DYNAMIC_PROFILE_MIN_CUBE_CORES)
         self.rope_key = "win" if attention.attention_type == "win" else "comp"
         self.rope_head_dim = attention.rope_head_dim
         self.gfq = attention.q_norm.weight.detach().float().unsqueeze(0).contiguous()
@@ -256,7 +222,8 @@ class MegaMlaContinuousBackend:
             sink = sink.reshape(-1)[attention.attn_tp_rank * heads:(attention.attn_tp_rank + 1) * heads]
         self.sink = sink.detach().float().reshape(1, -1).contiguous()
 
-        import ops.mega_mla_continuous  # Resolve the complete kernel before capture.
+        # Register the DSL graph operator before warmup and graph capture.
+        importlib.import_module("ops.mega_mla_continuous")
 
         self.weights = []
         self.scales = []
@@ -315,6 +282,10 @@ class MegaMlaContinuousBackend:
 
     def run(self, x, metadata, window):
         step = metadata["mega_mla_continuous_inputs"]
+        # The prologue peer skips source FA and has not waited for the metadata stream yet.
+        ready = step.pop("ready_event", None)
+        if ready is not None:
+            ready.wait()
         cu_q, used_q, ranges = step["sequence"]
         if "win_table" not in step:
             step["win_table"] = metadata["block_table"]["win_kv"].int().contiguous()
@@ -327,11 +298,27 @@ class MegaMlaContinuousBackend:
                 value.reshape(-1, self.rope_head_dim)[:, ::2].float().contiguous()
                 for value in metadata["cos_sin"][self.rope_key])
         cos, sin = step[self.rope_key]
-        return torch.ops.dsv41.mega_mla_continuous(
-            x.contiguous(), self.gfq, self.gfk, self.weights, self.scales,
-            window, gathered, lengths, ranges, self.sink, cos, sin,
-            step["win_slots"], step["win_table"], cu_q, used_q, step["used_win"],
-            *self.output_weights, self.grid, self.dynamic_t)
+        # Only the first Reuse after an export joins the transfer, on both ranks.
+        gather_done = step.pop("gather_done", None)
+        if gather_done is not None:
+            gather_done.wait()
+        query_down_weight, kv_weight, query_up_weight = self.weights
+        query_down_scale, kv_scale, query_up_scale = self.scales
+        woa, sa, wob, sb = self.output_weights
+        return torch.ops.cannbotdsl.mega_mla_continuous(
+            hidden_states=x.contiguous(), hidden_states_scale=None,
+            query_norm_weight=self.gfq, kv_norm_weight=self.gfk,
+            query_down_proj_weight=query_down_weight, query_down_proj_scale=query_down_scale,
+            query_up_proj_weight=query_up_weight, query_up_proj_scale=query_up_scale,
+            kv_proj_weight=kv_weight, kv_proj_scale=kv_scale,
+            win_kv=window.view(torch.uint8), window_cache_slots=step["win_slots"],
+            win_kv_ranges=ranges, cmp_kv=gathered, seqused_gather_cmp_kv=lengths,
+            attn_sink=self.sink, rope_cos=cos, rope_sin=sin,
+            woa=woa, descale_woa=sa, wob=wob, descale_wob=sb,
+            block_table=step["win_table"], cu_seqlens_qo=cu_q, seqused_q=used_q,
+            cache_seqlens=step["used_win"], grid=self.grid,
+            dynamic_t=self.dynamic_t and x.shape[0] <= DYNAMIC_PROFILE_MAX_QUERY_ROWS,
+        )
 
     def warmup(self, x, metadata, window, compressed):
         if self.is_producer:
@@ -340,6 +327,10 @@ class MegaMlaContinuousBackend:
             self.produce(q, metadata, window, compressed, indices)
             torch.npu.synchronize()
             return
+        # Standalone kernel warmup skips the source layer on the prologue peer.
+        step = metadata["mega_mla_continuous_inputs"]
+        if "compressed" not in step:
+            step["compressed"] = allocate_gathered_kv(compressed, x.shape[0], self.topk, zero=True)
         self.run(x, metadata, window)
         torch.npu.synchronize()
 
@@ -370,33 +361,27 @@ def initialize_mega_mla_continuous(owner):
             f"block_size={MEGA_MLA_CONTINUOUS_WINDOW_PAGE_SIZE}"
         )
     active_layers = []
-    kv_source = topk_source = None
-    exported_group = None
     source_query_shapes = {}
-    for layer in owner.model.layers:
-        attn = layer.attn
-        if attn.is_kv_source:
-            kv_source = attn.layer_idx
-        if attn.is_index_source:
-            topk_source = attn.layer_idx
-        if attn.compress_ratio <= 0 or not attn.is_mla_rank:
-            continue
-        # A KV source or a new index source exports rows for the active KV/TopK pair.
-        # Later layers reuse that export until either source changes.
-        gather_group = (kv_source, topk_source)
-        is_producer = attn.is_kv_source or attn.is_index_source_kv_share
-        if is_producer:
-            exported_group = gather_group
-        elif gather_group != exported_group:
-            raise ValueError(f"Mega MLA Continuous layer {attn.layer_idx} requires an earlier Gather FA source "
-                             f"for KV/TopK group {gather_group}")
-        attn.mega_mla_continuous_backend = MegaMlaContinuousBackend(attn, is_producer)
-        if is_producer:
-            source_query_shapes[str(attn.compress_ratio)] = attn.mega_mla_continuous_backend.query_shape
-        active_layers.append(attn.layer_idx)
-        attn.forward = attn.forward_with_mega_decode
-    # Prologue peers also need the same per-step V2/fallback decision, even
-    # though only MLA ranks own Gather FA and Reuse kernels.
+    tp8_reuse = use_tp8_reuse(owner.infer_config)
+    layers = [layer.attn for layer in owner.model.layers if layer.attn.compress_ratio > 0]
+    # Every KV group must start with a Full Index. ReIndex refreshes TopK within that group.
+    if layers and not layers[0].is_kv_source:
+        raise ValueError(f"Mega MLA Continuous layer {layers[0].layer_idx} has no preceding compressed KV source")
+    for i, attn in enumerate(layers):
+        if attn.is_kv_source and not attn.is_index_source:
+            raise ValueError(f"Mega MLA Continuous KV source layer {attn.layer_idx} must also produce TopK indices")
+        is_producer = attn.is_index_source
+        next_layer_is_reuse = i + 1 < len(layers) and layers[i + 1].use_mega_mla_decode
+        if tp8_reuse and is_producer and next_layer_is_reuse:
+            attn.gather_transfer_ready = torch.npu.Event()
+        if attn.is_mla_rank:
+            attn.mega_mla_continuous_backend = MegaMlaContinuousBackend(attn, is_producer)
+            if is_producer:
+                source_query_shapes[str(attn.compress_ratio)] = attn.mega_mla_continuous_backend.query_shape
+            active_layers.append(attn.layer_idx)
+        if attn.is_mla_rank or attn.gather_transfer_ready is not None:
+            attn.forward = attn.forward_with_mega_decode
+    # Both peers must select continuous or paged attention for the same decode step.
     if not active_layers and not owner.low_latency_tp:
         return
     owner.mega_mla_continuous_layers = tuple(active_layers)
@@ -405,4 +390,6 @@ def initialize_mega_mla_continuous(owner):
     )
     owner.model.mega_mla_continuous_source_query_shapes = dict(sorted(source_query_shapes.items()))
     owner.preprocess_model_inputs = owner.preprocess_mega_decode_inputs
-    owner.graph_cache_namespace = "dsv41_mega_mla_continuous" + ("_li_mla_colocated" if owner.low_latency_tp else "")
+    owner.graph_cache_namespace = "dsv41_mega_mla_continuous"
+    if owner.low_latency_tp:
+        owner.graph_cache_namespace += "_tp8_paired_gather" if tp8_reuse else "_li_mla_colocated"

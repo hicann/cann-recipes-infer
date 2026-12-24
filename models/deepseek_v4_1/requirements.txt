@@ -1,5 +1,5 @@
 torch==2.9.0
-cannbot-dsl==0.8.3
+cannbot-dsl==0.8.5
 transformers==4.53.3
 datasets==3.6.0
 numpy==1.26.4
