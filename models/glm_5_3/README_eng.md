@@ -23,7 +23,7 @@ GLM-5.3-Flash is a **hybrid attention + mHC + MoE** large model released by Zhip
 | Deployment scale | `world_size: 8` by default (see `models/glm_5_3/config/glm_5_3_flash_ep8.yaml`); adjust it to the actual number of cards. MoE EP = world_size |
 | Driver / firmware | Install according to the standard requirements of your platform; run `npu-smi info` to confirm that the firmware and driver are installed correctly |
 | CANN | CANN Toolkit and 950 ops 9.3.0, installed to a fixed path (for example `/usr/local/Ascend/cann`) |
-| Custom operator packages | `custom_ops` (mHC and MoE routing AscendC operators), `cann_ops_transformer` (`causal_conv1d` operators), and `CANNBot-DSL` operator package (KDA operators); see "Environment Setup · 4" for installation steps and paths |
+| Custom operator packages | `cann_ops_transformer` (mHC and `causal_conv1d` operators) and `CANNBot-DSL` operator package (KDA operators); see "Environment Setup · 4" for installation steps and paths |
 
 ---
 
@@ -62,34 +62,18 @@ pip3 install -r models/glm_5_3/requirements.txt
 
 ### 4. Install custom operator packages
 
-This model depends on three custom operator packages:
+This model depends on two custom operator packages:
 
 | Operator Package | Operators Provided | Install Path |
 |---|---|---|
-| `custom_ops` | `npu_hc_pre` / `npu_hc_post` / `npu_moe_init_routing_group_quant` | `${ASCEND_HOME_PATH}/opp/vendors/customize` and Python `site-packages` |
-| `cann_ops_transformer` | `causal_conv1d_fn` / `causal_conv1d_update` | `${ASCEND_HOME_PATH}/opp/vendors/custom_transformer` and Python `site-packages` |
+| `cann_ops_transformer` | `mhc_pre_sinkhorn` / `mhc_post` / `causal_conv1d_fn` / `causal_conv1d_update` | Bundled with CANN or installed under `${ASCEND_HOME_PATH}/opp/vendors/custom_transformer` with the Python extension |
 | `CANNBot-DSL` operator package | `flash_kda` / `flash_kda_metadata` / `fused_recurrent_kda_snapshot` | Python `site-packages/ops` |
 
-#### (1) `custom_ops` operator package (mHC and MoE routing AscendC operators)
+#### (1) `cann_ops_transformer` operator package (mHC and ShortConv operators)
 
-This model depends on three AscendC custom operators (`hc_pre`, `hc_post`, and `moe_init_routing_group_quant`) under `ops/ascendc` in this repository. Because the `op_api` layer of a custom operator package replaces existing registrations wholesale, build and install all three operators together via `-n` so they do not overwrite each other and `swiglu_group_quant` is excluded to avoid conflicting with CANN's built-in implementation:
+Provides `mhc_pre_sinkhorn` / `mhc_post` for mHC, plus [`causal_conv1d_fn`](https://gitcode.com/cann/ops-transformer/blob/master/mamba/causal_conv1d/docs/torchapi_causal_conv1d_fn_en.md) and [`causal_conv1d_update`](https://gitcode.com/cann/ops-transformer/blob/master/mamba/causal_conv1d/docs/torchapi_causal_conv1d_update_en.md) for ShortConv, sourced from [CANN/ops-transformer](https://gitcode.com/cann/ops-transformer). If your CANN package or runtime environment does not bundle these operators yet, follow the `ops-transformer` repository build instructions to install the vendor package to `${ASCEND_HOME_PATH}/opp/vendors/custom_transformer` and install the `cann_ops_transformer` Python extension.
 
-```shell
-source /usr/local/Ascend/cann/bin/setenv.bash
-cd ops/ascendc
-bash build.sh -n "hc_pre;hc_post;moe_init_routing_group_quant" -c "ascend950"
-./output/CANN-custom_ops-*.run --quiet --install-path="${ASCEND_HOME_PATH}/opp"
-source "${ASCEND_HOME_PATH}/opp/vendors/customize/bin/set_env.bash"
-cd torch_ops_extension
-bash build_and_install.sh
-cd ../../..
-```
-
-#### (2) `cann_ops_transformer` operator package (ShortConv `causal_conv1d` operators)
-
-Provides [`causal_conv1d_fn`](https://gitcode.com/cann/ops-transformer/blob/master/mamba/causal_conv1d/docs/torchapi_causal_conv1d_fn_en.md) and [`causal_conv1d_update`](https://gitcode.com/cann/ops-transformer/blob/master/mamba/causal_conv1d/docs/torchapi_causal_conv1d_update_en.md), sourced from [CANN/ops-transformer](https://gitcode.com/cann/ops-transformer). If your CANN package or runtime environment does not bundle these operators yet, follow the `ops-transformer` repository build instructions to install the vendor package to `${ASCEND_HOME_PATH}/opp/vendors/custom_transformer` and install the `cann_ops_transformer` Python extension.
-
-#### (3) `CANNBot-DSL` operator package (Native KDA operators)
+#### (2) `CANNBot-DSL` operator package (Native KDA operators)
 
 Using the same Python environment for inference, install `cannbot-dsl==0.8.4` and clone the operator repository (`ninja==1.13.0` was installed in Step 3), then build and install `flash_kda` and `fused_recurrent_kda`. Check the `Wheel:` output line for the generated wheel path; see the [CANNBot-DSL Native packaging guide](https://gitcode.com/cann/cannbot-dsl/blob/master/packaging/README.md) for more build options:
 
@@ -114,19 +98,25 @@ Edit the shared `executor/scripts/set_env.sh` in the repository root to set:
 - `IPs`: IP addresses of all nodes ordered by rank and separated by spaces, with the master node first (for example `('xxx.xxx.xxx.xxx' 'xxx.xxx.xxx.xxx')`).
 - `cann_path`: CANN installation path (for example `/usr/local/Ascend/cann`).
 
-Source the environment scripts and verify all three custom operator packages can be imported:
+Source the environment scripts and verify both custom operator packages can be imported:
 
 ```shell
 source executor/scripts/set_env.sh
 source models/glm_5_3/set_env.sh
 python3 -c "
-import torch, torch_npu, custom_ops, cann_ops_transformer, cann_ops_nn
+import torch, torch_npu, cann_ops_transformer, cann_ops_nn
 from ops.flash_kda import flash_kda
 from ops.flash_kda_metadata import flash_kda_metadata
 from ops.fused_recurrent_kda_snapshot import fused_recurrent_kda_op
-print('hc_pre/post:', hasattr(torch.ops.custom, 'npu_hc_pre'), hasattr(torch.ops.custom, 'npu_hc_post'))
-print('causal_conv1d:', hasattr(torch.ops.cann_ops_transformer, 'causal_conv1d_fn'), hasattr(torch.ops.cann_ops_transformer, 'causal_conv1d_update'))
-print('swiglu_group_quant:', hasattr(torch.ops.cann_ops_nn, 'swiglu_group_quant'))
+for namespace, names in [
+    (torch_npu, ('npu_moe_init_routing_v2',)),
+    (torch.ops.cann_ops_transformer, ('mhc_pre_sinkhorn', 'mhc_post', 'causal_conv1d_fn', 'causal_conv1d_update')),
+    (torch.ops.cann_ops_nn, ('swiglu_group_quant',)),
+]:
+    for name in names:
+        if not hasattr(namespace, name):
+            raise RuntimeError(f'Missing operator: {name}')
+        print(name, 'OK')
 "
 ```
 

@@ -14,13 +14,13 @@
 # limitations under the License.
 
 #!/bin/bash
-# mHC AscendC ops (npu_hc_pre/post), built for deepseek_v4 under ops/ascendc
-source "${ASCEND_HOME_PATH}/opp/vendors/customize/bin/set_env.bash"
-# cann_ops_transformer causal_conv1d kernels (KDA short conv)
-source "${ASCEND_HOME_PATH}/opp/vendors/custom_transformer/bin/set_env.bash"
+# cann_ops_transformer kernels (mHC and KDA short conv)
+if [ -f "${ASCEND_HOME_PATH}/opp/vendors/custom_transformer/bin/set_env.bash" ]; then
+    source "${ASCEND_HOME_PATH}/opp/vendors/custom_transformer/bin/set_env.bash"
+fi
 
 # To install the CANNBot-DSL Native KDA operators (flash_kda and fused_recurrent_kda),
-# follow step 4(3) in the environment setup section of models/glm_5_3/README.md.
+# follow step 4(2) in the environment setup section of models/glm_5_3/README.md.
 CURRENT_PATH=$(cd "$(dirname "${BASH_SOURCE[0]}")" &>/dev/null && pwd)
 RECIPES_PATH=$(dirname "$(dirname "$CURRENT_PATH")")
 export PYTHONPATH=$PYTHONPATH:$RECIPES_PATH

@@ -22,8 +22,8 @@ import torch
 from torch import nn
 
 import torch_npu
+import cann_ops_transformer
 from transformers.pytorch_utils import ALL_LAYERNORM_LAYERS
-import custom_ops
 
 
 class Glm53RMSNorm(nn.Module):
@@ -96,14 +96,24 @@ def hc_pre(x, hc_fn, hc_scale, hc_base, hc_mult, hc_sinkhorn_iters, norm_eps, hc
     -> (collapsed [..., D] in x.dtype, post [..., hc] fp32,
     comb [..., hc, hc] fp32).
     """
-    # the AscendC op consumes the [B, S, hc, D] layout; lift packed TND
+    # Lift packed TND to [T, 1, hc, D] for the [B, S, hc, D] layout.
+    # mHC processes each token independently, so we use one token per batch item (S=1).
     squeeze = x.dim() == 3
-    x_op = x.unsqueeze(0) if squeeze else x
-    y, post, comb = torch.ops.custom.npu_hc_pre(
-        x_op, hc_fn, hc_scale, hc_base, hc_mult=hc_mult,
-        hc_sinkhorn_iters=hc_sinkhorn_iters, norm_eps=norm_eps, hc_eps=hc_eps)
+    x_op = x.unsqueeze(1) if squeeze else x
+    y, post, comb, _, _, _, _, _ = torch.ops.cann_ops_transformer.mhc_pre_sinkhorn(
+        x=x_op,
+        phi=hc_fn,
+        alpha=hc_scale,
+        bias=hc_base,
+        hcMult=hc_mult,
+        numIters=hc_sinkhorn_iters,
+        hcEps=hc_eps,
+        normEps=norm_eps,
+        outFlag=False,
+    )
+    comb = comb.unflatten(-1, (hc_mult, hc_mult))
     if squeeze:
-        y, post, comb = y.squeeze(0), post.squeeze(0), comb.squeeze(0)
+        y, post, comb = y.squeeze(1), post.squeeze(1), comb.squeeze(1)
     return y, post, comb
 
 
@@ -115,12 +125,7 @@ def hc_post(x, residual, post, comb):
     out[..., h, :] = post[h] * x + sum_j comb[j, h] * residual[..., j, :]
     (comb is consumed transposed, matching HF's matmul(comb.T, residual)).
     """
-    if x.dim() == 2:  # packed TND
-        out = torch.ops.custom.npu_hc_post(
-            x.unsqueeze(0), residual.unsqueeze(0),
-            post.unsqueeze(0), comb.unsqueeze(0))
-        return out.squeeze(0)
-    return torch.ops.custom.npu_hc_post(x, residual, post, comb)
+    return torch.ops.cann_ops_transformer.mhc_post(residual, comb, x, post)
 
 
 def hc_head_mean(x):

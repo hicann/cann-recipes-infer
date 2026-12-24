@@ -25,7 +25,7 @@ GLM-5.3-Flash 是智谱发布的**混合注意力 + mHC + MoE** 大模型，本�
 | 部署规模 | 默认 `world_size: 8`（见 `models/glm_5_3/config/glm_5_3_flash_ep8.yaml`），可按实际卡数调整；MoE EP = world_size |
 | 驱动 / 固件 | 按所在平台的标准要求安装；`npu-smi info` 确认固件与驱动已正确安装 |
 | CANN | CANN Toolkit 与 950 ops 使用 9.3.0，安装到固定路径（如 `/usr/local/Ascend/cann`） |
-| 自定义算子包 | `custom_ops`（mHC 与 MoE 路由 AscendC 算子）、`cann_ops_transformer`（`causal_conv1d` 算子）以及 `CANNBot-DSL` 算子包（KDA 算子），安装方法与路径见「环境准备 · 4」 |
+| 自定义算子包 | `cann_ops_transformer`（mHC 与 `causal_conv1d` 算子）以及 `CANNBot-DSL` 算子包（KDA 算子），安装方法与路径见「环境准备 · 4」 |
 
 ---
 
@@ -64,34 +64,18 @@ pip3 install -r models/glm_5_3/requirements.txt
 
 ### 4. 安装自定义算子包
 
-本模型依赖以下三类自定义算子包：
+本模型依赖以下两类自定义算子包：
 
 | 算子包 | 提供的算子 | 安装路径 |
 |---|---|---|
-| `custom_ops` | `npu_hc_pre` / `npu_hc_post` / `npu_moe_init_routing_group_quant` | `${ASCEND_HOME_PATH}/opp/vendors/customize` 与 Python `site-packages` |
-| `cann_ops_transformer` | `causal_conv1d_fn` / `causal_conv1d_update` | `${ASCEND_HOME_PATH}/opp/vendors/custom_transformer` 与 Python `site-packages` |
+| `cann_ops_transformer` | `mhc_pre_sinkhorn` / `mhc_post` / `causal_conv1d_fn` / `causal_conv1d_update` | CANN 内置，或 `${ASCEND_HOME_PATH}/opp/vendors/custom_transformer` 及对应的 Python 扩展 |
 | `CANNBot-DSL` 算子包 | `flash_kda` / `flash_kda_metadata` / `fused_recurrent_kda_snapshot` | Python `site-packages/ops` |
 
-#### （1）`custom_ops` 算子包（mHC 与 MoE 路由 AscendC 算子）
+#### （1）`cann_ops_transformer` 算子包（mHC 与 ShortConv 算子）
 
-本模型依赖仓内 `ops/ascendc` 中的 `hc_pre`、`hc_post` 与 `moe_init_routing_group_quant` 三个 AscendC 自定义算子。由于自定义算子包的 `op_api` 层为整体替换，三个算子需通过 `-n` 一次打包安装，既避免分开安装互相覆盖，也避免编入 `swiglu_group_quant` 与 CANN 主线实现冲突：
+提供 mHC 的 `mhc_pre_sinkhorn` / `mhc_post`，以及 ShortConv 的 [`causal_conv1d_fn`](https://gitcode.com/cann/ops-transformer/blob/master/mamba/causal_conv1d/docs/torchapi_causal_conv1d_fn.md) 与 [`causal_conv1d_update`](https://gitcode.com/cann/ops-transformer/blob/master/mamba/causal_conv1d/docs/torchapi_causal_conv1d_update.md)，源码位于 [CANN/ops-transformer](https://gitcode.com/cann/ops-transformer)。若当前 CANN 软件包或运行环境尚未内置该算子包，请参考 `ops-transformer` 仓库构建说明，将算子包安装至 `${ASCEND_HOME_PATH}/opp/vendors/custom_transformer` 并安装对应的 `cann_ops_transformer` Python 扩展。
 
-```shell
-source /usr/local/Ascend/cann/bin/setenv.bash
-cd ops/ascendc
-bash build.sh -n "hc_pre;hc_post;moe_init_routing_group_quant" -c "ascend950"
-./output/CANN-custom_ops-*.run --quiet --install-path="${ASCEND_HOME_PATH}/opp"
-source "${ASCEND_HOME_PATH}/opp/vendors/customize/bin/set_env.bash"
-cd torch_ops_extension
-bash build_and_install.sh
-cd ../../..
-```
-
-#### （2）`cann_ops_transformer` 算子包（ShortConv `causal_conv1d` 算子）
-
-提供 [`causal_conv1d_fn`](https://gitcode.com/cann/ops-transformer/blob/master/mamba/causal_conv1d/docs/torchapi_causal_conv1d_fn.md) 与 [`causal_conv1d_update`](https://gitcode.com/cann/ops-transformer/blob/master/mamba/causal_conv1d/docs/torchapi_causal_conv1d_update.md)，源码位于 [CANN/ops-transformer](https://gitcode.com/cann/ops-transformer)。若当前 CANN 软件包或运行环境尚未内置该算子包，请参考 `ops-transformer` 仓库构建说明，将算子包安装至 `${ASCEND_HOME_PATH}/opp/vendors/custom_transformer` 并安装对应的 `cann_ops_transformer` Python 扩展。
-
-#### （3）`CANNBot-DSL` 算子包（Native KDA 算子）
+#### （2）`CANNBot-DSL` 算子包（Native KDA 算子）
 
 使用运行推理的同一 Python 环境安装 CANNBot-DSL 0.8.4 并拉取算子源码（第 3 步已安装算子编译所需的 `ninja==1.13.0`），然后构建并安装 `flash_kda` 与 `fused_recurrent_kda`。实际 wheel 路径以构建输出的 `Wheel:` 为准，更多构建参数见 [CANNBot-DSL Native 打包说明](https://gitcode.com/cann/cannbot-dsl/blob/master/packaging/README.md)：
 
@@ -116,19 +100,25 @@ cd -
 - `IPs`：配置所有节点的 IP，按 rank 排序，多个节点以空格分隔，第一个为主节点，例如 `('xxx.xxx.xxx.xxx' 'xxx.xxx.xxx.xxx')`。
 - `cann_path`：CANN 软件包安装路径，例如 `/usr/local/Ascend/cann`。
 
-加载模型环境脚本并确认三类自定义算子包均可正常导入：
+加载模型环境脚本并确认两类自定义算子包均可正常导入：
 
 ```shell
 source executor/scripts/set_env.sh
 source models/glm_5_3/set_env.sh
 python3 -c "
-import torch, torch_npu, custom_ops, cann_ops_transformer, cann_ops_nn
+import torch, torch_npu, cann_ops_transformer, cann_ops_nn
 from ops.flash_kda import flash_kda
 from ops.flash_kda_metadata import flash_kda_metadata
 from ops.fused_recurrent_kda_snapshot import fused_recurrent_kda_op
-print('hc_pre/post:', hasattr(torch.ops.custom, 'npu_hc_pre'), hasattr(torch.ops.custom, 'npu_hc_post'))
-print('causal_conv1d:', hasattr(torch.ops.cann_ops_transformer, 'causal_conv1d_fn'), hasattr(torch.ops.cann_ops_transformer, 'causal_conv1d_update'))
-print('swiglu_group_quant:', hasattr(torch.ops.cann_ops_nn, 'swiglu_group_quant'))
+for namespace, names in [
+    (torch_npu, ('npu_moe_init_routing_v2',)),
+    (torch.ops.cann_ops_transformer, ('mhc_pre_sinkhorn', 'mhc_post', 'causal_conv1d_fn', 'causal_conv1d_update')),
+    (torch.ops.cann_ops_nn, ('swiglu_group_quant',)),
+]:
+    for name in names:
+        if not hasattr(namespace, name):
+            raise RuntimeError(f'Missing operator: {name}')
+        print(name, 'OK')
 "
 ```
 

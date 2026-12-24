@@ -233,11 +233,10 @@ class Glm53MoE(nn.Module):
     def _moe_infer_double_routing(self, x, topk_ids, topk_weight, hidden_states_share):
         moe_ep_group = self.comm_manager.get_group("moe_ep_group")
 
+        moe_init_routing = torch_npu.npu_moe_init_routing_v2
         if self.quantized_dispatch:
-            moe_init_routing = torch_npu.npu_moe_init_routing_group_quant
             routing_args = {"quant_mode": 3, "row_idx_type": 0, "drop_pad_mode": 0}
         else:
-            moe_init_routing = torch_npu.npu_moe_init_routing_v2
             routing_args = {"quant_mode": -1}
 
         expanded_x, expanded_row_idx, tokens_per_expert, pertoken_scale = moe_init_routing(
@@ -279,14 +278,17 @@ class Glm53MoE(nn.Module):
             torch_npu.npu_moe_re_routing(
                 gathered_tokens, tokens_per_expert_group.view(self.moe_ep_size, -1),
                 per_token_scales=gathered_pertoken_scale)
-        gmm_kwargs = {}
-        if self.quantized_dispatch:
-            gmm_kwargs["pertoken_scale"] = reshape_mx_scale(gathered_pertoken_scale)
-        hidden_ordered = self.experts(hidden_ordered, tokens_per_local_expert,
-                                      group_list_type=1, **gmm_kwargs,
-                                      **self.gmm_act_kwargs)
-        new_x = torch.index_select(
-            hidden_ordered, 0, gathered_ids_unsort.float().argsort().int())
+        if hidden_ordered.shape[0] == 0:
+            new_x = hidden_ordered.new_empty(hidden_ordered.shape, dtype=torch.bfloat16)
+        else:
+            gmm_kwargs = {}
+            if self.quantized_dispatch:
+                gmm_kwargs["pertoken_scale"] = reshape_mx_scale(gathered_pertoken_scale)
+            hidden_ordered = self.experts(hidden_ordered, tokens_per_local_expert,
+                                          group_list_type=1, **gmm_kwargs,
+                                          **self.gmm_act_kwargs)
+            new_x = torch.index_select(
+                hidden_ordered, 0, gathered_ids_unsort.float().argsort().int())
 
         gathered_tokens = new_x.new_empty(*expanded_x.shape)
         dist.all_to_all_single(gathered_tokens, new_x, input_splits, output_splits,

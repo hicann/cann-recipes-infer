@@ -60,7 +60,7 @@ Indexer 为稀疏注意力挑选 top-2048 的 KV，有 `wq_b`、`wk`、`weights_
 
 ### mHC
 
-mHC 把单路残差扩展为 4 路。`hc_fn` 作用在归一化后的隐藏态上，一次产出三组系数：折叠权重 `pre`、写回权重 `post`（两者都经 sigmoid）和 4×4 的残差混合矩阵 `comb`（经 softmax 后再做 20 次 Sinkhorn 行列交替归一化）。子层前，`hc_pre` 用 `pre` 对 4 路加权求和，折叠成 1 路送进子层；子层后，`hc_post` 用 `post` 把子层输出写回每一路，再叠加 `comb` 对原始 4 路残差流的混合。两个方向各融合为一个 AscendC 算子（`npu_hc_pre` / `npu_hc_post`），相关参数全部保持 FP32。
+mHC 把单路残差扩展为 4 路。`hc_fn` 作用在归一化后的隐藏态上，一次产出三组系数：折叠权重 `pre`、写回权重 `post`（两者都经 sigmoid）和 4×4 的残差混合矩阵 `comb`（经 softmax 后再做 20 次 Sinkhorn 行列交替归一化）。子层前，`hc_pre` 用 `pre` 对 4 路加权求和，折叠成 1 路送进子层；子层后，`hc_post` 用 `post` 把子层输出写回每一路，再叠加 `comb` 对原始 4 路残差流的混合。两个方向各融合为一个 AscendC 算子（`mhc_pre_sinkhorn` / `mhc_post`），相关参数全部保持 FP32。
 
 ### MoE
 
@@ -96,7 +96,7 @@ FP8 覆盖 DSA 层的 `q_a_proj` / `q_b_proj` / `kv_a_proj_with_mqa` / `o_proj`�
 
 | 算子 | 用途 |
 |---|---|
-| `npu_hc_pre` / `npu_hc_post` | mHC 的折叠与展开 |
+| `mhc_pre_sinkhorn` / `mhc_post` | mHC 的折叠与展开 |
 | `causal_conv1d_fn` / `causal_conv1d_update` | KDA ShortConv，分别用于 prefill 与 decode |
 | `swiglu_group_quant` | 共享专家 MXFP8 路径下融合 SwiGLU 与 MX 激活量化 |
 
