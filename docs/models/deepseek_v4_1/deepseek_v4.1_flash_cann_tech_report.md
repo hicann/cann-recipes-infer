@@ -12,7 +12,7 @@ CANN 已实现对 DeepSeek-V4.1-Flash 的推理支持，并开源了相关算子
 
 ## 核心亮点
 
-- **高性能推理部署**：基于 Ascend 950DT 单机 16 卡部署，支持最长 1M 序列的高性能推理。兼顾时延与吞吐，叠加 dspark 投机推理实现低于 5 ms 的时延下单卡吞吐 2727 的高性能表现。极低时延性能达成单请求 2.48 ms，[优化实践与推理代码](deepseek_v4.1_low_latency_tp_guide.md)已开源。同时提供基于 vLLM 服务化框架下的高性能推理实践，相关实现和[推理镜像](../../../models/deepseek_v4_1/README.md)已开源。
+- **高性能推理部署**：基于 Ascend 950DT 单机 16 卡部署，支持最长 1M 序列的高性能推理。兼顾时延与吞吐，叠加 dspark 投机推理实现低于 5 ms 的时延下单卡吞吐 2727 的高性能表现。极低时延性能达成单请求 1.61 ms，[优化实践与推理代码](deepseek_v4.1_low_latency_tp_guide.md)已开源。同时提供基于 vLLM 服务化框架下的高性能推理实践，相关实现和[推理镜像](../../../models/deepseek_v4_1/README.md)已开源。
 
 - **DeepSeek 官方开源高性能 Kernel 实践**：DeepSeek 官方于[TileKernels](https://github.com/deepseek-ai/TileKernels)、[DeepEP](https://github.com/deepseek-ai/DeepEP-Ascend)、[DeepGEMM](https://github.com/deepseek-ai/DeepGEMM-Ascend)、[FlashMLA](https://github.com/deepseek-ai/FlashMLA)、[DeepSelect](https://github.com/deepseek-ai/DeepSelect) 等仓库中开源了基于 AscendC 和 Tilelang 的高性能算子仓库，本实践提供了基于 DeepSeek 官方开源算子的使用示例，提升整体性能。
 

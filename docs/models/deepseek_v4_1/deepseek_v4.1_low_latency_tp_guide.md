@@ -1,8 +1,8 @@
 # DeepSeek-V4.1 极低时延场景技术报告
 
-本文针对Ascend 950平台，部署DeepSeek-V4.1 Flash模型Global Batch Size为1（GBS=1）的单请求场景，说明并行部署、Attention/MoE 算子和设备侧调度等低时延优化方案，叠加Dspark投机推理取得Decode 1.82ms量级的等效时延。
+本文针对 Ascend 950 平台上 DeepSeek-V4.1 Flash 模型的小 Batch 极低时延推理场景，介绍并行部署、Attention/MoE 算子优化及设备侧调度等优化方案。结合 DSpark 投机推理，在 GBS=1 场景下取得 Decode 1.61 ms 量级的等效时延。
 
-与大Batch的高吞吐场景相比，低时延场景Decode的计算量更小，优化重点在于减少权重搬运，降低算子启动、通信头开销等固有耗时。
+与大Batch的高吞吐场景相比，极低时延场景Decode的计算量更小，优化重点在于减少权重搬运，降低算子启动、通信头开销等固有耗时。
 
 ## Highlights
 
@@ -173,12 +173,18 @@ CCU展开AllReduce将重复的通信任务描述下沉到设备侧，由一次�
 
 ### Target 与 Draft 共用一张 Decode 图
 
-在八卡单请求配置中，启用 `speculative_config.enable_dspark_fused_decode` 后，`npugraph_ex` 将主模型执行、Draft Token Verify、Draft输入准备及Draft模型执行编为同一张Decode图。原先Host需要在两张图之间处理接受结果、准备输入并下发Draft图。在裸模型耗时统计时，会引入Draft图下发的Host开销、以及不同`rank`间Host执行抖动导致的首次通信缓慢开销。现在个Step下发一张图的优化可以省略这些开销。
+在八卡单请求配置中，启用 `speculative_config.enable_drafter_fused_decode` 后，`npugraph_ex` 将主模型执行、Draft Token Verify、Draft输入准备及Draft模型执行编为同一张Decode图。原先Host需要在两张图之间处理接受结果、准备输入并下发Draft图。在裸模型耗时统计时，会引入Draft图下发的Host开销、以及不同`rank`间Host执行抖动导致的首次通信缓慢开销。现在个Step下发一张图的优化可以省略这些开销。
 
 ![DSpark单请求Decode的图内执行顺序与图外状态交接](./figures/v41_dspark_fused_decode.svg)
 
 单请求路径还优化了Sampling与Markov Head计算两个图内片对，减少算子个数，提升每个Step一张图策略的收益。
 
+
+### DSpark AutoFuse
+
+开启 `model_config.custom_params.enable_autofuse` 后，AscendC AutoFuse 会融合 DSpark 草稿生成阶段的小算子，减少算子下发开销。优化范围包括 Markov Head 分数修正、草稿采样和置信度计算。
+
+同时开启合图解码（`speculative_config.enable_drafter_fused_decode`）时，AutoFuse 还会优化拒绝采样和下一轮草稿输入准备。
 
 ### 多流与控核
 
@@ -197,9 +203,10 @@ CCU展开AllReduce将重复的通信任务描述下沉到设备侧，由一次�
 
 | 平台 | 卡数 | GBS | 输入长度 | MoE 量化 | 投机配置 | 平均步长（token/轮） | 等效 TPOT（ms/token） |
 | --- | ---: | ---: | ---: | --- | --- | ---: | ---: |
-| Ascend 950 | 8 | 1 | 8192 | A4W4 | DSpark5 | 5.1 | **1.82** |
+| Ascend 950 | 8 | 1 | 8192 | W4A4 | DSpark7 | 5.7 | **1.61** |
+| Ascend 950 | 8 | 4 | 8192 | W4A4 | DSpark7 | 5.7 | **2.06** |
 
->注：性能数据基于DSpark5采集，平均步长5.1，用户可按照数据集实际接受率自行折算benchmark性能。
+>注：性能数据基于DSpark7采集，平均步长5.7，用户可按照数据集实际接受率自行折算benchmark性能。
 
 ## Future Plan
 

@@ -30,7 +30,7 @@
 - [2026/11] [Kimi K3.1 Pro](models/kimi_k3_1/README.md) has **day-zero inference support** on Ascend 950PR/DT, with DSA fused operators, Indexer multistream execution, LI MXFP8 and SFA FP8 KV quantization, and prefill context parallelism (CP).
 - [2026/10] [Kimi K3](models/kimi_k3_1/README.md) adds MegaKDA, ReplaySSM, SuperKernel, and W8A8C8 quantization on Ascend 950PR/DT. Combined with multistream optimizations, these deliver an **approximately 2.8× inference speedup**.
 - [2026/10] [LongCat-Next](models/longcat_next/README.md) now supports NPU inference on Ascend Atlas A3, including text, image, and speech generation.
-- [2026/09] A new [DeepSeek-V4.1-Flash ultra-low-latency inference example](docs/models/deepseek_v4_1/deepseek_v4.1_low_latency_tp_guide.md) uses tensor parallelism (TP) with a global batch size (GBS) of 1 to achieve an equivalent latency of 2.5 ms.
+- [2026/09] A new [DeepSeek-V4.1-Flash ultra-low-latency inference example](docs/models/deepseek_v4_1/deepseek_v4.1_low_latency_tp_guide.md) uses tensor parallelism (TP) with a global batch size (GBS) of 1 to achieve an equivalent latency of 1.61 ms.
 - [2026/09] A new [DeepSeek-V4 Attention–FFN Disaggregation example](integration/vllm/deepseek-afd/deepseek_v4_afd_deployment_guide.md) uses vLLM and afd-plugin on Ascend A5, with synchronous P2P and asynchronous Window modes, dual microbatches, ACLGraph, and DSpark.
 - [2026/09] [DeepSeek-V4.1-Flash](integration/vllm/dsv41-flash-single-npu-moe-offload/README.md) now supports **single-card inference** on Ascend 950PR/DT.
 - [2026/09] [GLM-5.3-Flash](models/glm_5_3/README.md) now supports **HiF8 inference** on Ascend 950DT.
