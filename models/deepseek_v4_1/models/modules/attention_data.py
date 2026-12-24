@@ -654,9 +654,10 @@ class AttnMetaData(nn.Module):
         else:
             self._add_compressed_seq_metadata(attn_metadata)
 
-        attn_metadata["indexer_slot_mapping"] = self._prepare_indexer_slot_mapping(
-            attn_metadata, input_ids.device
-        )
+        if not self.is_dspark:
+            attn_metadata["indexer_slot_mapping"] = self._prepare_indexer_slot_mapping(
+                attn_metadata, input_ids.device
+            )
         attn_metadata["cache_slot_mapping"] = self._prepare_cache_slot_mapping(attn_metadata)
         if not is_cp_prefill:
             attn_metadata["cmp_topk_length_by_ratio"] = self._prepare_cmp_topk_lengths(

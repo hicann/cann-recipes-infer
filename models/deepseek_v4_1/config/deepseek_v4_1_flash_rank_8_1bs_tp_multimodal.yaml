@@ -1,6 +1,6 @@
 # Based on the existing 8-rank multimodal example. Verify model_path on the host.
 # Full TP: source-layer LI/MLA on even ranks, decode prologue on odd ranks.
-# Shared compressed layers use MegaMLA V2 on even ranks; SWA/MoE use all ranks.
+# Shared compressed layers use Mega MLA Continuous on even ranks; SWA/MoE use all ranks.
 model_config:
   model_name: "deepseek_v4_1"
   model_path: "/data/models/deepseek_v4_1_hybrid_mxfp8_mxfp4"

@@ -935,7 +935,7 @@ class Attention(nn.Module):
         source = self.is_kv_source or self.is_index_source
         # V2 owns shared-layer prologues on the MLA ranks. Unsupported shapes
         # fall back to the same paired topology as prefill and ordinary decode.
-        paired_prologue = not is_prefill and (source or not metadata.get("use_mega_mlav2", False))
+        paired_prologue = not is_prefill and (source or not metadata.get("use_mega_mla_continuous", False))
         if self.is_mla_rank:
             window, q = self.prepare_colocated_source(x, metadata, is_prefill, cache)
             out = self.sparse_attn_low_latency(q, window, cache.cmp_cache, cache.shared_idx, metadata, is_prefill)
@@ -966,12 +966,12 @@ class Attention(nn.Module):
         return output
 
     def forward_with_mega_decode(self, x, attn_metadata=None, is_prefill=True, kv_cache=None, **kwargs):
-        if attn_metadata is None or not attn_metadata.get("use_mega_mlav2", False):
+        if attn_metadata is None or not attn_metadata.get("use_mega_mla_continuous", False):
             return Attention.forward(self, x, attn_metadata, is_prefill, kv_cache, **kwargs)
         return self.forward_mega_decode(x, attn_metadata, kv_cache)
 
     def forward_mega_decode(self, x, attn_metadata, kv_cache):
-        backend = self.mega_mlav2_backend
+        backend = self.mega_mla_continuous_backend
         if self.low_latency_tp:
             if backend.is_producer:
                 if self.li_on_mla_card:
@@ -2708,8 +2708,8 @@ class DeepseekV41ForCausalLM(DeepseekV41PreTrainedModel):
                         release_layer(module)
 
         if get_attn_mode(self.infer_config) == "mega_mla_continuous" and not self.is_dspark:
-            from .modules.mega_mlav2 import initialize_mega_mla_v2
-            initialize_mega_mla_v2(self)
+            from .modules.mega_mla_continuous import initialize_mega_mla_continuous
+            initialize_mega_mla_continuous(self)
         if not self.is_dspark:
             self._initialize_mega_modules()
 
@@ -2991,13 +2991,13 @@ class DeepseekV41ForCausalLM(DeepseekV41PreTrainedModel):
             for cur_metadata in target_metadata:
                 self._generate_li_kernel_metadata(cur_metadata, main_stream)
             record_event(enable_metadata_multi_streams, metadata_event, 2)
-            if attn_metadata.get("use_mega_mlav2", False) and self.mega_mla_v2_layers:
-                from .modules.mega_mlav2 import prepare_source_inputs
-                prepare_source_inputs(attn_metadata, self.model.mega_mla_v2_source_query_shapes,
+            if attn_metadata.get("use_mega_mla_continuous", False) and self.mega_mla_continuous_layers:
+                from .modules.mega_mla_continuous import prepare_source_inputs
+                prepare_source_inputs(attn_metadata, self.model.mega_mla_continuous_source_query_shapes,
                                       attn_metadata["cache_slot_mapping"]["win_kv"], metadata_stream, main_stream)
-                if self.mega_mla_v2_metadata_event is not None:
-                    self.mega_mla_v2_metadata_event.record()
-                    attn_metadata["mega_mla_v2_inputs"]["ready_event"] = self.mega_mla_v2_metadata_event
+                if self.mega_mla_continuous_metadata_event is not None:
+                    self.mega_mla_continuous_metadata_event.record()
+                    attn_metadata["mega_mla_continuous_inputs"]["ready_event"] = self.mega_mla_continuous_metadata_event
 
     def _generate_li_kernel_metadata(self, attn_metadata, main_stream):
         """Generate and publish the fixed V4.1 QLI/QSLI metadata."""
@@ -3116,17 +3116,17 @@ class DeepseekV41ForCausalLM(DeepseekV41PreTrainedModel):
         model_inputs = DeepseekV41ForCausalLM.preprocess_model_inputs(self, model_inputs, is_prefill, **kwargs)
         metadata = model_inputs["attn_metadata"]
         if is_prefill:
-            metadata["use_mega_mlav2"] = False
+            metadata["use_mega_mla_continuous"] = False
             return model_inputs
-        from .modules.mega_mlav2 import QUERY_ROW_ALIGNMENT, warmup_mega_mla_v2
+        from .modules.mega_mla_continuous import QUERY_ROW_ALIGNMENT, warmup_mega_mla_continuous
 
         # Position IDs contain one entry per packed query row, including decode padding.
         query_rows = metadata["position_ids"].numel()
-        metadata["use_mega_mlav2"] = query_rows > 0 and query_rows % QUERY_ROW_ALIGNMENT == 0
+        metadata["use_mega_mla_continuous"] = query_rows > 0 and query_rows % QUERY_ROW_ALIGNMENT == 0
         # The runner warms Decode with the configured padded batch and KV page tables.
-        if (metadata["use_mega_mlav2"] and self.mega_mla_v2_layers
+        if (metadata["use_mega_mla_continuous"] and self.mega_mla_continuous_layers
                 and model_inputs["forward_metadata"].is_warm_up):
-            warmup_mega_mla_v2(self, metadata, query_rows)
+            warmup_mega_mla_continuous(self, metadata, query_rows)
         return model_inputs
 
     def preprocess_model_inputs(self, model_inputs: Dict, is_prefill=False, **kwargs):

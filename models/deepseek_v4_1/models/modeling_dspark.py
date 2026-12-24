@@ -108,7 +108,9 @@ class DSparkSamplingContext(NamedTuple):
 
 
 def _slice_rope_tensor(tensor: torch.Tensor, bsz: int, total_len: int, start: int, end: int):
-    return tensor.view(bsz, total_len, *tensor.shape[1:])[:, start:end].flatten(0, 1).contiguous()
+    # Copy batched slices in 3D before restoring the singleton RoPE dimensions.
+    rows = tensor.view(bsz, total_len, tensor.shape[-1])[:, start:end]
+    return rows.contiguous().view(-1, *tensor.shape[1:])
 
 
 class DSparkAttention(Attention):

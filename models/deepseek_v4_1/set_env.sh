@@ -16,5 +16,5 @@
 #!/bin/bash
 source "/usr/local/Ascend/custom/vector/vendors/customize/bin/set_env.bash"
 source "/usr/local/Ascend/custom/compressor/vendors/custom_transformer/bin/set_env.bash"
-source "/usr/local/Ascend/custom/megamoe/vendors/custom_transformer/bin/set_env.bash"
+# source "/usr/local/Ascend/custom/megamoe/vendors/custom_transformer/bin/set_env.bash"
 source "/usr/local/Ascend/custom/matmul/vendors/custom_nn/bin/set_env.bash"

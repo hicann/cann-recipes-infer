@@ -14,10 +14,10 @@ DeepSeek团队发布了最新的模型DeepSeek-V4.1-Flash，本实践基于DeepS
 ## 环境准备
 ### Atlas A5 Docker 部署
 
-A5 使用预置 ARM 镜像，镜像中已包含本实践所需的 PyTorch、torch_npu、torchair 和 CANN 运行环境。从 [A5 ARM 镜像地址](https://cann-ai.obs.cn-north-4.myhuaweicloud.com/cann-quantization/DeepSeek/cann9.3.0.pt2.13.0_dsv4.1_aarch_a5_image_custom_20261130v2.tar) 下载 docker 镜像，上传到 A5 服务器的每个节点，并在每个节点执行：
+A5 使用预置 ARM 镜像，镜像中已包含本实践所需的 PyTorch、torch_npu、torchair 和 CANN 运行环境。从 [A5 ARM 镜像地址](https://cann-ai.obs.cn-north-4.myhuaweicloud.com/cann-quantization/DeepSeek/cann9.3.0.pt2.13.0_dsv4.1_aarch_a5_image_custom_20261223v2.tar) 下载 docker 镜像，上传到 A5 服务器的每个节点，并在每个节点执行：
 
 ```text
-docker load -i cann9.3.0.pt2.13.0_dsv4.1_aarch_a5_image_custom_20261130v2.tar
+docker load -i cann9.3.0.pt2.13.0_dsv4.1_aarch_a5_image_custom_20261223v2.tar
 ```
 
 ### DeepSeek 高性能算子库
@@ -55,7 +55,7 @@ docker run -u root -itd --name cann_recipes_infer --ulimit nproc=65535:65535 --i
     -v /etc/hixlep:/etc/hixlep -v /lib/route.conf:/lib/route.conf \
     -v /etc/hccl_rootinfo.json:/etc/hccl_rootinfo.json \
     --net=host --shm-size=128g --privileged \
-    cann9.3.0.pt2.13.0_dsv4.1_aarch_a5_image_custom_20261130v2:latest /bin/bash
+    cann9.3.0.pt2.13.0_dsv4.1_aarch_a5_image_custom_20261223v2:latest /bin/bash
 ```
 
 进入容器后，将源码挂载或放置在 `/home/code/cann-recipes-infer`，并按“修改配置”和“拉起多卡推理”章节执行。容器名和镜像 tag 必须与上述命令保持一致。
@@ -183,7 +183,7 @@ scheduler_config:
 | `indexer_prolog_qw` | `native` / `ascendc` | `ascendc` | Lightning Indexer QW 前处理。 |
 | `megamoe` | `native` / `ascendc` / `prefill_ascendc` / `decode_ascendc` / `deepgemm` | MoE EP 默认 `ascendc`，其他默认 `native` | `ascendc` 开启 Prefill 和 Decode（不支持 MoE TP），`native` 关闭，`prefill_ascendc` 和 `decode_ascendc` 仅开启对应阶段，`deepgemm` 仅用于主模型 Prefill，主模型 Decode 和 DSpark 均走原生 EP 的 MC2 dispatch/combine，执行模式沿用 `exe_mode`。 |
 | `engram` | `native` / `tilelang` / `ascendc` | `native` | `ascendc` 使用 `cann_ops_transformer_experimental` 注册的 Engram Gate DSL 算子。TileLang 仅在 Prefill 生效。 |
-| `attn_mode` | `mega_mla` / `mega_mla_continuous` | 不配置（默认 native） | `mega_mla` 走融合 MLA 算子路径（要求 `block_size=128`、`cp_size=1`），`mega_mla_continuous` 走 MegaMLA V2 路径（V2 启用时旧 mega 融合键自动失效）；均要求 Ascend 950 `eager` / `npugraph_ex`，旧 `mega_mla` / `mega_mlav2` 键已废弃。 |
+| `attn_mode` | `mega_mla` / `mega_mla_continuous` | 不配置（默认 native） | `mega_mla` 走融合 MLA 算子路径（要求 `block_size=128`、`cp_size=1`），`mega_mla_continuous` 由 `mixed_quant_sparse_flash_mla_v2` 输出连续压缩 KV，后续层使用 `mega_mla_continuous` 复用；均要求 Ascend 950 `eager` / `npugraph_ex`，旧的独立融合开关已废弃。 |
 | `enable_tilelang` | bool | `false` | `true` 时 `hc_post` / `gate_topk` / `engram` 在未显式配置单算子键的情况下选用 `tilelang` 实现；显式单算子键优先。 |
 | `mega_compressor` | — | 跟随 `low_latency_tp` | 压缩阶段融合算子，无独立开关，低时延 TP 路径（Ascend 950，`eager` / `npugraph_ex`）自动启用。 |
 | `mega_mhc` | `native` / `ascendc` | `ascendc` | 融合 HC pre/post 残差边界（含 Sinkhorn），优先于 `hc_pre` / `hc_post`；显式置 `native` 回退独立实现（依赖 `cann_ops_transformer.mega_mhc`）。仅作布尔开关，不参与算子注册绑定。 |
