@@ -57,6 +57,7 @@ class Scheduler:
         input_truncated_len: Optional[int] = None,
         mm_processor: Optional[BaseMMProcessor] = None,
         enable_mm_encode: bool = False,
+        prefill_skip_prompt_tokens: int = 0,
     ):
         """Initialize the scheduler.
 
@@ -67,11 +68,13 @@ class Scheduler:
                 tokenizer for truncation; None disables truncation.
             mm_processor: Optional model-specific multimodal processor.
             enable_mm_encode: Route admitted requests through MM Encode before Prefill.
+            prefill_skip_prompt_tokens: Fixed synthetic prompt length for prefill-skip benchmarking.
         """
         self.config = config or SchedulerConfig()
         self.tokenizer = tokenizer
         self.input_truncated_len = input_truncated_len
         self.mm_processor = mm_processor
+        self.prefill_skip_prompt_tokens = prefill_skip_prompt_tokens
 
         # Request state management
         self.mm_waiting_queue: Optional[deque[Request]] = (
@@ -175,6 +178,18 @@ class Scheduler:
         self._prepare_request_prompt(request)
         if self.mm_processor is not None:
             self.mm_processor.process(request)
+        if self.prefill_skip_prompt_tokens:
+            if getattr(request, "mm_inputs", None) is not None:
+                raise ValueError("prefill-skip benchmark accepts text-only requests")
+            tokens = request.input_ids.reshape(-1)
+            if tokens.numel() == 0:
+                raise ValueError("Cannot build a synthetic context from empty tokens")
+            repeats = (
+                self.prefill_skip_prompt_tokens + tokens.numel() - 1
+            ) // tokens.numel()
+            request.input_ids = (
+                tokens.repeat(repeats)[:self.prefill_skip_prompt_tokens].contiguous()
+            )
         request.prompt_tokens = int(request.input_ids.numel())
         # Rejected requests are recorded in finished_requests and never enter
         # either compute queue.

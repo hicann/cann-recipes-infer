@@ -32,6 +32,46 @@ from executor.core.support_models import (
 logger = logging.getLogger(__name__)
 
 
+@torch.no_grad()
+def prepare_indexer_prologue_lut(engine) -> None:
+    """Initialize indexer prologue LUT before NPUGraph capture."""
+    config = engine.infer_config.model_config
+    if (
+        config.model_name != "deepseek_v4_1"
+        or config.exe_mode != "npugraph_ex"
+        or not config.custom_params.get("enable_prefill_skip", False)
+    ):
+        return
+
+    from importlib import import_module
+
+    prologue = import_module("ops.indexer_prologue_qw")
+    lut_cache = getattr(prologue, "_lut_cache", None)
+    if not callable(lut_cache):
+        raise RuntimeError(
+            "indexer_prologue_qw package has no _lut_cache; inspect the installed "
+            "operator version before adapting graph initialization."
+        )
+
+    device = torch.device("npu", torch.npu.current_device())
+    lut = lut_cache(device)
+
+    if lut.device != device:
+        raise RuntimeError(
+            f"Indexer LUT device mismatch: {lut.device} != {device}"
+        )
+
+    # Ensure the LUT transfer completes before NPUGraph capture starts.
+    torch.npu.synchronize()
+
+    logger.info(
+        "[GRAPH-INIT] indexer_prologue_qw LUT ready: device=%s, shape=%s, module=%s",
+        device,
+        tuple(lut.shape),
+        prologue.__file__,
+    )
+
+
 class OfflineInference:
     """Batch inference entry point using Scheduler and ExecutionEngine.
 
@@ -76,7 +116,17 @@ class OfflineInference:
             input_truncated_len=self.infer_config.data_config.input_truncated_len,
             mm_processor=self.engine.mm_processor,
             enable_mm_encode=self.engine.enable_mm_encode,
+            prefill_skip_prompt_tokens=(
+                self.infer_config.data_config.input_truncated_len
+                if self.engine.enable_prefill_skip
+                else 0
+            ),
         )
+        if self.engine.enable_prefill_skip:
+            logger.warning(
+                "[PREFILL-SKIP] fixed synthetic prompt length: %d",
+                self.scheduler.prefill_skip_prompt_tokens,
+            )
 
     def _compute_parallel_ranks(self) -> None:
         pc = self.infer_config.parallel_config
@@ -117,6 +167,7 @@ class OfflineInference:
             if spec.enabled and self.engine.enable_draft_worker:
                 draft_class, draft_config_class = load_speculative_model_classes(model_name, spec.method)
             self.engine.init(config_class, model_class, draft_class, draft_config_class)
+        prepare_indexer_prologue_lut(self.engine)
         self.engine.warm_up()
 
     def generate(

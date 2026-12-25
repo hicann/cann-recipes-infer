@@ -2100,6 +2100,17 @@ class DeepseekV41Model(DeepseekV41PreTrainedModel):
                 image_mask = select_cp_segments(image_mask, attn_metadata["cp_metadata"])
             del inputs_embeds
 
+        # V4.1 returns hidden states and optional auxiliary states. The early
+        # return keeps the Prefill-to-Decode handoff shape while bypassing all
+        # decoder layers.
+        if is_prefill and self.infer_config.model_config.custom_params.get("enable_prefill_skip", False):
+            if self.collect_layer_ids:
+                auxiliary_hidden_states = hidden_states.new_zeros(
+                    hidden_states.shape[0], hidden_states.shape[1] * len(self.collect_layer_ids)
+                )
+                return hidden_states, auxiliary_hidden_states
+            return hidden_states
+
         kv_len = attn_metadata["kv_len"]
         if is_prefill and self.cp_size > 1:
             self.update_cp_cos_sin(attn_metadata, hidden_states, kv_len)
