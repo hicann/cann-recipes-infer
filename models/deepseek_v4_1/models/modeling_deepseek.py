@@ -125,6 +125,16 @@ def _super_kernel_scope_end(name: Optional[str], enabled: bool) -> None:
         torch.npu.super_kernel_scope_end(name)
 
 
+def _load_native_mqsmla_entry():
+    """Load registered MQSMLA operators for split Q heads."""
+    import cann_ops_transformer.ops.attention.mixed_quant_sparse_flash_mla.mixed_quant_sparse_flash_mla
+
+    return (
+        torch.ops.cann_ops_transformer.mixed_quant_sparse_flash_mla.default,
+        torch.ops.cann_ops_transformer.mixed_quant_sparse_flash_mla_metadata.default,
+    )
+
+
 class KVCache:
     """Per-layer view of the model-owned KV resources."""
     def __init__(self, layer_idx, source_layer=None):
@@ -293,7 +303,13 @@ class Attention(nn.Module):
         self.n_heads = config.num_attention_heads
 
         self.num_heads_per_rank = self.n_heads // self.attn_tp_size
-        self.q_num_heads = self.n_heads if self.low_latency_tp else self.num_heads_per_rank
+        self.split_q_heads = self.use_separate_mla and use_tp8_reuse(infer_config) and self.cp_size == 1
+        self._native_mqsmla_entry = None
+        self.q_num_heads = (
+            self.num_heads_per_rank
+            if (self.split_q_heads or not self.low_latency_tp)
+            else self.n_heads
+        )
         self.q_lora_rank = config.q_lora_rank
         self.o_lora_rank = config.o_lora_rank
         self.head_dim = config.head_dim
@@ -331,12 +347,14 @@ class Attention(nn.Module):
 
         if runs_mla or self.li_on_mla_card:
             # Sparse FA consumes all Q heads; keep Q-B replicated for low-latency TP.
+            # Split layers shard Q-B so each MLA rank expands only its local heads.
+            replicate_q_b = self.low_latency_tp and not self.split_q_heads
             self.wq_b = ColumnParallelLinear(config.q_lora_rank,
                                             self.n_heads * self.head_dim,
                                             bias=False,
                                             quant_config=config.quant_config,
-                                            tp_size=1 if self.low_latency_tp else self.attn_tp_size,
-                                            tp_rank=0 if self.low_latency_tp else self.attn_tp_rank,
+                                            tp_size=1 if replicate_q_b else self.attn_tp_size,
+                                            tp_rank=0 if replicate_q_b else self.attn_tp_rank,
                                             prefix=f"{prefix}.wq_b",
                                             )
             self.wkv = ReplicatedLinear(self.dim,
@@ -556,6 +574,12 @@ class Attention(nn.Module):
 
         return self.get_runtime_cmp_cache(attn_metadata, kv_cache), comp_idx
 
+    def _fa_metadata_key(self):
+        """Select the FA kernel metadata variant matching this layer's Q head count."""
+        if self.split_q_heads:
+            return f"{self.attention_type}_h{self.q_num_heads}_metadata"
+        return f"{self.attention_type}_metadata"
+
     def prepare_fa_kwargs(
         self,
         q: torch.Tensor,
@@ -590,7 +614,7 @@ class Attention(nn.Module):
             "layout_q": "TND",
             "layout_kv": "PA_BBND",
             "return_softmax_lse": False,
-            "metadata": attn_metadata["kernel_metadata"][f"{self.attention_type}_metadata"],
+            "metadata": attn_metadata["kernel_metadata"][self._fa_metadata_key()],
         }
         if has_cmp_kv:
             # Preserve shared_idx; only the FA input uses zero-based [T, 1, K] indices.
@@ -605,6 +629,9 @@ class Attention(nn.Module):
                 "seqused_cmp_kv": attn_metadata["compressed_seq_lens"][ratio_key],
             })
             attn_kwargs["cmp_topk_length"] = attn_metadata["cmp_topk_length_by_ratio"][ratio_key]
+        if self.split_q_heads:
+            # Mode 4 accepts the existing packed KV records.
+            attn_kwargs["quant_mode"] = 4
         return attn_kwargs
 
     def sparse_attn(self, q, win_kv, cmp_kv, cmp_sparse_indices, attn_metadata, is_prefill):
@@ -632,13 +659,30 @@ class Attention(nn.Module):
     def select_local_attn_heads(self, output):
         if not self.low_latency_tp:
             return output
+        if output.shape[1] == self.num_heads_per_rank:
+            return output.contiguous()
+        if output.shape[1] != self.n_heads:
+            raise ValueError(
+                f"Expected {self.num_heads_per_rank} or {self.n_heads} attention heads, "
+                f"got {output.shape[1]} at layer {self.layer_idx}"
+            )
         start = self.attn_tp_rank * self.num_heads_per_rank
         return output[:, start:start + self.num_heads_per_rank].contiguous()
+
+    def _native_mqsmla_ops(self):
+        if self._native_mqsmla_entry is None:
+            self._native_mqsmla_entry = _load_native_mqsmla_entry()
+        return self._native_mqsmla_entry
 
     def sparse_attn_low_latency(self, q, win_kv, cmp_kv, cmp_sparse_indices, attn_metadata, is_prefill):
         if self.is_index_source and not self.li_on_mla_card:
             wait_event(True, attn_metadata["attention_events"]["separate_mla"], MLA_EVENT_DONE)
         fa_kwargs = self.prepare_fa_kwargs(q, win_kv, cmp_kv, cmp_sparse_indices, attn_metadata, is_prefill)
+        if self.split_q_heads:
+            # Mode-4 DSL FA returns this rank's local heads directly; the sink
+            # parameter already carries the matching per-rank heads.
+            fa_kwargs["sinks"] = self.attn_sink.detach()
+            return self._native_mqsmla_ops()[0](**fa_kwargs)[0]
         fa_kwargs["sinks"] = self.full_attn_sink if self.attn_tp_size > 1 else self.attn_sink.detach()
         return self.select_local_attn_heads(self.sparse_attn_ops(**fa_kwargs)[0])
 
@@ -2360,6 +2404,20 @@ class DeepseekV41ForCausalLM(DeepseekV41PreTrainedModel):
         self.init_cache_dim()
         self.first_layer_idx = 0
         self.first_layer_ratio = self.config.compress_ratios[self.first_layer_idx]
+        # Keep local metadata alongside the full-head variant for compressed layers.
+        self.source_split_heads = 0
+        self._native_mqsmla_entry = None
+        if not is_dspark:
+            split_heads = {
+                layer.attn.q_num_heads
+                for layer in self.model.layers
+                if layer.attn.split_q_heads
+            }
+            if len(split_heads) > 1:
+                raise ValueError(f"Inconsistent local Q head counts: {split_heads}")
+            if split_heads:
+                self.source_split_heads = split_heads.pop()
+                self._native_mqsmla_entry = _load_native_mqsmla_entry()
         self.sparse_attn_metadata_ops = torch.ops.cann_ops_transformer.ds41.mixed_quant_sparse_flash_mla_metadata
         from cann_ops_transformer.ops.ds41 import (
             quant_lightning_indexer_metadata,
@@ -2726,12 +2784,15 @@ class DeepseekV41ForCausalLM(DeepseekV41PreTrainedModel):
         self._initialize_attention_projections()
 
         # Fixed inference weights: gather once, before warm-up and graph capture.
+        split_any = False
         for module in self.modules():
+            split_any = split_any or getattr(module, "split_q_heads", False)
             needs_full_attn_sink = (
                 isinstance(module, Attention)
                 and module.use_separate_mla
                 and module.is_mla_rank
                 and module.attn_tp_size > 1
+                and not getattr(module, "split_q_heads", False)
             )
             if needs_full_attn_sink:
                 module.full_attn_sink = module.attn_sink.new_empty(module.n_heads)
@@ -2739,7 +2800,6 @@ class DeepseekV41ForCausalLM(DeepseekV41PreTrainedModel):
                     module.full_attn_sink, module.attn_sink.detach().contiguous(),
                     group=self.comm_manager.get_group(module.attn_group_name),
                 )
-
         # Skip draft model instances (e.g. DSpark passes is_dspark=True and has no shared compressed layers).
         if not self.is_dspark and use_mega_mla(self.infer_config):
             self._initialize_mega_mla()
@@ -2759,6 +2819,9 @@ class DeepseekV41ForCausalLM(DeepseekV41PreTrainedModel):
         if use_mega_mla_continuous(self.infer_config) and not self.is_dspark:
             from .modules.mega_mla_continuous import initialize_mega_mla_continuous
             initialize_mega_mla_continuous(self)
+        if split_any:
+            namespace = getattr(self, "graph_cache_namespace", "dsv41")
+            self.graph_cache_namespace = f"{namespace}_qhead_h{self.source_split_heads}"
         if not self.is_dspark:
             self._initialize_mega_modules()
 
@@ -3013,24 +3076,47 @@ class DeepseekV41ForCausalLM(DeepseekV41PreTrainedModel):
                 for ratio in ratios:
                     attention_type = "win" if ratio == 0 else f"c{ratio}a"
                     cmp_topk_length = cur_metadata["cmp_topk_length_by_ratio"][str(ratio)]
+                    head_variants = [(False, self.config.num_attention_heads)]
+                    if ratio > 0 and self.source_split_heads:
+                        head_variants.append((True, self.source_split_heads))
 
-                    metadata = self.sparse_attn_metadata_ops(
-                        ori_topk_length=win_topk_length,
-                        cmp_topk_length=cmp_topk_length,
-                        cu_seqlens_q=cur_metadata["cu_seq_lens_q"],
-                        # TODO: Support TP-sharded query heads in sparse attention metadata.
-                        num_heads_q=self.config.num_attention_heads,
-                        num_heads_kv=1,
-                        head_dim=self.config.head_dim,
-                        quant_mode=1,
-                        layout_q="TND",
-                        layout_kv="PA_BBND",
-                        has_ori_kv=True,
-                        has_cmp_kv=ratio > 0,
-                    )
-                    metadata = metadata.to(device, non_blocking=True)
-                    cur_metadata["kernel_metadata"][f"{attention_type}_metadata"] = metadata
-                    record_stream(enable_metadata_multi_streams, metadata, main_stream)
+                    for is_local_q, num_heads_q in head_variants:
+                        if is_local_q:
+                            metadata = self._native_mqsmla_entry[1](
+                                ori_topk_length=win_topk_length,
+                                cmp_topk_length=cmp_topk_length,
+                                cu_seqlens_q=cur_metadata["cu_seq_lens_q"],
+                                seqused_ori_kv=cur_metadata["actual_seq_k"],
+                                seqused_cmp_kv=cur_metadata["compressed_seq_lens"][str(ratio)],
+                                num_heads_q=num_heads_q,
+                                num_heads_kv=1,
+                                head_dim=self.config.head_dim,
+                                quant_mode=1,
+                                ori_topk=cur_metadata["win_sparse_indices"].shape[-1],
+                                cmp_topk=self.config.index_topk,
+                                layout_q="TND",
+                                layout_kv="PA_BBND",
+                                has_ori_kv=True,
+                                has_cmp_kv=True,
+                            )
+                        else:
+                            metadata = self.sparse_attn_metadata_ops(
+                                ori_topk_length=win_topk_length,
+                                cmp_topk_length=cmp_topk_length,
+                                cu_seqlens_q=cur_metadata["cu_seq_lens_q"],
+                                num_heads_q=num_heads_q,
+                                num_heads_kv=1,
+                                head_dim=self.config.head_dim,
+                                quant_mode=1,
+                                layout_q="TND",
+                                layout_kv="PA_BBND",
+                                has_ori_kv=True,
+                                has_cmp_kv=ratio > 0,
+                            )
+                        metadata = metadata.to(device, non_blocking=True)
+                        suffix = f"_h{num_heads_q}" if is_local_q else ""
+                        cur_metadata["kernel_metadata"][f"{attention_type}{suffix}_metadata"] = metadata
+                        record_stream(enable_metadata_multi_streams, metadata, main_stream)
 
             # Layer 0 only needs sparse-attention metadata.  Let it start
             # before the independent Indexer metadata is completed.

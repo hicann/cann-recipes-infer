@@ -43,13 +43,12 @@ class AttnPrologueBackend:
 
         if (attention.mm_quant_mode != "w8a8mxfloat8"
                 or (attention.dim, attention.q_lora_rank, attention.head_dim) != (5120, 1280, 512)
-                or attention.q_num_heads != 64):
-            raise ValueError("Fused attn_prologue requires H64, MXFP8 and H/R/D=5120/1280/512")
+                or attention.q_num_heads not in (16, 64)):
+            raise ValueError("Fused attn_prologue requires H16/H64, MXFP8 and H/R/D=5120/1280/512")
         self.win_cache_dim = get_kv_cache_dim(attention.head_dim)
         self.heads = attention.q_num_heads
         self.rank = attention.q_lora_rank
         self.rope_key = "win" if attention.attention_type == "win" else "comp"
-        self.key = f"{role}_layer{attention.layer_idx}"
         self.prepare = prepare_attn_prologue
         self.norm_eps = attention.eps
         self.rope_width = attention.rope_head_dim
@@ -59,6 +58,8 @@ class AttnPrologueBackend:
             attention.q_norm.weight.detach().float().contiguous(),
             attention.kv_norm.weight.detach().float().contiguous(),
         )
+        # Include the head count so H16 and H64 persistent graph backends do not collide.
+        self.key = f"{role}_layer{attention.layer_idx}_h{self.heads}"
         self._staging = {}
         self.instances = {}
         _BACKENDS[self.key, weights[0].device] = self
@@ -79,7 +80,7 @@ class AttnPrologueBackend:
                 raise RuntimeError("attn_prologue must be warmed up for this shape/cache before capture")
             prepared = self.prepare(*self.operands, token_count=tokens, rope_width=self.rope_width)
 
-        q, qr, _ = prepared.run(
+        q, qr, _, _ = prepared.run(
             payload, scales,
             sin.reshape(tokens, self.rope_width).float().contiguous(),
             cos.reshape(tokens, self.rope_width).float().contiguous(),
