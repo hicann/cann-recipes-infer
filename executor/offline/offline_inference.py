@@ -15,7 +15,7 @@
 
 """Offline batch inference entrypoint using Scheduler and ExecutionEngine."""
 
-from typing import List, Optional, Tuple
+from typing import List, Optional, Sequence, Tuple, Union
 import logging
 
 import torch
@@ -208,9 +208,6 @@ class OfflineInference:
         if self.engine.mm_embedding_store is not None:
             self.engine.mm_embedding_store.clear()
 
-        parallel_config = self.infer_config.parallel_config
-        enable_cp = parallel_config.cp_size > 1
-
         batch_prompt = prompts[0]
         if isinstance(batch_prompt, str):
             batch_prompt = [{"role": "user", "content": batch_prompt}]
@@ -219,6 +216,14 @@ class OfflineInference:
         )
         prompt_map = {request_id: batch_prompt for request_id in request_ids}
 
+        return self._execute_batch(request_ids, prompt_map)
+
+    def _execute_batch(
+        self,
+        request_ids: List[int],
+        prompt_map: dict[int, List[dict]],
+    ) -> tuple[List[GenerationOutput], Optional[dict], List[float]]:
+        """Run the shared P->D loop and collect its completed requests."""
         # Run scheduling loop until all requests complete
         while True:
             phase = self._negotiate_phase()
@@ -231,6 +236,8 @@ class OfflineInference:
             if self._sync_phase_stall(phase, local_has_work and not did_run):
                 break
 
+        parallel_config = self.infer_config.parallel_config
+        enable_cp = parallel_config.cp_size > 1
         # Collect results (only for original requests, not padded ones)
         results = []
         # Store backend-neutral speculative decoding statistics.
@@ -323,6 +330,41 @@ class OfflineInference:
             ))
 
         return results, speculative_stats, batch_infer_time
+
+    def generate_batch(
+        self,
+        prompts: Sequence[Union[str, List[dict]]],
+        sampling_params: Optional[Union[SamplingParams, Sequence[SamplingParams]]] = None,
+    ) -> tuple[List[GenerationOutput], Optional[dict], List[float]]:
+        """Generate one physical batch with one independent request per prompt."""
+        if not prompts:
+            logger.warning(
+                "no prompts on this rank; returning early. If other DP ranks have work, "
+                "phase negotiation will stall.")
+            return [], None, []
+        self.scheduler.reset()
+        if self.engine.mm_embedding_store is not None:
+            self.engine.mm_embedding_store.clear()
+
+        request_prompts = [
+            [{"role": "user", "content": prompt}] if isinstance(prompt, str) else prompt
+            for prompt in prompts
+        ]
+        if sampling_params is None or isinstance(sampling_params, SamplingParams):
+            request_sampling = [sampling_params] * len(request_prompts)
+        else:
+            request_sampling = list(sampling_params)
+            if len(request_sampling) != len(request_prompts):
+                raise ValueError(
+                    f"sampling parameter count={len(request_sampling)} "
+                    f"does not match prompt count={len(request_prompts)}"
+                )
+        request_ids = [
+            self.scheduler.add_request(prompt=prompt, sampling_params=params)
+            for prompt, params in zip(request_prompts, request_sampling)
+        ]
+        prompt_map = dict(zip(request_ids, request_prompts))
+        return self._execute_batch(request_ids, prompt_map)
 
     def _negotiate_phase(self) -> Optional[str]:
         """Choose one phase for all DP/TP ranks in this offline step."""

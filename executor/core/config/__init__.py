@@ -19,6 +19,7 @@ from .comm_manager import CommManager
 from .inference_config import (
     DataConfig,
     DisaggConfig,
+    EvalConfig,
     InferenceConfig,
     ModelConfig,
     ParallelConfig,
@@ -31,6 +32,7 @@ __all__ = [
     "CommManager",
     "DataConfig",
     "DisaggConfig",
+    "EvalConfig",
     "InferenceConfig",
     "ModelConfig",
     "ParallelConfig",

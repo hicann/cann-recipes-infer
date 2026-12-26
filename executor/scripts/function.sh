@@ -1,11 +1,17 @@
 # coding=utf-8
 # Copyright (c) 2025 Huawei Technologies Co., Ltd.
-# This program is free software, you can redistribute it and/or modify it under the terms and conditions of
-# CANN Open Software License Agreement Version 2.0 (the "License").
-# Please refer to the License for details. You may not use this file except in compliance with the License.
-# THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND, EITHER EXPRESS OR IMPLIED,
-# INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
-# See LICENSE in the root of the software repository for the full text of the License.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
 
 #!/bin/bash
 function launch()
@@ -31,7 +37,7 @@ function check_launch()
             pattern='python.*[ /]server\.py.*--role decode'
         fi
     else
-        pattern='python.*[ /](infer|server)\.py'
+        pattern='python.*[ /](infer|server|eval_offline)\.py'
     fi
 
     if command -v pgrep >/dev/null 2>&1; then
@@ -303,12 +309,20 @@ function launch_infer_task()
         return
     fi
 
-    # Offline mode
-    INFER_PATH=${PARENT_PARENT_DIR}/models/${MODEL_DIR}/infer.py
-    if [ ! -f "${INFER_PATH}" ]; then
-        INFER_PATH="${PARENT_PARENT_DIR}/executor/offline/infer.py"
+    # Offline inference and offline EvalScope evaluation.
+    if [ "$mode" = "offline_eval" ]; then
+        INFER_PATH=${PARENT_PARENT_DIR}/benchmark/evalscope_scripts/offline/eval_offline.py
+        EXTRA_ARGS=(--yaml-file-path="${YAML}")
+        [ -n "${DATASETS}" ] && EXTRA_ARGS+=(--datasets="${DATASETS}")
+        [ -n "${DATASET_LOCAL_PATH}" ] && EXTRA_ARGS+=(--dataset-local-path="${DATASET_LOCAL_PATH}")
+        [ -n "${LIMIT}" ] && EXTRA_ARGS+=(--limit="${LIMIT}")
+    else
+        INFER_PATH=${PARENT_PARENT_DIR}/models/${MODEL_DIR}/infer.py
+        if [ ! -f "${INFER_PATH}" ]; then
+            INFER_PATH="${PARENT_PARENT_DIR}/executor/offline/infer.py"
+        fi
+        EXTRA_ARGS=()
     fi
-    EXTRA_ARGS=()
 
     cores=`cat /proc/cpuinfo|grep "processor" |wc -l`
     avg_core_per_rank=`expr $cores \/ $MA_NUM_GPUS`
@@ -321,7 +335,12 @@ function launch_infer_task()
         cmdopt=$start"-"$end
         export LOCAL_RANK=$i
         export RANK_ID=$(expr $i + $RANK_OFFSET)
-        cmd=(taskset -c "$cmdopt" python3 "${INFER_PATH}" --yaml_file_path="${YAML}" "${EXTRA_ARGS[@]}")
+        export RANK=$RANK_ID
+        if [ "$mode" = "offline_eval" ]; then
+            cmd=(taskset -c "$cmdopt" python3 "${INFER_PATH}" "${EXTRA_ARGS[@]}")
+        else
+            cmd=(taskset -c "$cmdopt" python3 "${INFER_PATH}" --yaml_file_path="${YAML}" "${EXTRA_ARGS[@]}")
+        fi
         if [ $i -eq 0 ] && [[ $LAUNCH_MODE -ne 1 ]];then
             "${cmd[@]}" 2>&1 | tee ${WORK_DIR}/${RES_PATH}/log_${LOCAL_RANK}.log &
         else

@@ -27,12 +27,15 @@ source "${SET_ENV_ABS_PATH}"
 
 # Set defaults here (edit directly) or override via command-line args (--model / --mode / --pd-role / --yaml).
 MODEL="deepseek_r1"                           # model directory name under models/ (e.g. deepseek_r1, qwen3_moe, gpt_oss)
-MODE="offline"                                 # inference mode: "online" (prefill-decode disaggregation), or offline
+MODE="offline"                                 # inference mode: "online" (prefill-decode disaggregation), offline, or offline_eval
 PD_ROLE=""                                     # required when MODE=online: prefill / decode
 YAML_FILE="decode_r1_rank_16_16ep_a8w8.yaml"   # required when MODE!=online: yaml filename under models/<MODEL>/config/
 P_YAML_NAME=""                                 # optional, overrides prefill yaml name (default: ${MODEL}_pd/prefill.yaml)
 D_YAML_NAME=""                                 # optional, overrides decode yaml name (default: ${MODEL}_pd/decode.yaml)
 ENGINE_BACKEND=""                              # optional, KV-transfer backend: memfabric | mooncake. Empty -> server.py default
+DATASETS=""
+DATASET_LOCAL_PATH=""
+LIMIT=""
 
 # Parse --key value arguments (overrides defaults above).
 while [[ $# -gt 0 ]]; do
@@ -44,10 +47,14 @@ while [[ $# -gt 0 ]]; do
         --p-yaml-name) P_YAML_NAME="$2";    shift 2 ;;
         --d-yaml-name) D_YAML_NAME="$2";    shift 2 ;;
         --engine-backend) ENGINE_BACKEND="$2"; shift 2 ;;
+        --datasets) DATASETS="$2"; shift 2 ;;
+        --dataset-local-path) DATASET_LOCAL_PATH="$2"; shift 2 ;;
+        --limit) LIMIT="$2"; shift 2 ;;
         -h|--help)
-            echo "Usage: $0 --model <name> --mode <online|offline> [--pd-role <role>] [--yaml <file>] [--p-yaml-name <name>] [--d-yaml-name <name>] [--engine-backend <backend>]"
+            echo "Usage: $0 --model <name> --mode <online|offline|offline_eval> [options]"
             echo ""
             echo "  offline: $0 --model qwen3_moe --yaml qwen3_235b_16tp.yaml"
+            echo "  offline_eval: $0 --model qwen3_moe --mode offline_eval --yaml qwen3_235b_16tp.yaml --datasets math_500 --limit 10"
             echo "  online:  $0 --model deepseek_r1 --mode online --pd-role prefill"
             echo "  online (custom yaml): $0 --model deepseek_r1 --mode online --pd-role prefill --p-yaml-name my_prefill.yaml --d-yaml-name my_decode.yaml"
             echo "  online (mooncake KV transfer): $0 --model gpt_oss --mode online --pd-role prefill --engine-backend mooncake"
@@ -75,6 +82,7 @@ if [ "$MODE" = "online" ]; then
 else
     export YAML="${YAML_PARENT_PATH}/${YAML_FILE}"
 fi
+export DATASETS DATASET_LOCAL_PATH LIMIT
 
 python3 "${VALIDATE_ABS_PATH}" \
     --models-root "${SCRIPT_PATH}/../../models" \
@@ -87,6 +95,8 @@ python3 "${VALIDATE_ABS_PATH}" \
 
 if [ "$MODE" = "online" ]; then
     echo "====================> launch online inference (model=${MODEL}, role=${PD_ROLE})"
+elif [ "$MODE" = "offline_eval" ]; then
+    echo "====================> launch offline EvalScope evaluation (model=${MODEL}, yaml=${YAML_FILE})"
 else
     echo "====================> launch offline inference (model=${MODEL}, yaml=${YAML_FILE})"
 fi

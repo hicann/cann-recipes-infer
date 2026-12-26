@@ -618,6 +618,26 @@ class DisaggConfig:
 
 
 @dataclass
+class EvalConfig:
+    """Configuration for optional offline dataset evaluation."""
+
+    enable: bool = False
+    backend: Literal["offline", "online"] = "offline"
+    datasets: str = ""
+    dataset_local_path: str = ""
+
+    @classmethod
+    def from_dict(cls, values: dict | None) -> "EvalConfig":
+        values = values or {}
+        result = cls(**{key: values[key] for key in (
+            "enable", "backend", "datasets", "dataset_local_path",
+        ) if key in values})
+        if result.backend not in ("offline", "online"):
+            raise ValueError(f"unsupported evaluation backend: {result.backend}")
+        return result
+
+
+@dataclass
 class InferenceConfig:
     """Unified inference configuration loaded from YAML with structured access."""
     # Nested configuration objects
@@ -627,6 +647,7 @@ class InferenceConfig:
     scheduler_config: SchedulerConfig
     disagg_config: DisaggConfig = field(default_factory=DisaggConfig)
     speculative_config: SpeculativeConfig | None = None
+    eval_config: EvalConfig = field(default_factory=EvalConfig)
 
     def __post_init__(self):
         if self.speculative_config is None:
@@ -697,6 +718,7 @@ class InferenceConfig:
             ),
             scheduler_config=SchedulerConfig.from_dict(yaml_dict.get("scheduler_config", {})),
             disagg_config=disagg_config or DisaggConfig(),
+            eval_config=EvalConfig.from_dict(yaml_dict.get("eval_config")),
         )
         infer_config._validate_attn_projection_config()
 

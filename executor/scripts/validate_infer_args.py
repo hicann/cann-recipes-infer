@@ -21,7 +21,7 @@ import sys
 from pathlib import Path
 
 
-VALID_MODES = ("online", "offline")
+VALID_MODES = ("online", "offline", "offline_eval")
 VALID_PD_ROLES = ("prefill", "decode")
 logging.basicConfig(level=logging.INFO, format="%(levelname)s: %(message)s")
 logger = logging.getLogger(__name__)
@@ -62,8 +62,11 @@ def validate_mode(mode):
 
     hint = suggest(mode, VALID_MODES)
     if hint:
-        return error(f"--mode must be online or offline, got: {mode}. Did you mean '{hint}'?")
-    return error(f"--mode must be online or offline, got: {mode}")
+        return error(
+            f"--mode must be online, offline or offline_eval, got: {mode}. "
+            f"Did you mean '{hint}'?"
+        )
+    return error(f"--mode must be online, offline or offline_eval, got: {mode}")
 
 
 def validate_file(path, label):
