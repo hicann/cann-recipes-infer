@@ -22,7 +22,6 @@
 # limitations under the License.
 
 """ PyTorch Index model."""
-from copy import copy
 from typing import Callable, List, Optional, Tuple, Union, Dict
 import weakref
 
@@ -501,17 +500,9 @@ def mega_reindex(
     table: torch.Tensor, candidates: torch.Tensor, lengths: torch.Tensor, cu_q: torch.Tensor,
     used_q: torch.Tensor, used_k: torch.Tensor, eps: float, layer_idx: int,
 ) -> torch.Tensor:
-    from ops.mega_reindex import FrontWorkspace, MegaReindexTailWorkspace, mega_reindex
-    batch = used_q.numel()
-    capacity = table.shape[1] * keys.shape[1] * 8
-    workspaces = _REINDEX_BACKENDS[layer_idx, x.device].workspaces
-    signature = (x.shape[0], batch, capacity, eps)
-    if signature not in workspaces:
-        if torch.npu.is_current_stream_capturing():
-            raise RuntimeError("Mega Reindex requires an uncaptured warmup for this shape")
-        workspaces[signature] = (FrontWorkspace(x.shape[0], x.device),
-                                 MegaReindexTailWorkspace(x.shape[0], capacity, x.device, topk=512))
-    front, tail = workspaces[signature]
+    from ops.mega_reindex import mega_reindex
+    backend = _REINDEX_BACKENDS[layer_idx, x.device]
+    front, tail = backend.get_reindex_workspace(x.shape[0], used_q.numel(), keys, table, eps)
     indices = mega_reindex(
         x, *weights, rope, keys, layout_k="PA_BBND", block_table=table,
         candidate_block_indices=candidates, candidate_block_length=lengths,
@@ -640,6 +631,30 @@ class FusedIndexer:
             raise ValueError("Indexer block table cannot cover the configured cache capacity")
         return keys, table[:, :self.pages].to(torch.int32).contiguous()
 
+    def get_reindex_workspace(self, total, batch, keys, table, eps):
+        """Reuse model-owned scratch; allocate missing specifications only outside capture."""
+        capacity = table.shape[1] * keys.shape[1] * 8
+        signature = (total, batch, capacity, eps)
+        if signature not in self.workspaces:
+            if torch.npu.is_current_stream_capturing():
+                raise RuntimeError("Prepare Mega Reindex workspaces before graph capture")
+            from ops.mega_reindex import FrontWorkspace, MegaReindexTailWorkspace
+            self.workspaces[signature] = (
+                FrontWorkspace(total, keys.device),
+                MegaReindexTailWorkspace(total, capacity, keys.device, topk=self.indexer.index_topk),
+            )
+        return self.workspaces[signature]
+
+    def prepare_reindex_workspace(self, tokens, metadata, cache):
+        """Allocate graph-owned scratch without running the operator or changing caches."""
+        if torch.npu.is_current_stream_capturing():
+            raise RuntimeError("Prepare reindex workspaces before graph capture")
+        batch = metadata["seq_used_q"].numel()
+        seq = tokens // batch
+        total = batch * (seq + seq % 2)
+        keys, table = self.combined_inputs(metadata, cache)
+        self.get_reindex_workspace(total, batch, keys, table, self.indexer.eps)
+
     def run_reindex(self, x, metadata, cache):
         """Run mega_reindex on downstream layers reusing upstream candidate blocks."""
         wait_fused_metadata(metadata)
@@ -659,20 +674,3 @@ class FusedIndexer:
     @staticmethod
     def uses_combined_cache(infer_config):
         return use_mega_compress_index_fusion(infer_config)
-
-    # Small non-zero fill for warmup activations to avoid degenerate zero-scale RMSNorm/MXFP8 paths.
-    _WARMUP_DUMMY_VALUE = 0.01
-
-    def warmup(self, x, metadata, cache, cfg):
-        """Warm up this layer Mega Full Index or Mega Reindex against a private cache."""
-        if self.indexer.is_candidate_source:
-            private = copy(cache)
-            private.indexer_qsli_cache = cache.indexer_qsli_cache.clone()
-            self.run_full_index(x, x.new_full((x.shape[0], cfg.q_lora_rank), self._WARMUP_DUMMY_VALUE),
-                                x.new_full((x.shape[0], cfg.head_dim), self._WARMUP_DUMMY_VALUE), metadata, private)
-        else:
-            if "li_candidates" not in metadata:
-                metadata["li_candidates"] = x.new_zeros((x.shape[0], 1, cfg.candidate_topk_blocks), dtype=torch.int32)
-                metadata["li_candidate_lengths"] = x.new_ones((x.shape[0], 1), dtype=torch.int32)
-            self.run_reindex(x, metadata, cache)
-        torch.npu.synchronize()

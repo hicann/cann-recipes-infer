@@ -73,7 +73,9 @@ from .modules import (DeepseekV41RMSNorm, _init_rope, DEEPSEEKV41_START_DOCSTRIN
 from .modules import Compressor, Engram, EngramLayout, NgramHashState
 from .modules.indexer import Indexer, MXFP4_VALUES_PER_BYTE, MXFP4_SCALE_GROUP_SIZE
 from .modules.common_modules import initialize_packed_null_block
-from .modules.fused_runtime import prepare_decode_metadata, register_decode_backend, warmup_decode
+from .modules.fused_runtime import (
+    get_fused_rope, prepare_decode_metadata, prepare_decode_resources, register_decode_backend,
+)
 from .modules.compressor import write_compressed_kv
 from .modules.indexer import FusedIndexer
 from .modules.registry import OpKernel, auto_import_modules
@@ -443,10 +445,8 @@ class Attention(nn.Module):
         is_ced_prefill_tail = attn_metadata.get("is_ced_prefill_tail", False)
         if not attn_metadata["is_prefill"] and self.attn_prologue_backend is not None:
             backend = self.attn_prologue_backend
-            cos, sin = attn_metadata["cos_sin"][backend.rope_key]
-            qr, q = backend.run(x, cos, sin, attn_metadata["cache_slot_mapping"]["win_kv"],
-                                kv_cache.win_kv, attn_metadata.get("prologue_rope"))
-            return kv_cache.win_kv, qr, q
+            cos, sin = get_fused_rope(attn_metadata, backend.rope_key)
+            return backend.run(x, cos, sin, attn_metadata["cache_slot_mapping"]["win_kv"], kv_cache.win_kv)
         if attn_metadata["is_prefill"] and self.cp_size > 1 and not is_ced_prefill_tail:
             return self.compute_win_cache_cp(x, kv_cache, attn_metadata)
         # The recipe Linear modules handle their own weight/activation quantization.
@@ -947,8 +947,9 @@ class Attention(nn.Module):
     def send_decode_prologue(self, x, metadata, cache):
         backend = self.attn_prologue_backend
         if backend is not None:
-            cos, sin = metadata["cos_sin"][backend.rope_key]
-            rows, _, q = backend.run_staged(x, cos, sin, metadata.get("prologue_rope"))
+            cos, sin = get_fused_rope(metadata, backend.rope_key)
+            staging, _, q = backend.run(x, cos, sin)
+            rows = staging.view(x.shape[0], backend.win_cache_dim)
         else:
             # Form contiguous packed rows without scattering into the peer's unused cache.
             qr = self.q_norm(self.wq_a(x))
@@ -1485,7 +1486,7 @@ class DeepseekV41Model(DeepseekV41PreTrainedModel):
             if not name.startswith(field):
                 continue
             key = layer_idx if scope is _Scope.PER_LAYER else self.layer_to_source.get(layer_idx, layer_idx)
-            if getattr(self, "decode_backend_warmups", None) and field in ("win_kv", "cmp_cache"):
+            if getattr(self, "decode_backends", None) and field in ("win_kv", "cmp_cache"):
                 initialize_packed_null_block(tensor, self.head_dim, compressed=(field == "cmp_cache"))
             store[key] = tensor
             targets = self.source_to_layers.get(key, [key]) if scope is _Scope.SHARED else [key]
@@ -2181,8 +2182,7 @@ class DeepseekV41Model(DeepseekV41PreTrainedModel):
         else:
             cos_sin = self.generate_cos_sin(attn_metadata, hidden_states)
             attn_metadata.update({'cos_sin': cos_sin})
-        if not is_prefill and getattr(self, "decode_backend_warmups", None):
-            attn_metadata["prologue_rope"] = {}
+        if not is_prefill and getattr(self, "decode_backends", None):
             prepare_decode_metadata(self, attn_metadata)
 
         residual = None
@@ -2476,7 +2476,7 @@ class DeepseekV41ForCausalLM(DeepseekV41PreTrainedModel):
             else:
                 sparse_ratios.add(attention.compress_ratio)
         self.decode_sparse_metadata_ratios = tuple(ratio for ratio in (0, 2, 1) if ratio in sparse_ratios)
-        register_decode_backend(self, f"mega_mla_{strategy}", MegaMlaBackend.warmup,
+        register_decode_backend(self, f"mega_mla_{strategy}",
                                 rope_specs=rope_specs, prepare=MegaMlaBackend.prepare_metadata)
 
     @staticmethod
@@ -3275,15 +3275,22 @@ class DeepseekV41ForCausalLM(DeepseekV41PreTrainedModel):
                 has_mega = True
         if has_mega:
             prepare = FusedIndexer.prepare_consumer_metadata if has_reindex else None
-            register_decode_backend(self, "mega_compressor_indexer", self._warmup_mega_layer,
-                                    rope_specs=rope_specs, prepare=prepare, needs_metadata=True)
+            register_decode_backend(self, "mega_compressor_indexer", rope_specs=rope_specs,
+                                    prepare=prepare, prepare_resources=self._prepare_mega_resources)
 
     @staticmethod
-    def _warmup_mega_layer(attention, cache, x, metadata):
-        if attention.compressor is not None and attention.compressor.use_mega_compressor:
-            attention.compressor.warmup_mega(x, metadata, cache)
-        if attention.indexer is not None and attention.indexer.fused is not None:
-            attention.indexer.fused.warmup(x, metadata, cache, attention.config)
+    def _prepare_mega_resources(owner, metadata):
+        tokens = metadata["position_ids"].numel()
+        batch = metadata["seq_used_q"].numel()
+        for layer in owner.model.layers:
+            attention = layer.attn
+            cache = owner.model.kv_cache_by_layer[attention.layer_idx]
+            if attention.compressor is not None and attention.compressor.use_mega_compressor:
+                attention.compressor.prepare_mega_program(batch, cache)
+            if attention.indexer is not None and attention.indexer.fused is not None:
+                fused = attention.indexer.fused
+                if not fused.indexer.is_candidate_source:
+                    fused.prepare_reindex_workspace(tokens, metadata, cache)
 
     def preprocess_mega_decode_inputs(self, model_inputs, is_prefill=False, **kwargs):
         model_inputs = DeepseekV41ForCausalLM.preprocess_model_inputs(self, model_inputs, is_prefill, **kwargs)
@@ -3291,15 +3298,11 @@ class DeepseekV41ForCausalLM(DeepseekV41PreTrainedModel):
         if is_prefill:
             metadata["use_mega_mla_continuous"] = False
             return model_inputs
-        from .modules.mega_mla_continuous import QUERY_ROW_ALIGNMENT, warmup_mega_mla_continuous
+        from .modules.mega_mla_continuous import QUERY_ROW_ALIGNMENT
 
         # Position IDs contain one entry per packed query row, including decode padding.
         query_rows = metadata["position_ids"].numel()
         metadata["use_mega_mla_continuous"] = query_rows > 0 and query_rows % QUERY_ROW_ALIGNMENT == 0
-        # The runner warms Decode with the configured padded batch and KV page tables.
-        if (metadata["use_mega_mla_continuous"] and self.mega_mla_continuous_layers
-                and model_inputs["forward_metadata"].is_warm_up):
-            warmup_mega_mla_continuous(self, metadata, query_rows)
         return model_inputs
 
     def preprocess_model_inputs(self, model_inputs: Dict, is_prefill=False, **kwargs):
@@ -3325,10 +3328,10 @@ class DeepseekV41ForCausalLM(DeepseekV41PreTrainedModel):
             attn_metadata["mhc_contexts"] = contexts
         model_inputs["attn_metadata"] = attn_metadata
         model_inputs.pop("batch", None)
-        if (is_decode and not self.is_dspark and getattr(self.model, "decode_backend_warmups", None)
+        if (is_decode and not self.is_dspark and getattr(self.model, "decode_resource_steps", None)
                 and self.infer_config.model_config.exe_mode == "npugraph_ex"
                 and model_inputs["forward_metadata"].is_warm_up):
-            warmup_decode(self, model_inputs)
+            prepare_decode_resources(self, model_inputs)
         return model_inputs
 
     def forward(
@@ -3608,6 +3611,12 @@ class DeepseekV41ForCausalLM(DeepseekV41PreTrainedModel):
         if use_epilogue:
             from .modules.attn_epilogue import AttnEpilogueBackend
         role = "draft" if self.is_dspark else "target"
+        rope_specs = set()
+        prologue_batches = {self.batch_size_per_rank}
+        if self.is_dspark and self.cp_size > 1 and self.disagg_mode != "DECODE":
+            prologue_batches.add(self.infer_config.scheduler_config.cp_mini_batch)
+        query_len = (self.config.dspark_block_size if self.is_dspark
+                     else 1 + self.infer_config.speculative_config.num_speculative_tokens)
 
         for layer in self.model.layers:
             attention = layer.attn
@@ -3625,21 +3634,13 @@ class DeepseekV41ForCausalLM(DeepseekV41PreTrainedModel):
             if (use_prologue and is_standalone_prologue_layer
                     and attention.runs_decode_prologue):
                 attention.attn_prologue_backend = AttnPrologueBackend(attention, role)
+                for batch in sorted(prologue_batches):
+                    attention.attn_prologue_backend.prepare(batch * query_len)
+                rope_specs.add((attention.attn_prologue_backend.rope_key, False))
             if use_epilogue and supports_fused_epilogue and attention.is_mla_rank:
                 attention.attn_epilogue_backend = AttnEpilogueBackend(attention)
-        register_decode_backend(self, f"prologue_{prologue}_epilogue_{epilogue}",
-                                self._warmup_attention_projections, needs_metadata=False)
-
-    @staticmethod
-    def _warmup_attention_projections(attention, cache, x, metadata):
-        """Trigger eager JIT compile and runtime buffer init before npugraph_ex capture."""
-        if attention.attn_prologue_backend is not None:
-            if attention.li_on_mla_card:
-                attention.attn_prologue_backend.warmup_staged(x.shape[0], x.device)
-            else:
-                attention.attn_prologue_backend.warmup(x.shape[0], cache.win_kv)
-        if attention.attn_epilogue_backend is not None:
-            attention.attn_epilogue_backend.warmup(x.shape[0])
+                rope_specs.add((attention.attn_epilogue_backend.rope_key, False))
+        register_decode_backend(self, f"prologue_{prologue}_epilogue_{epilogue}", rope_specs=rope_specs)
 
     def offload_weights(self):
         if not self.enable_engram_offload:

@@ -14,11 +14,11 @@ _BACKENDS = weakref.WeakValueDictionary()
 
 
 def _projection(layer):
-    # Recipe stores [K, N] and [K/64, N, 2]. The DSL expects [N, K] NZ and [N, K/64, 2] ND.
+    # Recipe weights/scales are [K,N]/[K/64,N,2]; prepare takes [N,K]/[N,K/64,2].
     weight = torch_npu.npu_format_cast(layer.weight.detach(), torch_npu.Format.ND)
     weight = torch_npu.npu_format_cast(weight.t().contiguous(), torch_npu.Format.FRACTAL_NZ)
-    scale = layer.weight_scale.detach().transpose(0, 1).contiguous().view(torch.float8_e8m0fnu)
-    return weight, scale
+    scale = layer.weight_scale.detach().view(torch.uint8).transpose(0, 1).contiguous()
+    return weight, scale.view(torch.float8_e8m0fnu)
 
 
 @torch.library.custom_op("dsv41::standalone_attn_prologue", mutates_args=("cache",))
@@ -49,7 +49,7 @@ class AttnPrologueBackend:
         self.heads = attention.q_num_heads
         self.rank = attention.q_lora_rank
         self.rope_key = "win" if attention.attention_type == "win" else "comp"
-        self.prepare = prepare_attn_prologue
+        self._prepare = prepare_attn_prologue
         self.norm_eps = attention.eps
         self.rope_width = attention.rope_head_dim
         weights, scales = zip(*(_projection(layer) for layer in (attention.wq_a, attention.wq_b, attention.wkv)))
@@ -64,35 +64,35 @@ class AttnPrologueBackend:
         self.instances = {}
         _BACKENDS[self.key, weights[0].device] = self
 
+    def prepare(self, tokens):
+        """Bind weights and allocate persistent scratch without executing Prologue."""
+        if tokens not in self.instances:
+            if torch.npu.is_current_stream_capturing():
+                raise RuntimeError("attn_prologue resources must be prepared before graph capture")
+            self.instances[tokens] = self._prepare(
+                *self.operands, token_count=tokens, rope_width=self.rope_width)
+        return self.instances[tokens]
+
     def execute(self, x, cos, sin, slots, cache):
         if (cache.element_size() != 1 or cache.shape[-1] != self.win_cache_dim
                 or not cache.is_contiguous()):
             raise ValueError(
                 "attn_prologue requires contiguous FP8 window KV with BF16 scales, "
                 f"{self.win_cache_dim} bytes per row")
+        prepared = self.prepare(x.shape[0])
         payload, scales = torch_npu.npu_dynamic_mx_quant(x, dst_type=torch.float8_e4m3fn)
-        scales = scales.view(torch.float8_e8m0fnu)
-        tokens = x.shape[0]
-        key = (tokens, cache.shape)
-        prepared = self.instances.get(key)
-        if prepared is None:
-            if torch.npu.is_current_stream_capturing():
-                raise RuntimeError("attn_prologue must be warmed up for this shape/cache before capture")
-            prepared = self.prepare(*self.operands, token_count=tokens, rope_width=self.rope_width)
-
         q, qr, _, _ = prepared.run(
-            payload, scales,
-            sin.reshape(tokens, self.rope_width).float().contiguous(),
-            cos.reshape(tokens, self.rope_width).float().contiguous(),
-            slots.reshape(tokens).to(torch.int64).contiguous(), cache.view(torch.uint8),
+            payload, scales.view(torch.float8_e8m0fnu), sin, cos, slots, cache.view(torch.uint8),
             norm_eps=self.norm_eps,
         )
-        self.instances[key] = prepared
         return qr, q
 
-    def run(self, x, cos, sin, slots, cache, rope_cache=None):
-        return standalone_attn_prologue(
+    def run(self, x, cos, sin, slots=None, cache=None):
+        if cache is None:
+            cache, slots = self.staging_buffers(x.shape[0], x.device)
+        qr, q = standalone_attn_prologue(
             x, cos, sin, slots, cache, self.key, self.heads, self.rank)
+        return cache, qr, q
 
     def staging_buffers(self, tokens, device):
         if tokens not in self._staging:
@@ -101,22 +101,3 @@ class AttnPrologueBackend:
                 torch.arange(tokens, dtype=torch.int64, device=device),
             )
         return self._staging[tokens]
-
-    def run_staged(self, x, cos, sin, rope_cache=None):
-        staging, slots = self.staging_buffers(x.shape[0], x.device)
-        qr, q = self.run(x, cos, sin, slots, staging, rope_cache)
-        return staging.view(x.shape[0], self.win_cache_dim), qr, q
-
-    def warmup_staged(self, tokens, device):
-        staging, _ = self.staging_buffers(tokens, device)
-        self.warmup(tokens, staging)
-
-    def warmup(self, tokens, cache):
-        if (tokens, cache.shape) in self.instances:
-            return
-        x = torch.zeros((tokens, 5120), dtype=torch.bfloat16, device=cache.device)
-        cos = torch.ones((tokens, 1, 1, self.rope_width), dtype=torch.float32, device=cache.device)
-        sin = torch.zeros_like(cos)
-        slots = torch.full((tokens,), -1, dtype=torch.int64, device=cache.device)
-        self.run(x, cos, sin, slots, cache)
-        torch.npu.synchronize()

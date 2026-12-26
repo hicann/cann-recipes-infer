@@ -106,11 +106,10 @@ def _source_attention(
     return out, gathered.view(q.shape[0], cmp_idx.shape[-1], *compressed.shape[-2:]), lengths
 
 
-def allocate_gathered_kv(compressed, tokens, topk, *, zero=False):
-    allocate = compressed.new_zeros if zero else compressed.new_empty
+def allocate_gathered_kv(compressed, tokens, topk):
     return (
-        allocate((tokens, topk, *compressed.shape[-2:]), dtype=torch.uint8),
-        allocate((tokens,), dtype=torch.int32),
+        compressed.new_empty((tokens, topk, *compressed.shape[-2:]), dtype=torch.uint8),
+        compressed.new_empty((tokens,), dtype=torch.int32),
     )
 
 
@@ -319,39 +318,6 @@ class MegaMlaContinuousBackend:
             cache_seqlens=step["used_win"], grid=self.grid,
             dynamic_t=self.dynamic_t and x.shape[0] <= DYNAMIC_PROFILE_MAX_QUERY_ROWS,
         )
-
-    def warmup(self, x, metadata, window, compressed):
-        if self.is_producer:
-            q = x.new_zeros((x.shape[0], *self.query_shape))
-            indices = torch.zeros((x.shape[0], self.topk), dtype=torch.int32, device=x.device)
-            self.produce(q, metadata, window, compressed, indices)
-            torch.npu.synchronize()
-            return
-        # Standalone kernel warmup skips the source layer on the prologue peer.
-        step = metadata["mega_mla_continuous_inputs"]
-        if "compressed" not in step:
-            step["compressed"] = allocate_gathered_kv(compressed, x.shape[0], self.topk, zero=True)
-        self.run(x, metadata, window)
-        torch.npu.synchronize()
-
-
-def warmup_mega_mla_continuous(owner, metadata, query_rows):
-    """Compile Gather FA and Mega MLA Continuous variants before graph capture can invoke them."""
-    if not owner.mega_mla_continuous_layers:
-        return
-    if torch.npu.is_current_stream_capturing():
-        raise RuntimeError("Mega MLA Continuous warmup must run before graph capture")
-    metadata = dict(metadata)
-    x = torch.zeros((query_rows, owner.config.hidden_size), dtype=torch.bfloat16,
-                    device=metadata["position_ids"].device)
-    metadata["cos_sin"] = owner.model.generate_cos_sin(metadata, x)
-    # Negative slots let every reuse layer warm up against its live KV layout without writing it.
-    slots = x.new_full((query_rows,), -1, dtype=torch.int32)
-    prepare_source_inputs(metadata, owner.model.mega_mla_continuous_source_query_shapes, slots)
-    for layer_idx in owner.mega_mla_continuous_layers:
-        backend = owner.model.layers[layer_idx].attn.mega_mla_continuous_backend
-        cache = owner.model.kv_cache_by_layer[layer_idx]
-        backend.warmup(x, metadata, cache.win_kv, cache.cmp_cache)
 
 
 def initialize_mega_mla_continuous(owner):

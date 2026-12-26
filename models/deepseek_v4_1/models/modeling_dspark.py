@@ -213,9 +213,8 @@ class DSparkAttention(Attention):
             draft_kv = self.norm_rope_kv(self.wkv(x), draft_rope)
             self.update_win_kv(draft_kv, pa_inputs["draft_slot_mapping"], kv_cache.win_kv)
         else:
-            _, q = self.attn_prologue_backend.run(
-                x, *draft_rope, pa_inputs["draft_slot_mapping"], kv_cache.win_kv,
-                rope_slices["prologue_rope"])
+            _, _, q = self.attn_prologue_backend.run(
+                x, *rope_slices["prologue"], pa_inputs["draft_prologue_slots"], kv_cache.win_kv)
 
         attn_output = self.sparse_attn(q, kv_cache.win_kv, None, None, attn_metadata, False)
 
@@ -653,11 +652,14 @@ class DeepseekV41DSparkModel(DeepseekV41Model):
         attn_metadata["dspark_rope_slices"] = {
             "draft": (draft_cos, draft_sin),
             "draft_neg_sin": draft_neg_sin,
-            "prologue_rope": {},
         }
-        if self.use_attn_epilogue:
-            attn_metadata["dspark_epilogue_rope"] = tuple(
+        if self.use_attn_prologue or self.use_attn_epilogue:
+            fused_draft_rope = tuple(
                 value.reshape(-1, 64).float().contiguous() for value in (draft_cos, draft_sin))
+            if self.use_attn_prologue:
+                attn_metadata["dspark_rope_slices"]["prologue"] = fused_draft_rope
+            if self.use_attn_epilogue:
+                attn_metadata["dspark_epilogue_rope"] = fused_draft_rope
         self.update_main_cache(main_x, (main_cos, main_sin), attn_metadata["dspark_pa_inputs"]["main_slot_mapping"])
         hidden_states = hidden_states.reshape(-1, hidden_states.shape[-1])
         draft_input_ids = draft_input_ids.reshape(-1)
@@ -1089,6 +1091,8 @@ class DeepseekV41DSparkProposalModel(DeepseekV41ForCausalLM):
             "main_slot_mapping": main_slot_mapping,
             "draft_slot_mapping": draft_slot_mapping,
         }
+        if self.model.use_attn_prologue:
+            attn_metadata["dspark_pa_inputs"]["draft_prologue_slots"] = draft_slot_mapping.reshape(-1).long()
 
         # Persistent cache ownership stays with the framework. Attention reads
         # a compact, fixed-shape PA view: valid context first, then ALL draft KV,
@@ -1416,24 +1420,10 @@ class DeepseekV41DSparkProposalModel(DeepseekV41ForCausalLM):
         self._validate_dspark_loaded_weights(loaded_params)
         return loaded_params
 
-    def warmup_proposal_runtime(self, tokens: int, *, warmup_epilogue: bool):
-        """Prepare draft attention for this token count and each stage's bound KV cache."""
-        if not (self.model.use_attn_prologue or (warmup_epilogue and self.model.use_attn_epilogue)):
-            return
-        for stage, layer in enumerate(self.model.layers):
-            attention = layer.attn
-            if attention.attn_prologue_backend is not None:
-                attention.attn_prologue_backend.warmup(tokens, self.model.kv_cache[stage].win_kv)
-            if warmup_epilogue and self.enable_npugraph_ex and attention.attn_epilogue_backend is not None:
-                attention.attn_epilogue_backend.warmup(tokens)
-
     def propose(self, model_inputs):
         """Run worker-prepared proposal inputs through eager or compiled execution."""
         is_prefill = model_inputs.get("is_prefill", False)
         compiled = self.compiled_forward_spec_decode
-        if not is_prefill and compiled is not None:
-            is_warm_up = getattr(get_forward_metadata(), "is_warm_up", False)
-            self.warmup_proposal_runtime(model_inputs["input_ids"].numel(), warmup_epilogue=is_warm_up)
         if is_prefill:
             return self.forward_spec(**model_inputs)
         if not self.enable_autofuse:

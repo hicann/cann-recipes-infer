@@ -22,7 +22,7 @@
 # limitations under the License.
 
 """ PyTorch Index model."""
-from copy import copy
+import weakref
 from typing import Optional, Dict
 
 import torch
@@ -52,8 +52,38 @@ def write_compressed_kv(kv, slot_mapping, cache):
     )
 
 
-# Cache of compiled Mega Compressor programs keyed by shape/layout; weights are packed once per layer.
-_COMPRESSOR_KERNELS = {}
+# Weak lookup for custom ops; each Compressor keeps its backend and native handles alive.
+_COMPRESSOR_BACKENDS = weakref.WeakValueDictionary()
+
+
+class MegaCompressorBackend:
+    """Model-owned native handles; caller resets captured graphs before close."""
+    def __init__(self, layer_idx, device):
+        self.programs = {}
+        self.closed = False
+        _COMPRESSOR_BACKENDS[device, layer_idx] = self
+
+    def prepare(self, batch, ratio, slots, eps, device):
+        from ops.mega_compressor import THDecodeHost
+        if self.closed:
+            raise RuntimeError("Mega Compressor backend is closed")
+        if torch.npu.is_current_stream_capturing():
+            raise RuntimeError("Prepare compressor programs before graph capture")
+        key = (batch, ratio, slots, eps)
+        if key not in self.programs:
+            self.programs[key] = THDecodeHost(batch, 0, ratio, slots, eps, device=device).compile()
+        return self.programs[key]
+
+    def close(self):
+        if self.closed:
+            return
+        if torch.npu.is_current_stream_capturing():
+            raise RuntimeError("Reset graphs before closing compressor owner")
+        torch.npu.synchronize()
+        for program in self.programs.values():
+            program.close()
+        self.programs.clear()
+        self.closed = True
 
 
 @torch.library.custom_op("dsv41::mega_compressor", mutates_args=("state_cache",))
@@ -62,20 +92,19 @@ def mega_compressor(
     state_block_table: torch.Tensor, cu_seqlens: torch.Tensor, seqused: torch.Tensor,
     start_pos: torch.Tensor, norm_eps: float, cmp_ratio: int, layer_idx: int,
 ) -> torch.Tensor:
-    from ops.mega_compressor import DecodePlan, THDecodeHost, compile_args
+    from ops.mega_compressor import DecodePlan
     total, batch, plan = x.shape[0], seqused.numel(), DecodePlan()
     out = x.new_zeros((min(total, total // cmp_ratio + batch), gamma.shape[-1]))
     workspace = torch.empty(plan.workspace_shape(total), device=x.device, dtype=torch.float32)
     args = (x, packed_weights, gamma, state_cache.view(-1, 1024), start_pos,
             state_block_table, workspace, out, cu_seqlens, seqused)
-    key = (x.device, layer_idx, total, batch, cmp_ratio, tuple(state_cache.shape), norm_eps)
-    program = _COMPRESSOR_KERNELS.get(key)
+    owner = _COMPRESSOR_BACKENDS.get((x.device, layer_idx))
+    if owner is None or owner.closed:
+        raise RuntimeError("Mega Compressor requires a live model-owned backend")
+    key = (batch, cmp_ratio, state_cache.shape[1], norm_eps)
+    program = owner.programs.get(key)
     if program is None:
-        if torch.npu.is_current_stream_capturing():
-            raise RuntimeError("Fused compressor requires an uncaptured warmup for this shape")
-        host = THDecodeHost(batch, total, cmp_ratio, state_cache.shape[1], norm_eps, plan, device=x.device)
-        program = compile_args(host.run, args)
-        _COMPRESSOR_KERNELS[key] = program
+        program = owner.prepare(batch, cmp_ratio, state_cache.shape[1], norm_eps, x.device)
     program(*args)
     return out
 
@@ -169,6 +198,7 @@ class Compressor(nn.Module):
         self.norm = DeepseekV41RMSNorm(self.head_dim, config.rms_norm_eps)
         self._mega_packed_weights = None
         self._mega_gamma = None
+        self._mega_backend = None
 
     def prepare_mega_weights(self):
         """Pack wkv/wgate and convert norm weight once after model weights are loaded."""
@@ -177,13 +207,15 @@ class Compressor(nn.Module):
         from ops.mega_compressor import DecodePlan, pack_weights
         self._mega_packed_weights = pack_weights(self.wkv.weight.detach(), self.wgate.weight.detach(), DecodePlan())
         self._mega_gamma = self.norm.weight.detach().to(torch.bfloat16).contiguous().view(1, self.head_dim)
+        self._mega_backend = MegaCompressorBackend(self.layer_idx, self._mega_packed_weights.device)
 
-    def warmup_mega(self, x: torch.Tensor, metadata: Dict, cache) -> None:
-        """Warm up this layer Mega Compressor against a private state_cache copy."""
-        private = copy(cache)
-        private.state_cache = cache.state_cache.clone()
-        self.compressor_prolog(x, metadata, private)
-        torch.npu.synchronize()
+    def prepare_mega_program(self, batch: int, cache) -> None:
+        """Prepare dynamic-T native handles without executing or mutating state_cache."""
+        self.prepare_mega_weights()
+        self._mega_backend.prepare(
+            batch, self.compress_ratio, cache.state_cache.shape[1],
+            self.norm.variance_epsilon, cache.state_cache.device,
+        )
 
     def update_compress_cache(
         self,

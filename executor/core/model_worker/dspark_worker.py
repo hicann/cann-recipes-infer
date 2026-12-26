@@ -173,7 +173,7 @@ class DSparkWorker(BaseSpeculativeWorker):
         if self.exe_mode == "npugraph_ex":
             from executor.utils.graph_utils import compile_model_forward
 
-            self.model.warmup_proposal_runtime(self.fused_model.batch_size * self.next_n, warmup_epilogue=True)
+            # Model preprocessing prepares decode resources before the graph call.
             parallel = self.infer_config.parallel_config
             main_namespace = getattr(main_worker.model, "graph_cache_namespace", None)
             self.fused_model.compiled_forward = compile_model_forward(

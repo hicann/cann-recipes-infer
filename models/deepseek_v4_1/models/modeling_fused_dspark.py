@@ -211,6 +211,9 @@ class DeepseekV41FusedDSparkDecode(nn.Module):
             "main_slot_mapping": slots[:, :context_len].masked_fill(~valid_context, -1),
             "draft_slot_mapping": slots[:, context_len:].masked_fill(~active_requests, -1),
         }
+        if self.draft_model.model.use_attn_prologue:
+            draft_slots = attn_metadata["dspark_pa_inputs"]["draft_slot_mapping"]
+            attn_metadata["dspark_pa_inputs"]["draft_prologue_slots"] = draft_slots.reshape(-1).long()
 
         attn_metadata["dspark_fused_fa_inputs"] = {
             "win_sparse_indices": indices.index_select(0, self.draft_rows).unsqueeze(1),

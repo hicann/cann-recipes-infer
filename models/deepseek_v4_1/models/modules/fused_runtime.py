@@ -1,6 +1,6 @@
 # Copyright (c) 2026 Huawei Technologies Co., Ltd.
 # Licensed under the Apache License, Version 2.0.
-"""Decode runtime helpers for fused RoPE caching, metadata preparation, and warmup."""
+"""Decode metadata and resource preparation without an eager operator trial run."""
 
 import torch
 
@@ -25,19 +25,20 @@ def get_fused_rope(metadata, key, half=False):
     return cache[signature]
 
 
-def register_decode_backend(owner, name, warmup, *, rope_specs=(), prepare=None, needs_metadata=True):
+def register_decode_backend(owner, name, *, rope_specs=(), prepare=None, prepare_resources=None):
     model = owner.model
-    if not hasattr(model, "decode_backend_warmups"):
-        model.decode_backend_warmups = {}
-        model.warmup_needs_metadata = False
+    if not hasattr(model, "decode_backends"):
+        model.decode_backends = set()
         model.decode_rope_specs = set()
         model.decode_metadata_steps = []
         model.decode_metadata_events = []
-    model.decode_backend_warmups[name] = warmup
-    model.warmup_needs_metadata |= needs_metadata
+        model.decode_resource_steps = []
+    model.decode_backends.add(name)
     model.decode_rope_specs.update(rope_specs)
     if prepare is not None:
         model.decode_metadata_steps.append(prepare)
+    if prepare_resources is not None:
+        model.decode_resource_steps.append(prepare_resources)
     if ((rope_specs or prepare is not None) and not model.decode_metadata_events
             and owner.enable_multi_streams and owner.infer_config.model_config.exe_mode != "ge_graph"):
         model.decode_metadata_events = [torch.npu.Event() for _ in range(2)]
@@ -66,19 +67,7 @@ def prepare_decode_metadata(model, metadata):
     metadata["fused_rope_ready"] = events[1] if enabled else None
 
 
-def warmup_decode(owner, model_inputs):
-    model = owner.model
-    metadata = dict(model_inputs["attn_metadata"])
-    x = metadata["position_ids"].reshape(-1)
-    if model.warmup_needs_metadata:
-        metadata["kernel_metadata"] = {}
-        x = torch.full((x.numel(), owner.config.hidden_size), 0.01, dtype=torch.bfloat16, device=x.device)
-        metadata["cos_sin"] = model.generate_cos_sin(metadata, x)
-        owner.generate_kernel_metadata(metadata)
-        torch.npu.synchronize()
-        prepare_decode_metadata(model, metadata)
-    for layer in model.layers:
-        attention = layer.attn
-        cache = model.kv_cache_by_layer[attention.layer_idx]
-        for warmup in model.decode_backend_warmups.values():
-            warmup(attention, cache, x, metadata)
+def prepare_decode_resources(owner, model_inputs):
+    """Prepare persistent handles and scratch; never execute a fused operator."""
+    for prepare in owner.model.decode_resource_steps:
+        prepare(owner, model_inputs["attn_metadata"])

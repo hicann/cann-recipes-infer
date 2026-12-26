@@ -2,7 +2,6 @@
 # Licensed under the Apache License, Version 2.0.
 """Mega MLA custom operator registration and decode backend adapter for DeepSeek-V4.1."""
 
-from copy import copy
 from typing import List, Optional, Tuple
 
 import torch
@@ -119,14 +118,3 @@ class MegaMlaBackend:
         metadata["mega_win_slots"] = slots.int().contiguous()
         record_stream(enabled, metadata["mega_win_slots"], main_stream)
         metadata["mega_query_info"] = None
-
-    @staticmethod
-    def warmup(attention, cache, x, metadata):
-        if attention.mega_mla_backend is None:
-            return
-        private = copy(cache)
-        private.win_kv = cache.win_kv.clone()
-        private.shared_idx = torch.full((x.shape[0], attention.config.index_topk), -1,
-                                        dtype=torch.int32, device=x.device)
-        attention.mega_mla_backend.run(attention, x, metadata, private)
-        torch.npu.synchronize()
