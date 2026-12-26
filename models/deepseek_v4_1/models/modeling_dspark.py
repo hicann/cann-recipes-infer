@@ -791,8 +791,8 @@ class DeepseekV41DSparkProposalModel(DeepseekV41ForCausalLM):
         self.ignore_share_weight = True
 
         self.compiled_forward_spec_decode = None
-        self.enable_dspark_markov_head_autofuse = infer_config.model_config.custom_params.get(
-            "enable_dspark_markov_head_autofuse", False)
+        self.enable_autofuse = infer_config.model_config.custom_params.get(
+            "enable_autofuse", False)
 
         dspark_kwargs = {
             **kwargs,
@@ -849,7 +849,7 @@ class DeepseekV41DSparkProposalModel(DeepseekV41ForCausalLM):
         )
 
     def forward_spec_decode_graph(self, input_ids: torch.LongTensor, main_hidden: torch.Tensor, **kwargs):
-        if self.enable_dspark_markov_head_autofuse:
+        if self.enable_autofuse:
             return self._forward_spec_decode_backbone(input_ids, main_hidden, kwargs)
         return self._forward_spec_decode_impl(input_ids, main_hidden, kwargs)
 
@@ -1436,7 +1436,7 @@ class DeepseekV41DSparkProposalModel(DeepseekV41ForCausalLM):
             self.warmup_proposal_runtime(model_inputs["input_ids"].numel(), warmup_epilogue=is_warm_up)
         if is_prefill:
             return self.forward_spec(**model_inputs)
-        if not self.enable_dspark_markov_head_autofuse:
+        if not self.enable_autofuse:
             return compiled(**model_inputs) if compiled is not None else self.forward_spec(**model_inputs)
         backbone_inputs = {
             name: value

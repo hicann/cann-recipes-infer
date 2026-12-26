@@ -39,7 +39,7 @@ class DeepseekV41FusedDSparkDecode(nn.Module):
         register_buffer("draft_temperature", draft_temperature)
         self.confidence_threshold = config.speculative_config.confidence_threshold
         self.enable_markov_head_autofuse = bool(
-            getattr(draft_model, "enable_dspark_markov_head_autofuse", False)
+            getattr(draft_model, "enable_autofuse", False)
         )
         self._rejection_sampler = rejection_sampler
         register_buffer("_fallback_tokens", torch.zeros((batch_size, next_n + 1), dtype=torch.long, device=device))

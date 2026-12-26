@@ -326,7 +326,7 @@ class DSparkWorker(BaseSpeculativeWorker):
                 compiled_attr="compiled_forward_spec_decode",
                 cache_namespace=(
                     f"{type(self.model).__name__}/proposal_q{self.next_n}"
-                    f"{'_afsplit' if getattr(self.model, 'enable_dspark_markov_head_autofuse', False) else ''}"
+                    f"{'_afsplit' if getattr(self.model, 'enable_autofuse', False) else ''}"
                 ),
             )
         batch_size = logits.shape[0]

@@ -17,14 +17,16 @@ model_config:
       engram: ascendc
       attn_mode: mega_mla_continuous  # mega_mla (fused MLA), mega_mla_continuous (Gather FA + fused MLA), unset (native attention chain).
       mega_mhc: ascendc
-      megamoe: ascendc  # ascendc (both), native (off), prefill_ascendc, decode_ascendc, deepgemm (Prefill; native EP Decode).    enable_multi_streams: True    # Only applies to npugraph_ex; leave unset or False for eager/ge_graph.
+      megamoe: ascendc  # ascendc (both), native (off), prefill_ascendc, decode_ascendc, deepgemm (Prefill; native EP Decode).
+    enable_multi_streams: True
+    # Only applies to npugraph_ex; leave unset or False for eager/ge_graph.
     unsafe_skip_npugraph_capture_validation: False
     enable_superkernel: False
     enable_engram_offload: True
     engram_tp_size: 8
     enable_ced_prefill_tail: True  # CED prefill tail: only replay the last window tokens after the boundary layer
-    # Enable the DSpark Markov head AutoFuse optimization when needed.
-    enable_dspark_markov_head_autofuse: False
+    # Enable AutoFuse optimization when needed.
+    enable_autofuse: False
 
 speculative_config:  # Speculative decoding
   enable_drafter_fused_decode: True

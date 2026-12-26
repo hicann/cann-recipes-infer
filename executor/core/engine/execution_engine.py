@@ -101,7 +101,7 @@ class ExecutionEngine:
         self.world_size = self.infer_config.parallel_config.world_size
         self.enable_fused_decode = speculative_config.enable_drafter_fused_decode
         self.enable_af_step_mark = infer_config.model_config.custom_params.get(
-            "enable_dspark_markov_head_autofuse", False)
+            "enable_autofuse", False)
         self._init_device()
 
         # AFD configuration

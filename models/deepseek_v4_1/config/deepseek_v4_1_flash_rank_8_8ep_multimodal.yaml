@@ -14,7 +14,9 @@ model_config:
     enable_thinking: True
     kernel_config:
       mega_mhc: ascendc
-      megamoe: ascendc  # ascendc (both), native (off), prefill_ascendc, decode_ascendc, deepgemm (Prefill; native EP Decode).    enable_engram: True    enable_multi_streams: True
+      megamoe: ascendc  # ascendc (both), native (off), prefill_ascendc, decode_ascendc, deepgemm (Prefill; native EP Decode).
+    enable_engram: True
+    enable_multi_streams: True
     enable_engram_offload: True
     engram_tp_size: 8
 

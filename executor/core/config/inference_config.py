@@ -657,7 +657,7 @@ class InferenceConfig:
         else:
             self.speculative_config.validate()
         self.model_config.next_n = self.speculative_config.num_speculative_tokens
-        if self.model_config.custom_params.get("enable_dspark_markov_head_autofuse", False):
+        if self.model_config.custom_params.get("enable_autofuse", False):
             model = self.model_config
             if model.model_name != "deepseek_v4_1" or not self.speculative_config.uses_method("dspark"):
                 raise ValueError(
