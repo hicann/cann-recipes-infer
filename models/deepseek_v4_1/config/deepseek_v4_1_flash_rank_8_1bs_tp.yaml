@@ -13,6 +13,7 @@ model_config:
   enable_load_weight_prefetch: True
   enable_load_weight_stagger: True
   custom_params:
+    enable_thinking: True
     # Only applies to npugraph_ex; leave unset or False for eager/ge_graph.
     unsafe_skip_npugraph_capture_validation: True
     enable_superkernel: False

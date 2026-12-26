@@ -12,6 +12,7 @@ model_config:
   enable_cache_compile: False
   enable_weight_nz: True
   custom_params:
+    enable_thinking: True
     kernel_config:
       engram: ascendc
       attn_mode: mega_mla_continuous  # mega_mla (fused MLA), mega_mla_continuous (Gather FA + fused MLA), unset (native attention chain).

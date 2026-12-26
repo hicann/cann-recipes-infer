@@ -10,6 +10,7 @@ model_config:
   force_eplb: False
   enable_cache_compile: False
   custom_params:
+    enable_thinking: True
     enable_engram: True
     enable_multi_streams: True
     enable_engram_offload: True

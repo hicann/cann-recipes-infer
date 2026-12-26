@@ -160,6 +160,7 @@ scheduler_config:
 
 | 参数名 | 类型 | 默认值 | 含义与约束 |
 | --- | --- | --- | --- |
+| `enable_thinking` | bool | `true` | 默认使用思考模式。设为 `false` 可直接回答。请求中的 `chat_template_kwargs.enable_thinking` 可覆盖默认值。思考内容也占用生成长度，请按需调整 `max_new_tokens`。 |
 | `low_latency_tp` | bool | `false` | 开启低时延 TP 路径。要求 `world_size` 为偶数、`attn_tp_size == world_size` 且 `attn_tp_size > 1`，仅支持 `eager` 或 `npugraph_ex`。开启后会将相关 TP 配置统一为 `world_size`。 |
 | `enable_multi_streams` | bool | `false` | 开启模型内多流并行，用于 attention metadata、MoE shared expert 和 Engram 等计算的并行调度。 |
 | `enable_engram_multi_stream` | bool | 跟随 `enable_multi_streams` | 单独控制 Engram 预计算是否使用独立流；未配置时继承 `enable_multi_streams` 的值。 |

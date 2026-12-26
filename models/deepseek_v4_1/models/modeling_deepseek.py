@@ -2480,6 +2480,11 @@ class DeepseekV41ForCausalLM(DeepseekV41PreTrainedModel):
                                 rope_specs=rope_specs, prepare=MegaMlaBackend.prepare_metadata)
 
     @staticmethod
+    def update_model_cfg(config, infer_config: InferenceConfig):
+        """Set the chat template default before the engine shares the tokenizer."""
+        config.tokenizer.enable_thinking = infer_config.model_config.custom_params.get("enable_thinking", True)
+
+    @staticmethod
     def check_model_config_before_loading(config, infer_config):
         model_config = infer_config.model_config
         custom_params = model_config.custom_params

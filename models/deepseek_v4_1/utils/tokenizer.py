@@ -26,7 +26,7 @@ from transformers import AutoTokenizer
 from .encoding_dsv4 import encode_messages
 
 
-def get_deepseek_v4_1_tokenizer(tokenizer):
+def get_deepseek_v4_1_tokenizer(tokenizer, enable_thinking: bool = True):
     dsv4_tokenizer = copy.copy(tokenizer)
 
     class _DeepseekV41Tokenizer(tokenizer.__class__):
@@ -37,7 +37,7 @@ def get_deepseek_v4_1_tokenizer(tokenizer):
             tokenize: bool = True,
             **kwargs,
         ):
-            thinking = kwargs.get("thinking", False) or kwargs.get("enable_thinking", False)
+            thinking = kwargs.get("enable_thinking", kwargs.get("thinking", self.enable_thinking))
             thinking_mode = "thinking" if thinking else "chat"
 
             messages = copy.deepcopy(conversation)
@@ -68,10 +68,11 @@ def get_deepseek_v4_1_tokenizer(tokenizer):
             return len(self.encode(""))
 
         def __reduce__(self):
-            return get_deepseek_v4_1_tokenizer, (tokenizer,)
+            return get_deepseek_v4_1_tokenizer, (tokenizer, self.enable_thinking)
 
     _DeepseekV41Tokenizer.__name__ = f"DSV4{tokenizer.__class__.__name__}"
     dsv4_tokenizer.__class__ = _DeepseekV41Tokenizer
+    dsv4_tokenizer.enable_thinking = enable_thinking
     return dsv4_tokenizer
 
 

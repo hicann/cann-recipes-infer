@@ -12,6 +12,7 @@ model_config:
   enable_cache_compile: False
   enable_weight_nz: True
   custom_params:
+    enable_thinking: True
     kernel_config:
       mega_mhc: ascendc
       megamoe: ascendc  # ascendc (both), native (off), prefill_ascendc, decode_ascendc, deepgemm (Prefill; native EP Decode).    enable_multi_streams: True    # Only applies to npugraph_ex; leave unset or False for eager/ge_graph.
