@@ -187,6 +187,7 @@ scheduler_config:
 | `enable_tilelang` | bool | `false` | `true` 时 `hc_post` / `gate_topk` / `engram` 在未显式配置单算子键的情况下选用 `tilelang` 实现；显式单算子键优先。 |
 | `mega_compressor` | — | 跟随 `low_latency_tp` | 压缩阶段融合算子，无独立开关，低时延 TP 路径（Ascend 950，`eager` / `npugraph_ex`）自动启用。 |
 | `mega_mhc` | `native` / `ascendc` | `ascendc` | 融合 HC pre/post 残差边界（含 Sinkhorn），优先于 `hc_pre` / `hc_post`；显式置 `native` 回退独立实现（依赖 `cann_ops_transformer.mega_mhc`）。仅作布尔开关，不参与算子注册绑定。 |
+| `fused_ar_mhc` | `native` / `ascendc` | `native` | 仅在 `low_latency_tp: True` 时可开启。主模型 decode 使用 ops-transformer experimental 包的 AllReduceMhcNorm，可独立开启，与 `mega_mhc` 同开时优先。仅支持 T=6 或 8，其他 T 直接报错，需设为 `native` 关闭。Prefill 和 DSpark draft 仍按原配置执行。 |
 | `attn_prologue` / `attn_epilogue` | `native` / `ascendc` | `ascendc` | attention 投影 / o_proj 融合算子，要求本地 H64 与完整 o_proj；显式置 `native` 回退原 op 链。 |
 | 低时延融合 indexer（full index + reindex） | — | 跟随 `low_latency_tp` | 无独立开关，低时延 TP 路径（Ascend 950，`eager` / `npugraph_ex`）自动启用。 |
 

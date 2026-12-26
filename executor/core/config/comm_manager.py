@@ -123,6 +123,7 @@ class CommManager:
         self._groups: Dict[str, Optional[dist.ProcessGroup]] = {}
         self._group_names: Dict[str, Optional[str]] = {}
         self._ranks: Dict[str, int] = {}
+        self.mhc_contexts = None
 
         # Physical signature -> ProcessGroup.
         # Key layout: (tuple(sorted(ranks)), group_type, resolved_bufsize, platform_version)

@@ -561,7 +561,8 @@ class MoE(nn.Module):
         return hidden_states
 
     def _moe_infer_tp(self, x, topk_ids, topk_weight, hidden_states_share, moe_events, is_prefill,
-                      shared_merged_x=None, pertoken_scale=None, engram_resource_events=None):
+                      shared_merged_x=None, pertoken_scale=None, engram_resource_events=None,
+                      defer_tp_reduce=False):
         enable_multistream = self.enable_multi_streams and not is_prefill
         routing_args, routing_quantizes_input = self._build_moe_tp_routing_args(topk_ids)
         if engram_resource_events is not None:
@@ -621,7 +622,8 @@ class MoE(nn.Module):
             scales=topk_weight,
             expanded_src_to_dst_row=row_idx,
             export_for_source_row=None, drop_pad_mode=2)
-        dist.all_reduce(output, group=self.comm_manager.get_group("moe_tp_group"))
+        if not defer_tp_reduce:
+            dist.all_reduce(output, group=self.comm_manager.get_group("moe_tp_group"))
         return output
 
     def experts_w4a8int4(
@@ -715,7 +717,8 @@ class MoE(nn.Module):
         if is_tp_path:
             return self._moe_infer_tp(hidden_states, topk_idx, topk_weight,
                                       hidden_states_share, moe_events, is_prefill,
-                                      shared_merged_x, pertoken_scale, engram_resource_events)
+                                      shared_merged_x, pertoken_scale, engram_resource_events,
+                                      defer_tp_reduce=kwargs.get("defer_tp_reduce", False))
 
         # MOE EP
         if use_megamoe:

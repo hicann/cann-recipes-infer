@@ -80,6 +80,12 @@ from .modules.registry import OpKernel, auto_import_modules
 from .modules.mega_config import use_mega_mla, use_mega_mla_continuous, use_tp8_reuse
 from .modeling_deepseek_vision import DeepseekV41VisionModel
 from .modules.op_impls.mhc import make_identity_pre_mix, hc_pre_mix
+from .modules.all_reduce_mhc_norm import (
+    SUPPORTED_ALL_REDUCE_MHC_TOKENS,
+    fused_ar_mhc_enabled,
+    fused_mhc_input,
+    prepare_contexts,
+)
 from .modules.op_impls.mega_mhc import _mega_mhc_input
 logger = logging.get_logger(__name__)
 
@@ -700,7 +706,8 @@ class Attention(nn.Module):
         if self.attn_epilogue_backend is not None and (is_dspark or not attn_metadata["is_prefill"]):
             rope = attn_metadata["dspark_epilogue_rope"] if is_dspark else None
             x = self.attn_epilogue_backend.run(o, attn_metadata, rope=rope)
-            if self.low_latency_tp and self.attn_group_name == "attn_tp_group":
+            if (self.low_latency_tp and self.attn_group_name == "attn_tp_group"
+                    and "mhc_contexts" not in attn_metadata):
                 dist.all_reduce(x, group=self.comm_manager.get_group("oproj_tp_group"))
             return x
 
@@ -760,7 +767,7 @@ class Attention(nn.Module):
         x = self.wo_b(o)
 
         if self.low_latency_tp:
-            if not self.use_separate_mla:
+            if not self.use_separate_mla and "mhc_contexts" not in attn_metadata:
                 dist.all_reduce(x, group=self.comm_manager.get_group("oproj_tp_group"))
         elif self.oproj_tp_size > 1:
             # [oproj_tp_size, num_tokens, dim] --> [oproj_tp_size * num_tokens, dim]
@@ -1004,7 +1011,8 @@ class Attention(nn.Module):
             if self.needs_peer_paged_inputs(metadata):
                 cache.shared_idx = self.process_li_rank_inputs(x, metadata, is_prefill, cache)
             output = torch.zeros_like(x)
-        dist.all_reduce(output, group=self.comm_manager.get_group("oproj_tp_group"))
+        if "mhc_contexts" not in metadata:
+            dist.all_reduce(output, group=self.comm_manager.get_group("oproj_tp_group"))
         if self.tp8_reuse_enabled or (paired_prologue and not self.is_mla_rank):
             wait_event(True, metadata["attention_events"]["separate_mla"], MLA_EVENT_DONE)
         return output
@@ -1022,10 +1030,13 @@ class Attention(nn.Module):
             self.attention_prolog_li_rank(x, attn_metadata, is_prefill, kv_cache)
             output = torch.zeros_like(x)
         # MLA shards contribute once; the same result reaches every MoE/mHC rank.
-        dist.all_reduce(output, group=self.comm_manager.get_group("oproj_tp_group"))
+        if "mhc_contexts" not in attn_metadata:
+            dist.all_reduce(output, group=self.comm_manager.get_group("oproj_tp_group"))
         return output
 
-    def forward_with_mega_decode(self, x, attn_metadata=None, is_prefill=True, kv_cache=None, **kwargs):
+    def forward_with_mega_decode(
+        self, x, attn_metadata=None, is_prefill=True, kv_cache=None, **kwargs,
+    ):
         if attn_metadata is None or not attn_metadata.get("use_mega_mla_continuous", False):
             # TP8 Reuse runs full-head paged attention on each rank, then selects local heads for projection.
             return Attention.forward(self, x, attn_metadata, is_prefill, kv_cache, **kwargs)
@@ -1067,7 +1078,8 @@ class Attention(nn.Module):
                     wait_event(True, attn_metadata["attention_events"]["separate_mla"], MLA_EVENT_DONE)
             else:
                 output = backend.run(x, attn_metadata, kv_cache.win_kv)
-            dist.all_reduce(output, group=self.comm_manager.get_group("oproj_tp_group"))
+            if "mhc_contexts" not in attn_metadata:
+                dist.all_reduce(output, group=self.comm_manager.get_group("oproj_tp_group"))
             return output
         if self.layer_idx == 0 or (attn_metadata.get("is_ced_prefill_tail", False)
                                    and self.layer_idx == self.ced_boundary + 1):
@@ -1280,13 +1292,18 @@ class DeepseekV41DecoderLayer(nn.Module):
         if prepared_attention_inputs is None:
             prepared_attention_inputs = self._prepare_attention_inputs(hidden_states, pre_mix)
         hidden_states, residual, post, comb, attn_pre = prepared_attention_inputs
+        contexts = attn_metadata.get("mhc_contexts")
         hidden_states = self.attn(
             x=hidden_states,
             attn_metadata=attn_metadata,
             is_prefill=is_prefill,
             kv_cache=kv_cache,
         )
-        if self.enable_mega_mhc:
+        if contexts is not None:
+            hidden_states, residual, post, comb, ffn_pre = fused_mhc_input(
+                contexts[0], self, hidden_states, residual, post, comb, attn_pre, target="ffn",
+            )
+        elif self.enable_mega_mhc:
             # Use the mega_mhc operator after attention, including every layers.
             hidden_states, residual, post, comb, ffn_pre = _mega_mhc_input(
                 self, hidden_states, residual, post, comb, attn_pre, target="ffn"
@@ -1304,7 +1321,10 @@ class DeepseekV41DecoderLayer(nn.Module):
 
             hidden_states = self.ffn_norm(hidden_states)
         _super_kernel_scope_end(None, self.sk_attn_disabled)
+        has_next_attention = not is_last_layer and not next_layer_is_engram
+        fuse_moe = contexts is not None and has_next_attention
         hidden_states = self.ffn(hidden_states,
+            defer_tp_reduce=fuse_moe,
             is_prefill=is_prefill,
             cur_topk_list=cur_topk_list,
             gate_topk_fn=OpKernel.gate_topk,
@@ -1314,7 +1334,7 @@ class DeepseekV41DecoderLayer(nn.Module):
             engram_resource_events=engram_resource_events,
             moe_events=attn_metadata.get("moe_events"),
         )
-        if self.enable_mega_mhc and not is_last_layer and not next_layer_is_engram:
+        if has_next_attention and (contexts is not None or self.enable_mega_mhc):
             return hidden_states, (residual, post, comb, ffn_pre)
         hidden_states = OpKernel.hc_post(
             hidden_states, residual, post, comb, is_prefill=is_prefill
@@ -2248,6 +2268,15 @@ class DeepseekV41Model(DeepseekV41PreTrainedModel):
                 next_layer_is_engram=next_layer_is_engram, is_last_layer=is_last_layer,
                 prepared_attention_inputs=prepared_attention_inputs)
             prepared_attention_inputs = None
+            if "mhc_contexts" in attn_metadata and isinstance(pre_mix, tuple):
+                next_layer = None if is_last_layer else self.layers[layer_idx + 1]
+                prev_residual, prev_post, prev_comb, prev_pre = pre_mix
+                prepared_attention_inputs = fused_mhc_input(
+                    attn_metadata["mhc_contexts"][1], next_layer, hidden_states,
+                    prev_residual, prev_post, prev_comb, prev_pre, target="attn",
+                )
+                hidden_states = prepared_attention_inputs[1]
+                pre_mix = prev_pre
             pending_engram.pop(layer_idx, None)
         _super_kernel_scope_end("dsv41", self.enable_superkernel)
         self.shared_idx = None
@@ -2454,6 +2483,7 @@ class DeepseekV41ForCausalLM(DeepseekV41PreTrainedModel):
     def check_model_config_before_loading(config, infer_config):
         model_config = infer_config.model_config
         custom_params = model_config.custom_params
+        fused_ar_mhc_enabled(custom_params)
         parallel_config = infer_config.parallel_config
         scheduler_config = infer_config.scheduler_config
 
@@ -2824,6 +2854,9 @@ class DeepseekV41ForCausalLM(DeepseekV41PreTrainedModel):
             self.graph_cache_namespace = f"{namespace}_qhead_h{self.source_split_heads}"
         if not self.is_dspark:
             self._initialize_mega_modules()
+            if prepare_contexts(self) is not None:
+                namespace = getattr(self, "graph_cache_namespace", "dsv41")
+                self.graph_cache_namespace = f"{namespace}_fused_ar_mhc"
 
     @staticmethod
     def _repeat_batch(tensor, repeat_num):
@@ -3274,9 +3307,20 @@ class DeepseekV41ForCausalLM(DeepseekV41PreTrainedModel):
             batch=model_inputs.get("batch"),
         )
         attn_metadata.update({"metadata_event": self.metadata_event})
+        is_decode = not is_prefill and not attn_metadata["is_prefill"]
+        contexts = None if self.is_dspark else self.comm_manager.mhc_contexts
+        if contexts is not None and is_decode:
+            tokens = attn_metadata["position_ids"].numel()
+            if tokens not in SUPPORTED_ALL_REDUCE_MHC_TOKENS:
+                raise ValueError(
+                    f"AllReduceMhcNorm does not support T={tokens}. "
+                    f"Only T={SUPPORTED_ALL_REDUCE_MHC_TOKENS} are supported. "
+                    "Set kernel_config.fused_ar_mhc to 'native' to disable it."
+                )
+            attn_metadata["mhc_contexts"] = contexts
         model_inputs["attn_metadata"] = attn_metadata
         model_inputs.pop("batch", None)
-        if (not is_prefill and not self.is_dspark and getattr(self.model, "decode_backend_warmups", None)
+        if (is_decode and not self.is_dspark and getattr(self.model, "decode_backend_warmups", None)
                 and self.infer_config.model_config.exe_mode == "npugraph_ex"
                 and model_inputs["forward_metadata"].is_warm_up):
             warmup_decode(self, model_inputs)

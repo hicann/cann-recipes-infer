@@ -10,6 +10,8 @@ model_config:
   enable_profiler: False
   force_eplb: False
   enable_cache_compile: True
+  enable_load_weight_prefetch: True
+  enable_load_weight_stagger: True
   custom_params:
     # Only applies to npugraph_ex; leave unset or False for eager/ge_graph.
     unsafe_skip_npugraph_capture_validation: True
@@ -21,6 +23,8 @@ model_config:
       engram: ascendc
       attn_mode: mega_mla_continuous  # mega_mla (fused MLA), mega_mla_continuous (Gather FA + fused MLA), unset (native attention chain).
       mega_mhc: ascendc
+      # Requires low_latency_tp and T=6 or 8. Takes priority over mega_mhc in target decode.
+      fused_ar_mhc: ascendc
     enable_engram: True
     enable_multi_streams: True
     enable_engram_offload: True
