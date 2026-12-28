@@ -1475,6 +1475,11 @@ class DeepseekV41Model(DeepseekV41PreTrainedModel):
         self.enable_ced_prefill_tail = bool(custom_params.get("enable_ced_prefill_tail", False))
         self.ced_boundary = self.kv_source_layers[-1] if self.kv_source_layers else -1
         self.ced_tail_len = config.sliding_window
+        # The candidate Indexer is instantiated only on its assigned TP ranks.
+        source = config.candidate_source_layer
+        self.is_li_candidate_rank = (
+            0 <= source <= self.ced_boundary and self.layers[source].attn.indexer is not None
+        )
 
         self.gradient_checkpointing = False
         # Initialize weights and apply final processing
@@ -2068,10 +2073,10 @@ class DeepseekV41Model(DeepseekV41PreTrainedModel):
 
         if self.shared_idx is not None:
             self.shared_idx = self.shared_idx.index_select(0, tail_idx)
-        li_candidates = attn_metadata["li_candidates"]
-        tail_attn_metadata["li_candidates"] = li_candidates.index_select(0, tail_idx)
-        tail_attn_metadata["li_candidate_lengths"] = (
-            attn_metadata["li_candidate_lengths"].index_select(0, tail_idx))
+        if self.is_li_candidate_rank:
+            tail_attn_metadata["li_candidates"] = attn_metadata["li_candidates"].index_select(0, tail_idx)
+            tail_attn_metadata["li_candidate_lengths"] = (
+                attn_metadata["li_candidate_lengths"].index_select(0, tail_idx))
 
         tail_attn_metadata["cos_sin"] = self.generate_cos_sin(tail_attn_metadata, hidden_states)
         tail_attn_metadata["oproj_max_tokens"] = self.get_prefill_oproj_max_tokens(
