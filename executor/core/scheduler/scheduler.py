@@ -75,6 +75,12 @@ class Scheduler:
         self.input_truncated_len = input_truncated_len
         self.mm_processor = mm_processor
         self.prefill_skip_prompt_tokens = prefill_skip_prompt_tokens
+        self._template_marker = "_TEMPLATE_MARKER_"
+        self._template_probe = tokenizer.apply_chat_template(
+            [{"role": "user", "content": self._template_marker}],
+            tokenize=False,
+            add_generation_prompt=True,
+        )
 
         # Request state management
         self.mm_waiting_queue: Optional[deque[Request]] = (
@@ -105,11 +111,17 @@ class Scheduler:
             if len(prompt) == 0:
                 raise ValueError("Empty prompt list")
             if isinstance(prompt[0], dict):
-                template_kwargs = {}
-                if chat_template_kwargs and "enable_thinking" in chat_template_kwargs:
-                    # Keep framework-controlled apply_chat_template kwargs fixed;
-                    # only pass the supported template option for now.
-                    template_kwargs["enable_thinking"] = chat_template_kwargs["enable_thinking"]
+                template_kwargs = {"reasoning_effort": "none"}
+                if chat_template_kwargs:
+                    if "reasoning_effort" in chat_template_kwargs:
+                        template_kwargs["reasoning_effort"] = (
+                            chat_template_kwargs["reasoning_effort"]
+                        )
+                    if "enable_thinking" in chat_template_kwargs:
+                        template_kwargs["enable_thinking"] = (
+                            chat_template_kwargs["enable_thinking"]
+                        )
+                logger.info(f"apply_chat_template kwargs: {template_kwargs}")
                 prompt_text = self.tokenizer.apply_chat_template(
                     prompt,
                     tokenize=False,
@@ -140,6 +152,34 @@ class Scheduler:
             **kwargs
         )
         return encoded.input_ids[0]
+
+    def _prepare_template_layout(self, prompt: List[dict]) -> tuple[torch.Tensor, int, int]:
+        """Return full IDs and token lengths for the template prefix and suffix."""
+        def render(messages):
+            return self.tokenizer.apply_chat_template(
+                messages, tokenize=False, add_generation_prompt=True
+            )
+
+        marker = self._template_marker
+        probe = self._template_probe
+        if probe.count(marker) != 1:
+            raise ValueError("chat template marker is not unique")
+        left, right = probe.split(marker)
+        text = render(prompt)
+        if not left or not right or not text.startswith(left) or not text.endswith(right):
+            raise ValueError("chat template boundaries do not match")
+
+        encoded = self.tokenizer(text, return_tensors="pt")
+        ids = encoded.input_ids[0]
+        head = self.tokenizer.encode(left, add_special_tokens=False)
+        tail = self.tokenizer.encode(right, add_special_tokens=False)
+        values = ids.tolist()
+        prefix_len = len(head)
+        suffix_len = len(tail)
+        if (prefix_len <= 0 or suffix_len <= 0 or prefix_len + suffix_len >= len(ids)
+                or values[:prefix_len] != head or values[-suffix_len:] != tail):
+            raise ValueError("tokenized prompt boundaries do not match")
+        return ids, prefix_len, suffix_len
 
     def add_request(
         self,
@@ -209,11 +249,10 @@ class Scheduler:
         Returns:
             Request IDs for the created batch requests.
         """
-        shared_input_ids = self.tokenize_request(prompt, self.input_truncated_len)
-        if self.config.rand_prompt_rate == 0:
-            batch_input_ids = self._prepare_ideal_batch_input_ids(shared_input_ids, batch_size)
-        else:
-            batch_input_ids = self._randomize_batch_input_ids(shared_input_ids, batch_size)
+        shared_input_ids, prefix_len, suffix_len = self._prepare_template_layout(prompt)
+        batch_input_ids = self._build_template_preserving_batch(
+            shared_input_ids, prefix_len, suffix_len, batch_size
+        )
 
         request_ids = [
             self.add_request(
@@ -224,39 +263,35 @@ class Scheduler:
         ]
         return request_ids
 
-    @staticmethod
-    def _prepare_ideal_batch_input_ids(
-        shared_input_ids: torch.Tensor,
-        batch_size: int,
-    ) -> List[torch.Tensor]:
-        """Keep full prompts except for the last request, which retains 99%."""
-        batch_input_ids = [shared_input_ids] * batch_size
-        if batch_size > 1 and len(shared_input_ids) > 1:
-            batch_input_ids[-1] = shared_input_ids[:int(len(shared_input_ids) * 0.99)].clone()
-        return batch_input_ids
-
-    def _randomize_batch_input_ids(
+    def _build_template_preserving_batch(
         self,
         shared_input_ids: torch.Tensor,
+        prefix_len: int,
+        suffix_len: int,
         batch_size: int,
     ) -> List[torch.Tensor]:
-        """Randomly truncate a configured subset of shared batch input IDs."""
-        randomization_rate = self.config.rand_prompt_rate
-        if randomization_rate == 0 or batch_size == 1:
-            return [shared_input_ids] * batch_size
-        prompt_len = len(shared_input_ids)
+        """Build variable-length inputs while retaining both template ends."""
+        low = prefix_len + suffix_len + 1
+        high = len(shared_input_ids)
+
+        def cut(length: int) -> torch.Tensor:
+            if length == len(shared_input_ids):
+                return shared_input_ids
+            body_end = length - suffix_len
+            return torch.cat((shared_input_ids[:body_end], shared_input_ids[-suffix_len:]))
+
+        batch_input_ids = [cut(high)] * batch_size
+        if batch_size <= 1 or high == low:
+            return batch_input_ids
+
+        if self.config.rand_prompt_rate == 0:
+            batch_input_ids[-1] = cut(max(low, int(high * 0.99)))
+            return batch_input_ids
+
         rng = random.Random(PROMPT_RANDOMIZATION_SEED)
-        randomize_count = max(1, math.ceil(batch_size * randomization_rate))
-        randomize_indices = set(rng.sample(range(batch_size), randomize_count))
-
-        batch_input_ids = []
-        for index in range(batch_size):
-            if index not in randomize_indices or prompt_len <= 1:
-                batch_input_ids.append(shared_input_ids)
-                continue
-            length = rng.randint(1, prompt_len - 1)
-            batch_input_ids.append(shared_input_ids[:length].clone())
-
+        count = math.ceil(batch_size * self.config.rand_prompt_rate)
+        for index in rng.sample(range(batch_size), count):
+            batch_input_ids[index] = cut(rng.randint(low, high - 1))
         return batch_input_ids
 
     def _enqueue_admitted_request(self, request: Request) -> None:

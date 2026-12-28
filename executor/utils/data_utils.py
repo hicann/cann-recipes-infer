@@ -280,7 +280,7 @@ def tokenizer_in_loop(tokenizer, prompts, input_max_len=32, section_size=1024):
         end_index = (i + 1) * section_size
         each_prompts = prompts[start_index: end_index]
         prompts_input_ids = tokenizer(each_prompts, truncation=True, max_length=input_max_len,
-                                      return_attention_mask=False).input_ids
+                                      return_attention_mask=False, reasoning_effort="none").input_ids
         input_ids_list.extend(prompts_input_ids)
         logger.info(f"{len(input_ids_list)} of {total_num} prompts have been tokenized...")
     return input_ids_list
@@ -298,7 +298,8 @@ def build_dataset_input(tokenizer, prompts, input_max_len, max_new_tokens=32, is
                                 system_prompt_chat,
                                 add_generation_prompt=True,
                                 return_dict=False,
-                                tokenize=True
+                                tokenize=True,
+                                reasoning_effort="none"
                             ))
     else:
         system_prompt_len = len(tokenizer(prefix + suffix).input_ids)
