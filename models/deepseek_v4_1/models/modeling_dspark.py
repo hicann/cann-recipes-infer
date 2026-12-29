@@ -25,6 +25,7 @@ and the target model verifies that block before the next proposal step.
 import json
 import os
 from dataclasses import replace
+from functools import lru_cache
 from typing import Dict, Iterable, NamedTuple, Optional, Set, Tuple
 
 import torch
@@ -37,7 +38,7 @@ from torch import nn
 from transformers.utils import logging
 
 from executor.core.config import CommManager, InferenceConfig, PlatformVersion
-from executor.core.engine.sampler import Sampler
+from executor.core.engine.sampler import RejectionSamplingResult, Sampler, SpeculativeRejectionSampler
 from executor.core.kv_cache.cache_info import CacheEntry, LayerCacheInfo, ModelCacheInfo
 from executor.model_loader.weight_utils import default_weight_loader
 from executor.utils import weight_dequant, calc_moe_hccl_buffer_size
@@ -65,6 +66,108 @@ from .modules.registry import OpKernel
 
 
 logger = logging.get_logger(__name__)
+
+
+_DRAFT_SEED_OFFSET = 1_000_000_007  # DeepInfer's _MTP_SEED_OFFSET
+
+
+@lru_cache(maxsize=None)
+def _sampling_kernel(vocab_size, verify):
+    from tilelang_ops.asc.fused_sample import fused_sample_tl
+
+    return fused_sample_tl(
+        vocab_size, do_sample=True, do_reject_sampling=verify, has_token_index=False,
+        has_sample_position_offsets=False,
+    )
+
+
+def _sampling_inputs(params, width=1):
+    """Map request parameters to DeepInfer's row-major sampling inputs."""
+    seeds = params.get("deepinfer_seeds")
+    if seeds is None:
+        raise ValueError("DeepInfer fused_sample requires per-request seeds.")
+    temperature = params["temperature"].expand_as(seeds).contiguous()
+    top_p, top_k = params["top_p"], params["top_k"].int()
+    if not params["all_random"]:
+        greedy = params["greedy_mask"]
+        temperature = temperature.masked_fill(greedy, 1.0)
+        top_p = top_p.masked_fill(greedy, 1.0)
+        top_k = top_k.masked_fill(greedy, 1)
+    inputs = [temperature, top_p, top_k, seeds]
+    if width == 1:
+        return inputs
+    return [x[:, None].expand(-1, width).reshape(-1) for x in inputs]
+
+
+@torch.library.custom_op("dsv41::dspark_sample", mutates_args=())
+def _dspark_sample(
+    logits: torch.Tensor, params: list[torch.Tensor], positions: torch.Tensor, step: int,
+    draft: list[torch.Tensor], eos_token_id: int,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    temperature, top_p, top_k, seeds = params
+    mask, draft_logprobs, read_rows, draft_ids = draft or (None, None, None, None)
+    logprobs, tokens, accepted = _sample_outputs(logits, params, positions, step, draft, eos_token_id)
+    rows, vocab = logits.shape
+    _sampling_kernel(vocab, bool(draft))(
+        logits, temperature, top_p, top_k, positions, None, step, seeds.contiguous().view(torch.uint64),
+        mask, logprobs, tokens, None, draft_logprobs, read_rows, draft_ids,
+        accepted if draft else None, logits.new_empty(rows) if draft else None,
+        0 if draft else _DRAFT_SEED_OFFSET, eos_token_id, logits.new_empty((rows, 2)), None,
+    )
+    return logprobs, tokens, accepted
+
+
+@_dspark_sample.register_fake
+def _sample_outputs(logits, params, positions, step, draft, eos_token_id):
+    rows = logits.shape[0]
+    return (logits.new_empty(logits.shape), logits.new_empty(rows, dtype=torch.int32),
+            logits.new_empty(rows if draft else 0, dtype=torch.bool))
+
+
+class _DeepInferSampler(SpeculativeRejectionSampler):
+    """Keep FP32 log probabilities in the shared draft_probs field through verification."""
+
+    uses_draft_logprobs = True
+
+    def __init__(self, sampler, eos_token_id):
+        super().__init__(sampler)
+        self.eos_token_id = eos_token_id
+        self.cache_suffix = f"_sample_deepinfer_logprobs_eos{eos_token_id}"
+
+    def prepare_inputs(self, batch, params, broadcast):
+        if params["all_greedy"]:
+            raise ValueError("Set enable_deepinfer_kernel=False for all-greedy DSpark batches.")
+        seeds = torch.empty_like(params["top_k"])
+        generators = self._sampler.request_generators(batch, seeds.numel())
+        if len(generators) != seeds.numel():
+            seeds.random_()
+        for row, generator in generators.items():
+            seeds[row].random_(generator=generator)
+        broadcast(seeds)
+        params["deepinfer_seeds"] = seeds
+
+    def sample_logits(self, logits, sampling_params, *, batch, draft_tokens, draft_probs,
+                      fallback_tokens, proposal_lens, eos_token_ids=None, observes_eos=None):
+        self._validate_inputs(draft_tokens, draft_probs, logits, fallback_tokens, proposal_lens)
+        batch_size, width, vocab = logits.shape
+        sample_args = _sampling_inputs(sampling_params, width)
+        positions = torch.arange(width, device=logits.device, dtype=torch.int32)
+        mask = positions < proposal_lens[:, None]
+        # The bonus row must still reference a valid draft row.
+        starts = torch.arange(batch_size, device=logits.device, dtype=torch.int32)[:, None] * (width - 1)
+        read_rows = starts + positions.clamp(max=width - 2)
+        draft_logprobs = draft_probs.reshape(-1, vocab)
+        draft = [mask.flatten(), draft_logprobs, read_rows.flatten(), draft_tokens.flatten().int()]
+        _, tokens, accepted = _dspark_sample(
+            logits.reshape(-1, vocab).float(), sample_args, positions.repeat(batch_size), 0, draft, self.eos_token_id,
+        )
+        accepted = accepted.view(batch_size, width)[:, :-1]
+        prefix = torch.where(accepted, proposal_lens[:, None], positions[:-1]).amin(dim=1)
+        prefix, lengths = self._truncate_accepted_at_eos(
+            batch, draft_tokens, prefix, proposal_lens, eos_token_ids, observes_eos,
+        )
+        output = torch.where(positions <= prefix[:, None], tokens.view(batch_size, width), fallback_tokens[:, :width])
+        return RejectionSamplingResult(prefix, output, lengths)
 
 
 def _sample_draft_token(
@@ -105,6 +208,7 @@ class DSparkSamplingContext(NamedTuple):
 
     params: Optional[Dict[str, torch.Tensor | bool]]
     noise: Optional[torch.Tensor]
+    deepinfer_sampler: Optional[_DeepInferSampler] = None
 
 
 def _slice_rope_tensor(tensor: torch.Tensor, bsz: int, total_len: int, start: int, end: int):
@@ -484,9 +588,13 @@ class DeepseekV41DSparkProposalLayer(DeepseekV41DecoderLayer):
         """Generate the block autoregressively with Markov bias and confidence."""
         tokens = [input_ids]
         markov_embeds = []
-        probabilities = []
+        distributions = []
         all_greedy = sampling_context.params.get("all_greedy", False)
-        if not all_greedy and sampling_context.noise is None:
+        deepinfer_sampler = sampling_context.deepinfer_sampler
+        if deepinfer_sampler is not None:
+            sample_args = _sampling_inputs(sampling_context.params)
+            positions = torch.zeros_like(input_ids, dtype=torch.int32)
+        elif not all_greedy and sampling_context.noise is None:
             raise ValueError("Random DSpark proposal sampling requires exponential noise.")
         for step in range(self.dspark_block_size):
             bias, embedding = self.markov_head(tokens[-1])
@@ -494,9 +602,15 @@ class DeepseekV41DSparkProposalLayer(DeepseekV41DecoderLayer):
             markov_embeds.append(embedding)
             if all_greedy:
                 token = scores.argmax(dim=-1)
+            elif deepinfer_sampler is not None:
+                logprobs, token, _ = _dspark_sample(
+                    scores.float(), sample_args, positions, step, [], deepinfer_sampler.eos_token_id,
+                )
+                token = token.to(torch.int64)
+                distributions.append(logprobs)
             else:
                 token, probs = _sample_draft_token(scores, sampling_context.params, sampling_context.noise[:, step])
-                probabilities.append(probs)
+                distributions.append(probs)
             tokens.append(token)
 
         output_ids = torch.stack(tokens, dim=1)
@@ -505,7 +619,7 @@ class DeepseekV41DSparkProposalLayer(DeepseekV41DecoderLayer):
             draft_probs = torch.zeros_like(logits)
             draft_probs.scatter_(-1, output_ids[:, 1:, None], 1.0)
         else:
-            draft_probs = torch.stack(probabilities, dim=1)
+            draft_probs = torch.stack(distributions, dim=1)
         return output_ids.to(input_ids.dtype), confidence, draft_probs
 
 
@@ -706,6 +820,28 @@ class DeepseekV41DSparkProposalModel(DeepseekV41ForCausalLM):
 
     megamoe_ep_group_name = "dspark_megamoe_ep_group"
 
+    def create_fused_sampler(self, sampler):
+        """Select the V4.1 sampling backend and compile before graph capture."""
+        if self.infer_config.model_config.custom_params.get("enable_deepinfer_kernel") is not True:
+            return None
+        draft_temperature = self.infer_config.speculative_config.draft_temperature
+        if draft_temperature is not None and Sampler.is_greedy_temperature(draft_temperature):
+            raise ValueError("DeepInfer fused_sample requires a non-greedy draft_temperature.")
+        eos = self.config.eos_token_id
+        eos_token_id = eos[0] if isinstance(eos, list) and eos else eos
+        if not isinstance(eos_token_id, int) or not 0 <= eos_token_id < self.config.vocab_size:
+            raise ValueError("DeepInfer fused_sample requires a valid eos_token_id.")
+        if self.enable_autofuse and self.global_rank == 0:
+            logger.warning(
+                "[DSpark] Using enable_autofuse with enable_deepinfer_kernel is unverified on NPU. "
+                "If graph compilation or replay fails, set enable_autofuse=False to isolate fused_sample."
+            )
+        for verify in (False, True):
+            _sampling_kernel(self.config.vocab_size, verify)
+        logger.info("[DSpark] Sampling backend: deepinfer")
+        self.deepinfer_sampler = _DeepInferSampler(sampler, eos_token_id)
+        return self.deepinfer_sampler
+
     @staticmethod
     def update_model_cfg(config, infer_config: InferenceConfig):
         """Validate DSpark-only model metadata before draft construction."""
@@ -795,6 +931,7 @@ class DeepseekV41DSparkProposalModel(DeepseekV41ForCausalLM):
         self.ignore_share_weight = True
 
         self.compiled_forward_spec_decode = None
+        self.deepinfer_sampler = None
         self.enable_autofuse = infer_config.model_config.custom_params.get(
             "enable_autofuse", False)
 
@@ -1215,7 +1352,7 @@ class DeepseekV41DSparkProposalModel(DeepseekV41ForCausalLM):
             logits,
             confidence_states,
             seed_input_ids,
-            DSparkSamplingContext(params=sampling_params, noise=sample_noise),
+            DSparkSamplingContext(sampling_params, sample_noise, self.deepinfer_sampler),
         )
         return output_ids[:, 1:], confidence, draft_probs
 

@@ -171,7 +171,8 @@ scheduler_config:
 | `enable_engram_offload` | bool | `false` | 将 Engram Table offload 到 Host。单机多卡时需设置 `engram_tp_size == world_size`；多机时 `engram_tp_size` 至少为单机的 NPU 数。 |
 | `engram_tp_size` | int | `1` | Engram Table 的 TP 并行度，必须为正数、不大于 `world_size`，且能整除 `world_size`。 |
 | `unsafe_skip_npugraph_capture_validation` | bool | `false` | 跳过 `npugraph_ex` 抓图前的校验，仅支持 `exe_mode: npugraph_ex`。该选项可能隐藏抓图问题，仅用于明确了解风险的调试场景。 |
-| `enable_dspark_markov_head_autofuse` | bool | `false` | 开启 DSpark Markov head 的 AutoFuse 优化，支持 `eager`、`npugraph_ex` 和 `ge_graph`，要求 `speculative_config.method: dspark`。`ge_graph` 使用非 fused decode。开启时同时设置环境变量 `export TORCHINDUCTOR_ASCENDC_AUTOTUNE_TOPN=10` 与 `export AUTOFUSE_FLAGS="--autofuse_enhance_precision_blacklist=Div"`，具体参考 [torchair 手册](https://gitcode.com/Ascend/torchair/blob/master/experimental/_inductor_npu_ext/docs/manuals.md#torchinductor_ascendc_autotune_topn)。 |
+| `enable_autofuse` | bool | `false` | 开启 DSpark AutoFuse，优化 Markov Head、草稿采样和置信度计算。合图解码时还覆盖草稿验证和输入准备。支持 `eager`、`npugraph_ex` 和 `ge_graph`，要求 `speculative_config.method: dspark`。`ge_graph` 使用非 fused decode。开启时同时设置环境变量 `export TORCHINDUCTOR_ASCENDC_AUTOTUNE_TOPN=10` 与 `export AUTOFUSE_FLAGS="--autofuse_enhance_precision_blacklist=Div"`，具体参考 [torchair 手册](https://gitcode.com/Ascend/torchair/blob/master/experimental/_inductor_npu_ext/docs/manuals.md#torchinductor_ascendc_autotune_topn)。 |
+| `enable_deepinfer_kernel` | bool | `False` | 启用 `mega_gate`，并在 DSpark 下启用 `fused_sample` 加速随机采样。DSpark 全贪心批次请保持关闭。 |
 | `kernel_config` | dict | `{}` | 按算子类型选择 kernel 实现，具体取值见下表。 |
 
 `kernel_config` 支持的配置项如下：
@@ -197,6 +198,46 @@ scheduler_config:
 **DSpark 合图解码。** 8 卡多模态 TP、8EP 和 8EP/8CP 示例均设置 `speculative_config.enable_drafter_fused_decode: True`。该开关仅适用于 `deepseek_v4_1`、`method: dspark`、`num_speculative_tokens > 0`，不支持 P/D 分离或 Attention/FFN 分离（AFD）。支持 `eager` 和 `npugraph_ex`，其中 `npugraph_ex` 将主模型验证、拒绝采样和下一轮草稿生成编译为一张图。
 
 将该开关设为 `False` 可保留 DSpark 并分别执行主模型和草稿模型。开启时，每步 Decode 日志中的 `[Fused decode]` 记录合计耗时；关闭时分别打印 `[Main]` 和 `[DsparkK]`（K 为草稿长度）。比较端到端性能时，请使用相同请求、采样参数和预热条件。
+
+### DSpark 融合采样（可选）
+
+随机采样时（例如 `temperature: 1.0`），DeepInfer 的 `fused_sample` 算子将温度缩放、概率归一化和随机选取 token 等操作融合执行，减少小算子调用和中间张量读写，可加速 DSpark 的草稿生成和主模型验证。
+
+该开关同时启用 `mega_gate`，请先按本文说明安装 DeepGEMM，并设置 `force_eplb: False`。Prefill 和 Decode 分离部署时，两端需使用相同的采样配置。
+
+启用后，草稿生成和主模型验证均使用 DeepInfer。混合批次中的贪心请求使用 Top-1。全贪心批次、固定贪心草稿或缺少必要输入时会报错，不会自动切换到原生采样。
+
+**1. 获取算子**　在推理容器内克隆 [DeepInfer 官方仓](https://github.com/deepseek-ai/DeepInfer)，无需安装完整的 DeepInfer。如果之前只提取过旧版 `tilelang_ops`，请更新到包含 `eos_token_id` 参数的版本。
+
+```bash
+git clone --depth 1 https://github.com/deepseek-ai/DeepInfer.git "$HOME/DeepInfer"
+```
+
+**2. 验证导入**　每次新开终端时执行以下命令。若使用已有源码，请按实际路径调整 `PYTHONPATH`，确认输出指向该仓库。
+
+```bash
+source /usr/local/Ascend/cann/bin/setenv.bash
+export PYTHONPATH="$HOME/DeepInfer/deepinfer/model_executor/layers${PYTHONPATH:+:$PYTHONPATH}"
+python3 -c 'import torch_npu; from tilelang_ops.asc import fused_sample; print(fused_sample.__file__)'
+```
+
+**3. 开启并运行**　TP8 和 8EP 示例默认使用贪心采样。请将所选 YAML 中的 `model_config.custom_params.enable_deepinfer_kernel` 设为 `True`，将 `data_config.temperature` 改为 `1.0`。保持 `speculative_config.method: dspark`，`speculative_config.draft_temperature` 留空或不配置，使草稿沿用请求的温度。然后在推理仓库根目录启动对应示例。
+
+TP8 示例默认开启 AutoFuse。单独验证 `fused_sample` 时，请将 `enable_autofuse` 设为 `False`。两者同时开启的组合尚未在 NPU 上验证，初始化时会输出告警。
+
+[TP8 配置](config/deepseek_v4_1_flash_rank_8_1bs_tp.yaml)
+
+```bash
+bash executor/scripts/infer.sh --model deepseek_v4_1 --yaml deepseek_v4_1_flash_rank_8_1bs_tp.yaml
+```
+
+[8EP 配置](config/deepseek_v4_1_flash_rank_8_8ep.yaml)
+
+```bash
+bash executor/scripts/infer.sh --model deepseek_v4_1 --yaml deepseek_v4_1_flash_rank_8_8ep.yaml
+```
+
+`log_0.log` 中的 `[DSpark] Sampling backend: deepinfer` 表示融合采样后端已加载。可在 Profiling 中查看 `fused_sample` 的实际调用。评估采样收益时，请单独对比草稿采样和验证耗时，端到端时延还会受 `mega_gate` 影响。
 
 ### 拉起多卡推理
 以下命令在仓库根目录执行。统一入口脚本位于 `executor/scripts/infer.sh`，通过以下参数控制启动：

@@ -38,14 +38,14 @@ PROB_SIZE = torch.empty((), dtype=PROB_DTYPE).element_size()
 
 
 class DSparkMetadata:
-    def __init__(self, draft_len: int, vocab_size: int):
+    def __init__(self, draft_len: int, vocab_size: int, *, use_logprobs: bool = False):
         self.shape = (draft_len, vocab_size)
         if any(type(size) is not int or size <= 0 for size in self.shape):
             raise ValueError("DSpark metadata requires positive draft and vocabulary sizes together")
         self.alignment = TOKEN_SIZE
         self.payload_size = (draft_len + 1) * TOKEN_SIZE + draft_len * vocab_size * PROB_SIZE
         self.layout = {
-            "format": "dspark_v1",
+            "format": "dspark_logprobs_v1" if use_logprobs else "dspark_v1",
             "alignment": self.alignment,
             "tensors": [
                 {"name": "spec_tokens", "dtype": str(TOKEN_DTYPE), "shape": [draft_len]},
@@ -120,7 +120,6 @@ class DSparkWorker(BaseSpeculativeWorker):
             model_path=infer_config.speculative_config.draft_model_path,
         )
         self.sampler = Sampler(device)
-        self.speculative_rejection_sampler = SpeculativeRejectionSampler(self.sampler)
         speculative_config = infer_config.speculative_config
         self.confidence_threshold = speculative_config.confidence_threshold
         self.draft_temperature = speculative_config.draft_temperature
@@ -135,7 +134,7 @@ class DSparkWorker(BaseSpeculativeWorker):
         return self.next_n
 
     def build_pd_metadata(self) -> DSparkMetadata:
-        return DSparkMetadata(self.next_n, self.model.config.vocab_size)
+        return DSparkMetadata(self.next_n, self.model.config.vocab_size, use_logprobs=self._use_draft_logprobs)
 
     def on_pd_restore(self, request) -> None:
         generator = request.generator
@@ -155,6 +154,11 @@ class DSparkWorker(BaseSpeculativeWorker):
             )
         configure_layers(self.model.dspark_target_layer_ids)
         self.main_model = main_model
+        create_sampler = getattr(self.model, "create_fused_sampler", None)
+        self.fused_sampler = create_sampler(self.sampler) if create_sampler else None
+        self.speculative_rejection_sampler = self.fused_sampler or SpeculativeRejectionSampler(self.sampler)
+        self._sampling_cache_suffix = getattr(self.fused_sampler, "cache_suffix", "")
+        self._use_draft_logprobs = getattr(self.fused_sampler, "uses_draft_logprobs", False)
         if self.infer_config.speculative_config.enable_drafter_fused_decode:
             self._fused_buffers = {}
             self.fused_model = self.model.create_fused_dspark_decode(
@@ -167,9 +171,10 @@ class DSparkWorker(BaseSpeculativeWorker):
 
     def warm_up_fused_decode(self, batch: Batch, model_inputs: Dict, main_worker: ModelWorker, eos_token_ids):
         spec_tokens = batch.draft_info.spec_tokens
-        batch.draft_info.draft_probs = torch.zeros(
-            *spec_tokens.shape, self.model.config.vocab_size, dtype=torch.float32, device=self.device,
-        ).scatter_(-1, spec_tokens.unsqueeze(-1), 1.0)
+        off_value, on_value = (float("-inf"), 0.0) if self._use_draft_logprobs else (0.0, 1.0)
+        batch.draft_info.draft_probs = torch.full(
+            (*spec_tokens.shape, self.model.config.vocab_size), off_value, dtype=torch.float32, device=self.device,
+        ).scatter_(-1, spec_tokens.unsqueeze(-1), on_value)
         if self.exe_mode == "npugraph_ex":
             from executor.utils.graph_utils import compile_model_forward
 
@@ -184,7 +189,7 @@ class DSparkWorker(BaseSpeculativeWorker):
                     f"markovtp{self.infer_config.speculative_config.markov_lmhead_tp_size}"
                     f"{'_afsplit' if self.fused_model.enable_markov_head_autofuse else ''}"
                     f"_temp{self.infer_config.data_config.temperature}_draft{self.draft_temperature}"
-                    f"_conf{self.confidence_threshold}"
+                    f"_conf{self.confidence_threshold}{self._sampling_cache_suffix}"
                 ),
             )
             if self.fused_model.enable_markov_head_autofuse:
@@ -231,21 +236,24 @@ class DSparkWorker(BaseSpeculativeWorker):
             draft_probs = pad("draft_probs", state.draft_probs)
             proposal_lens = self._get_proposal_lens(state, batch_size, draft_len, self.device)
         sampling_params = self._sampling_tensors(batch, capacity, vocab_size)
-        accept_draw = self.sampler.fill_random_by_request(
-            torch.empty((batch_size, draft_len), dtype=torch.float32, device=self.device), batch, "uniform")
-        replacement_noise = self.sampler.fill_random_by_request(
-            torch.empty((batch_size, vocab_size), dtype=torch.float32, device=self.device), batch, "exponential")
-        # Advance request RNGs even when greedy verification can skip the broadcasts.
-        if not sampling_params["all_greedy"]:
-            self._broadcast_sampling_noise(accept_draw, replacement_noise)
         verify_inputs = {
             "draft_tokens": pad("draft_tokens", state.spec_tokens),
             "draft_probs": draft_probs,
             "proposal_lens": pad("proposal_lens", proposal_lens),
-            "draws": (pad("accept_draw", accept_draw, 1), pad("replacement_noise", replacement_noise, 1)),
             "observes_eos": self.speculative_rejection_sampler.observes_eos_mask(batch, capacity, self.device),
             "eos_token_ids": tuple(sorted(eos_token_ids)),
         }
+        if self.fused_sampler is None:
+            accept_draw = self.sampler.fill_random_by_request(
+                torch.empty((batch_size, draft_len), dtype=torch.float32, device=self.device), batch, "uniform")
+            replacement_noise = self.sampler.fill_random_by_request(
+                torch.empty((batch_size, vocab_size), dtype=torch.float32, device=self.device), batch, "exponential")
+            # Advance request RNGs even when greedy verification can skip the broadcasts.
+            if not sampling_params["all_greedy"]:
+                self._broadcast_sampling_noise(accept_draw, replacement_noise)
+            verify_inputs["draws"] = (
+                pad("accept_draw", accept_draw, 1), pad("replacement_noise", replacement_noise, 1),
+            )
         draft_greedy = (sampling_params["all_greedy"] if self.draft_temperature is None
                         else self.fused_model.fixed_draft_greedy)
         noise = self._proposal_sample_noise(batch, batch_size, vocab_size, draft_greedy)
@@ -327,6 +335,7 @@ class DSparkWorker(BaseSpeculativeWorker):
                 cache_namespace=(
                     f"{type(self.model).__name__}/proposal_q{self.next_n}"
                     f"{'_afsplit' if getattr(self.model, 'enable_autofuse', False) else ''}"
+                    f"{self._sampling_cache_suffix}"
                 ),
             )
         batch_size = logits.shape[0]
@@ -359,7 +368,7 @@ class DSparkWorker(BaseSpeculativeWorker):
         *,
         temperature_override: float | None = None,
     ):
-        return self.sampler.build_sampling_tensors(
+        params = self.sampler.build_sampling_tensors(
             batch,
             batch_size,
             vocab_size,
@@ -368,6 +377,9 @@ class DSparkWorker(BaseSpeculativeWorker):
             default_top_k=self.infer_config.data_config.top_k,
             temperature_override=temperature_override,
         )
+        if self.fused_sampler is not None:
+            self.fused_sampler.prepare_inputs(batch, params, self._broadcast_sampling_noise)
+        return params
 
     def _proposal_sample_noise(
         self,
@@ -376,7 +388,7 @@ class DSparkWorker(BaseSpeculativeWorker):
         vocab_size: int,
         all_greedy: bool,
     ) -> Optional[torch.Tensor]:
-        if all_greedy:
+        if all_greedy or self.fused_sampler is not None:
             return None
         noise = torch.empty(
             batch_size,
@@ -433,6 +445,14 @@ class DSparkWorker(BaseSpeculativeWorker):
             batch, batch_size, target_logits.shape[-1],
         )
         draft_probs = state.draft_probs[:, :draft_len, :]
+        if self.fused_sampler is not None:
+            result = self.fused_sampler.sample_logits(
+                target_logits[:, :draft_len + 1], target_sampling, batch=batch, draft_tokens=spec_tokens,
+                draft_probs=draft_probs, fallback_tokens=main_next_tokens, proposal_lens=proposal_lens,
+                eos_token_ids=eos_token_ids,
+            )
+            return result.accepted_num, result.output_tokens, result.proposal_lens
+
         target_probs = self.sampler.logits_to_probs(
             target_logits[:, :draft_len + 1, :],
             target_sampling,

@@ -158,6 +158,11 @@ class DeepseekV41FusedDSparkDecode(nn.Module):
     def _verify(self, target_logits, verify_inputs, sampling_params):
         """Verify the previous proposal using request-local noise drawn outside."""
         verify_logits = target_logits[:self.batch_size, :self.next_n + 1]
+        deepinfer_sampler = self.draft_model.deepinfer_sampler
+        if deepinfer_sampler is not None:
+            return deepinfer_sampler.sample_logits(
+                verify_logits, sampling_params, batch=None, fallback_tokens=self._fallback_tokens, **verify_inputs,
+            )
         return self._rejection_sampler.sample(
             batch=None, target_probs=Sampler.logits_to_probs(verify_logits, sampling_params),
             fallback_tokens=self._fallback_tokens, **verify_inputs,
