@@ -25,6 +25,7 @@ model_config:
     enable_ced_prefill_tail: True  # CED prefill tail: only replay the last window tokens after the boundary layer
     # Enable optimization when needed.
     enable_autofuse: False
+    enable_deepinfer_kernel: False  # need to install the DeepGEMM operator library in advance, mega_gate will override the gate_topk function
 
 speculative_config:  # Speculative decoding
   enable_drafter_fused_decode: True

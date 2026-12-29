@@ -37,6 +37,7 @@ model_config:
     enable_sparse_grouplist: True
 # Enable AutoFuse optimization when needed.
     enable_autofuse: True
+    enable_deepinfer_kernel: False  # need to install the DeepGEMM operator library in advance, mega_gate will override the gate_topk function
 
 speculative_config:
   enable_drafter_fused_decode: True

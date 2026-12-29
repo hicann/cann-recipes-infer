@@ -17,9 +17,9 @@ model_config:
     engram_tp_size: 8
     kernel_config:
       megamoe: ascendc  # ascendc (both), native (off), prefill_ascendc, decode_ascendc, deepgemm (Prefill; native EP Decode).
-      # hc_post/gate_topk/engram tilelang implementations.
       mega_mhc: ascendc
       enable_tilelang: true
+    enable_deepinfer_kernel: False  # need to install the DeepGEMM operator library in advance, mega_gate will override the gate_topk function
 
 data_config:
   dataset: "default_multimodal"

@@ -80,6 +80,7 @@ from .modules.compressor import write_compressed_kv
 from .modules.indexer import FusedIndexer
 from .modules.registry import OpKernel, auto_import_modules
 from .modules.mega_config import use_mega_mla, use_mega_mla_continuous, use_tp8_reuse
+from .modules.mega_gate import _mega_gate_gemm
 from .modeling_deepseek_vision import DeepseekV41VisionModel
 from .modules.op_impls.mhc import make_identity_pre_mix, hc_pre_mix
 from .modules.all_reduce_mhc_norm import (
@@ -1163,6 +1164,25 @@ class Attention(nn.Module):
         return x
 
 
+class DeepseekV41MegaGateMoE(MoE):
+    """Replace only the gate computation, reusing the shared MoE forward path."""
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+
+    def _compute_forward_gate(self, hidden_states, input_ids=None, image_mask=None, *, is_prefill=False,
+                              gate_topk_fn=None):
+        x = hidden_states.reshape(-1, hidden_states.shape[-1]).contiguous()
+        image_bias = self.gate.bias_vl if image_mask is not None else None
+        mask = image_mask.view(-1) if image_bias is not None else None
+        ep_rank = self.comm_manager.get_rank("moe_ep_group") if self.moe_ep_size > 1 else 0
+        topk_idx, topk_weight = _mega_gate_gemm(
+            x, self.gate.weight, self.gate.e_score_correction_bias, image_bias, mask,
+            self.top_k, float(self.routed_scaling_factor), ep_rank, self.scoring_func,
+        )
+        return topk_idx, topk_weight, None
+
+
 class DeepseekV41DecoderLayer(nn.Module):
     def __init__(
         self,
@@ -1203,7 +1223,11 @@ class DeepseekV41DecoderLayer(nn.Module):
             n_routed_experts = int(getattr(config, "dspark_n_routed_experts", 0) or 0) or n_routed_experts
             num_experts_per_tok = int(getattr(config, "dspark_n_activated_experts", 0) or 0) or num_experts_per_tok
 
-        self.ffn = MoE(
+        self.enable_deepinfer_kernel = infer_config.model_config.custom_params.get(
+            "enable_deepinfer_kernel", False
+        )
+        moe_cls = DeepseekV41MegaGateMoE if self.enable_deepinfer_kernel else MoE
+        self.ffn = moe_cls(
             config,
             self.infer_config,
             self.comm_manager,
@@ -1491,7 +1515,11 @@ class DeepseekV41Model(DeepseekV41PreTrainedModel):
             if not name.startswith(field):
                 continue
             key = layer_idx if scope is _Scope.PER_LAYER else self.layer_to_source.get(layer_idx, layer_idx)
-            if getattr(self, "decode_backends", None) and field in ("win_kv", "cmp_cache"):
+            # Mega Gate can receive non-finite values from an uninitialized KV null block.
+            if field in ("win_kv", "cmp_cache") and (
+                getattr(self, "decode_backends", None)
+                or self.infer_config.model_config.custom_params.get("enable_deepinfer_kernel", False)
+            ):
                 initialize_packed_null_block(tensor, self.head_dim, compressed=(field == "cmp_cache"))
             store[key] = tensor
             targets = self.source_to_layers.get(key, [key]) if scope is _Scope.SHARED else [key]
@@ -2497,6 +2525,17 @@ class DeepseekV41ForCausalLM(DeepseekV41PreTrainedModel):
         parallel_config = infer_config.parallel_config
         scheduler_config = infer_config.scheduler_config
 
+        enable_deepinfer_kernel = custom_params.get("enable_deepinfer_kernel", False)
+        if enable_deepinfer_kernel:
+            if model_config.force_eplb:
+                raise ValueError("mega_gate requires force_eplb=False")
+            if config.topk_method != "noaux_tc":
+                raise ValueError("mega_gate requires noaux_tc routing")
+            logger.warning_once(
+                "The mega_gate operator is enabled. "
+                "The standalone gate_topk operator configuration will have no effect."
+            )
+
         if use_mega_mla(infer_config):
             if (config.hidden_size, config.q_lora_rank, config.head_dim, config.qk_rope_head_dim) != (
                 5120, 1280, 512, 64
@@ -2762,9 +2801,10 @@ class DeepseekV41ForCausalLM(DeepseekV41PreTrainedModel):
                 module_name.endswith(".compressor.wkv")
                 and self.get_submodule(module_name.rsplit(".", 1)[0]).compress_ratio == 1
             )
+            is_ffn_gate = module_name.endswith(".ffn.gate")
             is_weight_nz = enable_weight_nz and not (
                 ("compressor" in module_name and not is_c1a_compressor)
-                or module_name.endswith(".ffn.gate")
+                or is_ffn_gate
                 or (self.megamoe_backend is not None and ".shared_experts." in module_name)
                 or (is_wq_b_transpose and "attn.wq_b" in module_name)
                 or ("markov_w2" in module_name)
@@ -2772,6 +2812,11 @@ class DeepseekV41ForCausalLM(DeepseekV41PreTrainedModel):
             )
 
             is_transpose = False if "compressor" in module_name else True
+            # mega_gate requires the weight data without transpose.
+            if (is_ffn_gate
+                    and isinstance(self.get_submodule(module_name.rsplit(".", 1)[0]), DeepseekV41MegaGateMoE)):
+                # Mega Gate consumes contiguous ND [experts, hidden] weights.
+                is_transpose = False
 
             # Indexer prologue kernels consume output-major weights in
             # FRACTAL_NZ.  The K prologue uses the same layout for wk.

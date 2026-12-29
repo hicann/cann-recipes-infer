@@ -590,8 +590,10 @@ class DeepseekV41DSparkModel(DeepseekV41Model):
             self.cache_entries_by_layer[stage_idx] = cache_entries
 
     def _make_win_kv_setter(self, cache):
+        enable_deepinfer_kernel = self.infer_config.model_config.custom_params.get("enable_deepinfer_kernel", False)
+
         def _set_win_kv(tensor):
-            if self.use_attn_prologue:
+            if self.use_attn_prologue or enable_deepinfer_kernel:
                 initialize_packed_null_block(tensor, self.config.head_dim)
             cache.win_kv = tensor
 

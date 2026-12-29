@@ -19,6 +19,7 @@ model_config:
     enable_multi_streams: True
     enable_engram_offload: True
     engram_tp_size: 8
+    enable_deepinfer_kernel: False  # need to install the DeepGEMM operator library in advance, mega_gate will override the gate_topk function
 
 data_config:
   dataset: "default_multimodal"
