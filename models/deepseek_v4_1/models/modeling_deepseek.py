@@ -2536,8 +2536,6 @@ class DeepseekV41ForCausalLM(DeepseekV41PreTrainedModel):
 
         enable_deepinfer_kernel = custom_params.get("enable_deepinfer_kernel", False)
         if enable_deepinfer_kernel:
-            if model_config.force_eplb:
-                raise ValueError("mega_gate requires force_eplb=False")
             if config.topk_method != "noaux_tc":
                 raise ValueError("mega_gate requires noaux_tc routing")
             logger.warning_once(
