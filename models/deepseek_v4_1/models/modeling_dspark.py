@@ -42,7 +42,6 @@ from executor.core.engine.sampler import RejectionSamplingResult, Sampler, Specu
 from executor.core.kv_cache.cache_info import CacheEntry, LayerCacheInfo, ModelCacheInfo
 from executor.model_loader.weight_utils import default_weight_loader
 from executor.utils import weight_dequant, calc_moe_hccl_buffer_size
-from executor.utils.forward_metadata import get_forward_metadata
 from executor.utils.stream_utils import npu_stream_switch, record_event, wait_event, record_stream
 from module.fuse_moe_gmm import FusedMoEGMM
 from module.linear import ColumnParallelLinear, ReplicatedLinear, VocabParallelEmbedding
@@ -317,8 +316,9 @@ class DSparkAttention(Attention):
             draft_kv = self.norm_rope_kv(self.wkv(x), draft_rope)
             self.update_win_kv(draft_kv, pa_inputs["draft_slot_mapping"], kv_cache.win_kv)
         else:
-            _, _, q = self.attn_prologue_backend.run(
-                x, *rope_slices["prologue"], pa_inputs["draft_prologue_slots"], kv_cache.win_kv)
+            _, q = self.attn_prologue_backend.run(
+                x, *rope_slices["prologue"], pa_inputs["draft_prologue_slots"], kv_cache.win_kv,
+                rope_slices["prologue_rope"])
 
         attn_output = self.sparse_attn(q, kv_cache.win_kv, None, None, attn_metadata, False)
 
@@ -774,6 +774,7 @@ class DeepseekV41DSparkModel(DeepseekV41Model):
                 value.reshape(-1, 64).float().contiguous() for value in (draft_cos, draft_sin))
             if self.use_attn_prologue:
                 attn_metadata["dspark_rope_slices"]["prologue"] = fused_draft_rope
+                attn_metadata["dspark_rope_slices"]["prologue_rope"] = {}
             if self.use_attn_epilogue:
                 attn_metadata["dspark_epilogue_rope"] = fused_draft_rope
         self.update_main_cache(main_x, (main_cos, main_sin), attn_metadata["dspark_pa_inputs"]["main_slot_mapping"])

@@ -74,7 +74,7 @@ from .modules import Compressor, Engram, EngramLayout, NgramHashState
 from .modules.indexer import Indexer, MXFP4_VALUES_PER_BYTE, MXFP4_SCALE_GROUP_SIZE
 from .modules.common_modules import initialize_packed_null_block
 from .modules.fused_runtime import (
-    get_fused_rope, prepare_decode_metadata, prepare_decode_resources, register_decode_backend,
+    prepare_decode_metadata, prepare_decode_resources, register_decode_backend,
 )
 from .modules.compressor import write_compressed_kv
 from .modules.indexer import FusedIndexer
@@ -291,7 +291,6 @@ class Attention(nn.Module):
         )
         # Source layers pair LI and Gather FA on even ranks with the prologue on odd ranks.
         self.li_on_mla_card = self.use_separate_mla and use_mega_mla_continuous(infer_config)
-        self.runs_decode_prologue = not self.li_on_mla_card or self.global_rank % 2 == 1
         self.local_q_heads = self.low_latency_tp and not self.use_separate_mla
         self.is_mla_rank = not self.use_separate_mla or self.global_rank % 2 == 0
         self.attn_group_name = "attn_tp_group"
@@ -446,8 +445,10 @@ class Attention(nn.Module):
         is_ced_prefill_tail = attn_metadata.get("is_ced_prefill_tail", False)
         if not attn_metadata["is_prefill"] and self.attn_prologue_backend is not None:
             backend = self.attn_prologue_backend
-            cos, sin = get_fused_rope(attn_metadata, backend.rope_key)
-            return backend.run(x, cos, sin, attn_metadata["cache_slot_mapping"]["win_kv"], kv_cache.win_kv)
+            cos, sin = attn_metadata["projection_rope"][backend.rope_key]
+            qr, q = backend.run(x, cos, sin, attn_metadata["cache_slot_mapping"]["win_kv"],
+                                kv_cache.win_kv, attn_metadata.get("prologue_rope"))
+            return kv_cache.win_kv, qr, q
         if attn_metadata["is_prefill"] and self.cp_size > 1 and not is_ced_prefill_tail:
             return self.compute_win_cache_cp(x, kv_cache, attn_metadata)
         # The recipe Linear modules handle their own weight/activation quantization.
@@ -948,9 +949,8 @@ class Attention(nn.Module):
     def send_decode_prologue(self, x, metadata, cache):
         backend = self.attn_prologue_backend
         if backend is not None:
-            cos, sin = get_fused_rope(metadata, backend.rope_key)
-            staging, _, q = backend.run(x, cos, sin)
-            rows = staging.view(x.shape[0], backend.win_cache_dim)
+            cos, sin = metadata["projection_rope"][backend.rope_key]
+            rows, _, q = backend.run_staged(x, cos, sin, metadata.get("prologue_rope"))
         else:
             # Form contiguous packed rows without scattering into the peer's unused cache.
             qr = self.q_norm(self.wq_a(x))
@@ -2216,7 +2216,16 @@ class DeepseekV41Model(DeepseekV41PreTrainedModel):
             cos_sin = self.generate_cos_sin(attn_metadata, hidden_states)
             attn_metadata.update({'cos_sin': cos_sin})
         if not is_prefill and getattr(self, "decode_backends", None):
+            # Prologue and Epilogue use main-stream RoPE. They do not need Indexer
+            # or compressed attention metadata queued on the metadata stream.
+            if self.projection_rope_keys:
+                attn_metadata["projection_rope"] = {
+                    key: tuple(t.reshape(-1, 64).float().contiguous() for t in cos_sin[key])
+                    for key in self.projection_rope_keys
+                }
             prepare_decode_metadata(self, attn_metadata)
+            if self.use_attn_prologue:
+                attn_metadata["prologue_rope"] = {}
 
         residual = None
         prefill_moe_global_chunks = self.get_prefill_moe_global_chunks(hidden_states, is_prefill)
@@ -3653,44 +3662,56 @@ class DeepseekV41ForCausalLM(DeepseekV41PreTrainedModel):
         prologue = kernels.get("attn_prologue", "ascendc")
         epilogue = kernels.get("attn_epilogue", "ascendc")
         use_prologue = prologue == "ascendc"
+        self.model.use_attn_prologue = use_prologue
+        self.model.projection_rope_keys = ()
         use_epilogue = epilogue == "ascendc"
         if not use_prologue and not use_epilogue:
             return
         if use_prologue:
             from .modules.attn_prologue import AttnPrologueBackend
+
+            if self.is_dspark:
+                namespace = getattr(self, "graph_cache_namespace", "dsv41")
+                self.graph_cache_namespace = f"{namespace}_prologue_shared_rope_v1"
+            prologue_batches = {self.batch_size_per_rank}
+            if self.is_dspark and self.cp_size > 1 and self.disagg_mode != "DECODE":
+                prologue_batches.add(self.infer_config.scheduler_config.cp_mini_batch)
+            query_len = (self.config.dspark_block_size if self.is_dspark
+                         else 1 + self.infer_config.speculative_config.num_speculative_tokens)
+            prologue_tokens = tuple(batch * query_len for batch in sorted(prologue_batches))
         if use_epilogue:
             from .modules.attn_epilogue import AttnEpilogueBackend
         role = "draft" if self.is_dspark else "target"
-        rope_specs = set()
-        prologue_batches = {self.batch_size_per_rank}
-        if self.is_dspark and self.cp_size > 1 and self.disagg_mode != "DECODE":
-            prologue_batches.add(self.infer_config.scheduler_config.cp_mini_batch)
-        query_len = (self.config.dspark_block_size if self.is_dspark
-                     else 1 + self.infer_config.speculative_config.num_speculative_tokens)
+        projection_keys = set()
 
         for layer in self.model.layers:
             attention = layer.attn
             if not attention.is_mla_rank and not attention.li_on_mla_card:
                 continue
-            # Standalone prologue applies to layers not handled by fused mega_mla:
-            # non-low-latency TP, uncompressed layers, or separate-MLA source layers.
-            is_standalone_prologue_layer = (
+            # These layers run a standalone prologue outside fused Mega MLA.
+            indexer_layer = (
                 not attention.low_latency_tp
                 or not attention.compress_ratio
-                or attention.attn_group_name == "separate_mla_tp"
+                or (
+                    attention.use_separate_mla
+                    and (not attention.li_on_mla_card or not attention.is_mla_rank)
+                )
             )
             # Fused epilogue requires full local o_proj (low_latency_tp or oproj_tp_size == 1).
             supports_fused_epilogue = attention.low_latency_tp or attention.oproj_tp_size == 1
-            if (use_prologue and is_standalone_prologue_layer
-                    and attention.runs_decode_prologue):
-                attention.attn_prologue_backend = AttnPrologueBackend(attention, role)
-                for batch in sorted(prologue_batches):
-                    attention.attn_prologue_backend.prepare(batch * query_len)
-                rope_specs.add((attention.attn_prologue_backend.rope_key, False))
+            if use_prologue and indexer_layer:
+                backend = AttnPrologueBackend(attention, role)
+                for tokens in prologue_tokens:
+                    backend.prepare(tokens)
+                    if attention.li_on_mla_card and not attention.is_mla_rank:
+                        backend.staging_buffers(tokens, attention.wq_a.weight.device)
+                attention.attn_prologue_backend = backend
+                projection_keys.add(attention.attn_prologue_backend.rope_key)
             if use_epilogue and supports_fused_epilogue and attention.is_mla_rank:
                 attention.attn_epilogue_backend = AttnEpilogueBackend(attention)
-                rope_specs.add((attention.attn_epilogue_backend.rope_key, False))
-        register_decode_backend(self, f"prologue_{prologue}_epilogue_{epilogue}", rope_specs=rope_specs)
+                projection_keys.add(attention.attn_epilogue_backend.rope_key)
+        self.model.projection_rope_keys = tuple(sorted(projection_keys))
+        register_decode_backend(self, f"prologue_{prologue}_epilogue_{epilogue}")
 
     def offload_weights(self):
         if not self.enable_engram_offload:

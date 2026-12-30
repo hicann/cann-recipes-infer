@@ -3,7 +3,7 @@
 """Decode attention with local output projection."""
 
 import importlib
-from typing import Optional, Tuple
+from typing import List, Optional, Tuple
 
 import torch
 
@@ -182,6 +182,47 @@ def _output_projection(linear, shape):
     return weight, scale.contiguous()
 
 
+@torch.library.custom_op("dsv41::continuous_mla_cache", mutates_args=("win_cache",))
+def _mega_mla_continuous(
+    x: torch.Tensor, gfq: torch.Tensor, gfk: torch.Tensor,
+    weights: List[torch.Tensor], scales: List[torch.Tensor],
+    win_cache: torch.Tensor, cmp: torch.Tensor, lengths: torch.Tensor,
+    ranges: torch.Tensor, sink: torch.Tensor,
+    cos: torch.Tensor, sin: torch.Tensor, slots: torch.Tensor,
+    win_table: torch.Tensor, cu_q: torch.Tensor, used_q: torch.Tensor, used_win: torch.Tensor,
+    woa: torch.Tensor, sa: torch.Tensor, wob: torch.Tensor, sb: torch.Tensor,
+    grid: int, dynamic_t: bool = True,
+) -> torch.Tensor:
+    # Keep the mutable graph input in its original dtype. A byte view at the
+    # call site can force functionalization to clone the underlying KV storage.
+    query_down_weight, kv_weight, query_up_weight = weights
+    query_down_scale, kv_scale, query_up_scale = scales
+    return torch.ops.cannbotdsl.mega_mla_continuous(
+        hidden_states=x, hidden_states_scale=None,
+        query_norm_weight=gfq, kv_norm_weight=gfk,
+        query_down_proj_weight=query_down_weight, kv_proj_weight=kv_weight,
+        query_up_proj_weight=query_up_weight,
+        query_down_proj_scale=query_down_scale,
+        kv_proj_scale=kv_scale,
+        query_up_proj_scale=query_up_scale,
+        win_kv=win_cache.view(torch.uint8), window_cache_slots=slots,
+        win_kv_ranges=ranges, cmp_kv=cmp, seqused_gather_cmp_kv=lengths,
+        attn_sink=sink, rope_cos=cos, rope_sin=sin,
+        woa=woa, descale_woa=sa,
+        wob=wob, descale_wob=sb,
+        block_table=win_table, cu_seqlens_qo=cu_q, seqused_q=used_q, cache_seqlens=used_win, grid=grid,
+        dynamic_t=dynamic_t,
+    )
+
+
+@_mega_mla_continuous.register_fake
+def _mega_mla_continuous_fake(
+    x, gfq, gfk, weights, scales, win_cache, cmp, lengths, ranges,
+    sink, cos, sin, slots, win_table, cu_q, used_q, used_win, woa, sa, wob, sb, grid, dynamic_t=True,
+):
+    return x.new_empty(x.shape, dtype=torch.bfloat16)
+
+
 class MegaMlaContinuousBackend:
     """Shared TP/DP weight binding, source FA and complete Reuse attention."""
 
@@ -301,23 +342,12 @@ class MegaMlaContinuousBackend:
         gather_done = step.pop("gather_done", None)
         if gather_done is not None:
             gather_done.wait()
-        query_down_weight, kv_weight, query_up_weight = self.weights
-        query_down_scale, kv_scale, query_up_scale = self.scales
-        woa, sa, wob, sb = self.output_weights
-        return torch.ops.cannbotdsl.mega_mla_continuous(
-            hidden_states=x.contiguous(), hidden_states_scale=None,
-            query_norm_weight=self.gfq, kv_norm_weight=self.gfk,
-            query_down_proj_weight=query_down_weight, query_down_proj_scale=query_down_scale,
-            query_up_proj_weight=query_up_weight, query_up_proj_scale=query_up_scale,
-            kv_proj_weight=kv_weight, kv_proj_scale=kv_scale,
-            win_kv=window.view(torch.uint8), window_cache_slots=step["win_slots"],
-            win_kv_ranges=ranges, cmp_kv=gathered, seqused_gather_cmp_kv=lengths,
-            attn_sink=self.sink, rope_cos=cos, rope_sin=sin,
-            woa=woa, descale_woa=sa, wob=wob, descale_wob=sb,
-            block_table=step["win_table"], cu_seqlens_qo=cu_q, seqused_q=used_q,
-            cache_seqlens=step["used_win"], grid=self.grid,
-            dynamic_t=self.dynamic_t and x.shape[0] <= DYNAMIC_PROFILE_MAX_QUERY_ROWS,
-        )
+        return torch.ops.dsv41.continuous_mla_cache(
+            x.contiguous(), self.gfq, self.gfk, self.weights, self.scales,
+            window, gathered, lengths, ranges, self.sink, cos, sin,
+            step["win_slots"], step["win_table"], cu_q, used_q, step["used_win"],
+            *self.output_weights, self.grid,
+            self.dynamic_t and x.shape[0] <= DYNAMIC_PROFILE_MAX_QUERY_ROWS)
 
 
 def initialize_mega_mla_continuous(owner):
@@ -356,6 +386,6 @@ def initialize_mega_mla_continuous(owner):
     )
     owner.model.mega_mla_continuous_source_query_shapes = dict(sorted(source_query_shapes.items()))
     owner.preprocess_model_inputs = owner.preprocess_mega_decode_inputs
-    owner.graph_cache_namespace = "dsv41_mega_mla_continuous"
+    owner.graph_cache_namespace = "dsv41_mega_mla_continuous_native_cache"
     if owner.low_latency_tp:
         owner.graph_cache_namespace += "_tp8_paired_gather" if tp8_reuse else "_li_mla_colocated"

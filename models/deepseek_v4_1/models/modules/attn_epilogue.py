@@ -5,8 +5,6 @@
 import torch
 import torch_npu
 
-from .fused_runtime import get_fused_rope
-
 # Ascend ACL tensor format codes used by torch_npu.get_npu_format / npu_format_cast.
 ACL_FORMAT_ND = 2
 ACL_FORMAT_FRACTAL_NZ = 29
@@ -46,7 +44,7 @@ class AttnEpilogueBackend:
         return weight, scale.contiguous().view(torch.float8_e8m0fnu)
 
     def run(self, output, metadata, *, rope=None):
-        cos, sin = get_fused_rope(metadata, self.rope_key) if rope is None else rope
+        cos, sin = metadata["projection_rope"][self.rope_key] if rope is None else rope
         # The DSL epilogue takes RoPE sine before cosine.
         return self._attn_epilogue(
             output.to(torch.bfloat16).contiguous(), self.woa, self.wob, self.sa, self.sb, sin, cos)
