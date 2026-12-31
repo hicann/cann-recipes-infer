@@ -121,12 +121,8 @@ class Scheduler:
             if len(prompt) == 0:
                 raise ValueError("Empty prompt list")
             if isinstance(prompt[0], dict):
-                template_kwargs = {"reasoning_effort": "none"}
+                template_kwargs = {}
                 if chat_template_kwargs:
-                    if "reasoning_effort" in chat_template_kwargs:
-                        template_kwargs["reasoning_effort"] = (
-                            chat_template_kwargs["reasoning_effort"]
-                        )
                     if "enable_thinking" in chat_template_kwargs:
                         template_kwargs["enable_thinking"] = (
                             chat_template_kwargs["enable_thinking"]
@@ -267,8 +263,18 @@ class Scheduler:
             Request IDs for the created batch requests.
         """
         shared_input_ids, prefix_len, suffix_len = self._prepare_template_layout(prompt)
+        input_max_length = self.input_truncated_len
+        if (
+            self.mm_processor is not None
+            and self.mm_processor.should_defer_truncation(prompt)
+        ):
+            input_max_length = None
         batch_input_ids = self._build_template_preserving_batch(
-            shared_input_ids, prefix_len, suffix_len, batch_size
+            shared_input_ids,
+            prefix_len,
+            suffix_len,
+            batch_size,
+            input_max_length,
         )
 
         request_ids = [
@@ -286,29 +292,48 @@ class Scheduler:
         prefix_len: int,
         suffix_len: int,
         batch_size: int,
+        input_max_length: Optional[int] = None,
     ) -> List[torch.Tensor]:
         """Build variable-length inputs while retaining both template ends."""
-        low = prefix_len + suffix_len + 1
-        high = len(shared_input_ids)
+        minimum_input_length = prefix_len + suffix_len + 1
+        if (
+            input_max_length is not None
+            and input_max_length < minimum_input_length
+        ):
+            raise ValueError(
+                "input_truncated_len is too small to retain the chat template "
+                "prefix and generation suffix"
+            )
+        maximum_input_length = len(shared_input_ids)
+        if input_max_length is not None:
+            maximum_input_length = min(maximum_input_length, input_max_length)
 
-        def cut(length: int) -> torch.Tensor:
-            if length == len(shared_input_ids):
+        def truncate_preserving_template(input_length: int) -> torch.Tensor:
+            if input_length == len(shared_input_ids):
                 return shared_input_ids
-            body_end = length - suffix_len
-            return torch.cat((shared_input_ids[:body_end], shared_input_ids[-suffix_len:]))
+            body_end_index = input_length - suffix_len
+            return torch.cat(
+                (shared_input_ids[:body_end_index], shared_input_ids[-suffix_len:])
+            )
 
-        batch_input_ids = [cut(high)] * batch_size
-        if batch_size <= 1 or high == low:
+        batch_input_ids = [
+            truncate_preserving_template(maximum_input_length)
+        ] * batch_size
+        if batch_size <= 1 or maximum_input_length == minimum_input_length:
             return batch_input_ids
 
         if self.config.rand_prompt_rate == 0:
-            batch_input_ids[-1] = cut(max(low, int(high * 0.99)))
+            batch_input_ids[-1] = truncate_preserving_template(
+                max(minimum_input_length, int(maximum_input_length * 0.99))
+            )
             return batch_input_ids
 
         rng = random.Random(PROMPT_RANDOMIZATION_SEED)
         count = math.ceil(batch_size * self.config.rand_prompt_rate)
         for index in rng.sample(range(batch_size), count):
-            batch_input_ids[index] = cut(rng.randint(low, high - 1))
+            batch_input_ids[index] = truncate_preserving_template(
+                rng.randint(minimum_input_length, maximum_input_length - 1)
+            )
         return batch_input_ids
 
     def _enqueue_admitted_request(self, request: Request) -> None:
