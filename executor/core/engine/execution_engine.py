@@ -24,7 +24,7 @@ import torch_npu
 
 from executor.core.config import InferenceConfig, PlatformVersion
 from executor.utils import get_default_group
-from executor.utils.forward_metadata import PrefillCPMetaData, set_forward_metadata, get_forward_metadata
+from executor.utils.forward_metadata import BatchStage, PrefillCPMetaData, set_forward_metadata, get_forward_metadata
 from executor.utils.profiler_context import ProfilerManager, ProfilerPhase
 from executor.core.model_worker import DSparkWorker, ModelWorker, MTPWorker
 from executor.core.mm_processor_registry import get_mm_processor
@@ -376,22 +376,38 @@ class ExecutionEngine:
         cp_metadata = None
 
         if is_prefill:
-            position_ids = torch.cat(
-                [torch.arange(seq_len, dtype=torch.long, device=self.device) for seq_len in seq_lens.tolist()]
+            batch_stage = batch.batch_stage if batch is not None else BatchStage.PREFILL
+            prefill_ranges = (
+                [request.get_prefill_range() for request in batch.requests]
+                if batch is not None
+                else [(0, int(seq_len)) for seq_len in seq_lens.tolist()]
             )
-            actual_seq_lengths_kv = seq_lens.to(self.device)
+            position_ids = torch.cat(
+                [torch.arange(start, end, dtype=torch.int64, device=self.device)
+                 for start, end in prefill_ranges]
+            )
+            actual_seq_lengths_kv = torch.tensor(
+                [end for _, end in prefill_ranges], dtype=torch.int64, device=self.device
+            )
             actual_seq_lengths_q = actual_seq_lengths_kv.clone()
+            if batch_stage == BatchStage.SUFFIX:
+                actual_seq_lengths_q = seq_lens.to(self.device)
             actual_seq_lengths_cu_kv = actual_seq_lengths_kv.cumsum(0)
-            actual_seq_lengths_cu_q = actual_seq_lengths_cu_kv.clone()
+            actual_seq_lengths_cu_q = actual_seq_lengths_q.cumsum(0)
             actual_seq_lengths_cu_list_kv = None
             actual_seq_lengths_cu_list_q = None
             kv_len_list = []
             cache_seq_len = self.input_truncated_len + self.max_new_tokens
-            for req_idx, seq_len in enumerate(seq_lens.tolist()):
-                slot_idx = request_offset + req_idx
+            for req_idx, (start_pos, end_pos) in enumerate(prefill_ranges):
+                request = batch.requests[req_idx] if batch is not None else None
+                slot_idx = (
+                    request.legacy_cache_slot
+                    if request is not None and request.legacy_cache_slot >= 0
+                    else request_offset + req_idx
+                )
                 start = slot_idx * cache_seq_len
                 kv_len_list.append(
-                    torch.arange(start, start + seq_len, dtype=torch.long, device=self.device)
+                    torch.arange(start + start_pos, start + end_pos, dtype=torch.int64, device=self.device)
                 )
             kv_len = torch.cat(kv_len_list) if kv_len_list else torch.empty(0, dtype=torch.long, device=self.device)
         else:
@@ -478,6 +494,7 @@ class ExecutionEngine:
             block_table=block_tables,
             slot_mapping=slot_mapping,
             cp_metadata=cp_metadata,
+            batch_stage=batch_stage if is_prefill else BatchStage.DECODE,
         )
         model_inputs = {
             "input_ids": input_ids.contiguous(),
@@ -490,6 +507,36 @@ class ExecutionEngine:
                 "request_offset": request_offset,
             })
         return model_inputs
+
+    def _prepare_stage_visual_embeddings(self, batch: Batch) -> Optional[torch.Tensor]:
+        if self.mm_embedding_store is None or batch.is_dummy:
+            return None
+
+        request_ids = [request.request_id for request in batch.requests]
+        if batch.batch_stage == BatchStage.PREFILL and not batch.is_prefix_cache_build:
+            return self.mm_embedding_store.pop_many(request_ids)
+
+        embeddings = self.mm_embedding_store.get_many(request_ids)
+        stage_embeddings = []
+        for request, embedding in zip(batch.requests, embeddings):
+            start, end = request.get_prefill_range()
+            input_ids = request.input_ids.reshape(-1)
+            image_mask = input_ids == self.hf_config.image_token_id
+            stage_image_mask = image_mask[start:end]
+            if not stage_image_mask.any():
+                continue
+            image_ordinals = image_mask.long().cumsum(0) - 1
+            stage_ordinals = image_ordinals[start:end][stage_image_mask]
+            stage_embeddings.append(
+                embedding.index_select(0, stage_ordinals.to(embedding.device))
+            )
+
+        if batch.batch_stage == BatchStage.SUFFIX:
+            self.mm_embedding_store.pop_many(request_ids)
+
+        if not stage_embeddings:
+            return None
+        return stage_embeddings[0] if len(stage_embeddings) == 1 else torch.cat(stage_embeddings, dim=0)
 
     def _apply_prefill_cp(
         self,
@@ -930,7 +977,10 @@ class ExecutionEngine:
                 - "inference_time_fused": Combined target, verification and proposal time for fused decode.
         """
         batch.build_tensors_from_requests()
-        self.profiler.set_status(ProfilerPhase.PREFILL if batch.is_prefill else ProfilerPhase.DECODE)
+
+        if not batch.is_prefix_cache_build:
+            self.profiler.set_status(ProfilerPhase.PREFILL if batch.is_prefill else ProfilerPhase.DECODE)
+
         # count_for_timing controls the post-profiling decode average latency,
         # rather than timing every model execution.
         count_for_timing = self.profiler.timing_ready and not batch.is_prefill
@@ -948,10 +998,8 @@ class ExecutionEngine:
             batch=batch,
             request_offset=batch.request_offset,
         )
-        if batch.is_prefill and not batch.is_dummy and self.mm_embedding_store is not None:
-            visual_embeddings = self.mm_embedding_store.pop_many(
-                request.request_id for request in batch.requests
-            )
+        if batch.is_prefill:
+            visual_embeddings = self._prepare_stage_visual_embeddings(batch)
             if visual_embeddings is not None:
                 model_inputs["visual_embeddings"] = visual_embeddings
 
@@ -984,8 +1032,8 @@ class ExecutionEngine:
 
         selected_logits = logits
         cp_metadata = None
-        if batch.is_prefill:
-            kv_len = batch.seq_lens.to(self.device) - 1
+        if batch.is_prefill and not batch.is_prefix_cache_build:
+            kv_len = model_inputs["forward_metadata"].actual_seq_lengths_kv - 1
             cp_metadata = getattr(model_inputs["forward_metadata"], "cp_metadata", None)
             if cp_metadata is not None and cp_metadata.enabled:
                 output_indices = cp_metadata.output_request_indices.to(self.device)
@@ -996,25 +1044,28 @@ class ExecutionEngine:
             set_forward_metadata(kv_len=kv_len)
         infer_times_draft: list[float] = []
         worker = self.draft_worker
-        if worker:
-            accepted_num, next_tokens, logprobs_tensors = worker.verify_spec_tokens(
-                self.sampler,
-                batch,
-                selected_logits,
-                logits,
-                eos_token_ids=self.eos_token_ids,
-                count_for_timing=count_for_timing,
-            )
-        else:
-            next_tokens, logprobs_tensors = self.sampler.sample_and_gather_logprobs(
-                batch,
-                selected_logits,
-            )
+        # Prefix only builds KV cache, so skip draft verification and sampling.
+        next_tokens, logprobs_tensors = None, None
+        if not batch.is_prefix_cache_build:
+            if worker:
+                accepted_num, next_tokens, logprobs_tensors = worker.verify_spec_tokens(
+                    self.sampler,
+                    batch,
+                    selected_logits,
+                    logits,
+                    eos_token_ids=self.eos_token_ids,
+                    count_for_timing=count_for_timing,
+                )
+            else:
+                next_tokens, logprobs_tensors = self.sampler.sample_and_gather_logprobs(
+                    batch,
+                    selected_logits,
+                )
 
         # Sampling uses rank-local RNG state even when TP logits are equal.
         # Synchronize the complete sampling result before draft inference so all
         # ranks use the same token, acceptance decision and reported logprobs.
-        if self.infer_config.parallel_config.attn_tp_size > 1:
+        if self.infer_config.parallel_config.attn_tp_size > 1 and next_tokens is not None:
             attn_tp_group = self.comm_manager.get_group("attn_tp_group")
             attn_tp_rank = self.comm_manager.get_rank("attn_tp_group")
             attn_tp_src = self.global_rank - attn_tp_rank
@@ -1023,7 +1074,7 @@ class ExecutionEngine:
                 torch.distributed.broadcast(accepted_num, src=attn_tp_src, group=attn_tp_group)
             self._broadcast_logprobs(logprobs_tensors, attn_tp_src, attn_tp_group)
 
-        if worker:
+        if worker and not batch.is_prefix_cache_build:
             draft_next_tokens = self._prepare_draft_next_tokens(
                 next_tokens,
                 model_inputs,
@@ -1065,7 +1116,7 @@ class ExecutionEngine:
 
         # Trim padded results to actual request count for request tracking
         actual_batch = len(batch.requests)
-        if next_tokens.shape[0] > actual_batch:
+        if next_tokens is not None and next_tokens.shape[0] > actual_batch:
             next_tokens = next_tokens[:actual_batch]
         kv_len = get_forward_metadata().kv_len
         if kv_len is not None and kv_len.shape[0] > actual_batch:
@@ -1077,14 +1128,16 @@ class ExecutionEngine:
         infer_time_per_forward = (
             sum(round_infer_times) / len(round_infer_times) if round_infer_times else 0.0
         )
-        next_tokens_by_request = batch.update_requests_from_batch(
-            batch.is_prefill,
-            next_tokens,
-            infer_time_per_forward,
-            logprobs_tensors,
-            eos_token_ids=self.eos_token_ids,
-            count_for_timing=count_for_timing,
-        )
+        next_tokens_by_request = {}
+        if not batch.is_prefix_cache_build:
+            next_tokens_by_request = batch.update_requests_from_batch(
+                batch.is_prefill,
+                next_tokens,
+                infer_time_per_forward,
+                logprobs_tensors,
+                eos_token_ids=self.eos_token_ids,
+                count_for_timing=count_for_timing,
+            )
         result = {
             "next_tokens": next_tokens_by_request,
             "logits": selected_logits,

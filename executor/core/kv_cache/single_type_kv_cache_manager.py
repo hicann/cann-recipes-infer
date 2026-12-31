@@ -265,6 +265,28 @@ class SlidingWindowManager(SingleTypeKVCacheManager):
         else:
             request_blocks.extend(new_blocks)
 
+    def remap_blocks(
+        self,
+        request_id: int,
+        source_start: int,
+        destination_start: int,
+        num_tokens: int,
+    ) -> None:
+        """Reuse existing physical blocks for a new sliding-window tail."""
+        blocks = self.req_to_blocks[request_id]
+        source_first = source_start // self.block_size
+        destination_first = destination_start // self.block_size
+        destination_last = (destination_start + num_tokens - 1) // self.block_size
+        source_last = source_first + destination_last - destination_first
+        physical_blocks = blocks[source_first:source_last + 1]
+        reused_block_set = set(physical_blocks)
+        self.block_pool.free_blocks(
+            [block_id for block_id in blocks
+             if block_id != self._null_block and block_id not in reused_block_set]
+        )
+        blocks[:] = [self._null_block] * max(len(blocks), destination_last + 1)
+        blocks[destination_first:destination_last + 1] = physical_blocks
+
     def get_num_skipped_tokens(self, num_computed_tokens: int) -> int:
         """Return how many computed tokens can be skipped."""
         return max(0, num_computed_tokens - self.sliding_window + 1)

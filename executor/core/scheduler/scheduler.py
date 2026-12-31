@@ -24,6 +24,7 @@ import torch
 from executor.core.config import SchedulerConfig
 from executor.core.mm_processor import BaseMMProcessor
 from executor.utils import ceil_div
+from executor.utils.forward_metadata import BatchStage
 from ..forward_data_info import Request, Batch, MMEncodeBatch, SamplingParams
 from ..engine import ExecutionEngine
 
@@ -58,6 +59,8 @@ class Scheduler:
         mm_processor: Optional[BaseMMProcessor] = None,
         enable_mm_encode: bool = False,
         prefill_skip_prompt_tokens: int = 0,
+        enable_prefix_cache: bool = False,
+        prefix_cache_hit_ratio: float = 0.0,
     ):
         """Initialize the scheduler.
 
@@ -81,6 +84,8 @@ class Scheduler:
             tokenize=False,
             add_generation_prompt=True,
         )
+        self.enable_prefix_cache = enable_prefix_cache
+        self.prefix_cache_hit_ratio = prefix_cache_hit_ratio
 
         # Request state management
         self.mm_waiting_queue: Optional[deque[Request]] = (
@@ -90,6 +95,7 @@ class Scheduler:
         self.running_requests: Dict[int, Request] = {}
         self.finished_requests: Dict[int, Request] = {}
         self.prefilled_request_count: int = 0
+        self._legacy_cache_slot_counter: int = 0
         self.mm_encode_infer_time: float = 0.0
         self.prefill_infer_time: float = 0.0
         self.prefill_infer_times: list[float] = []
@@ -235,6 +241,13 @@ class Scheduler:
         # either compute queue.
         if self.reject_if_prompt_too_long(request):
             return request_id
+        if self.enable_prefix_cache:
+            prefix_cache_length = int(request.prompt_tokens * self.prefix_cache_hit_ratio)
+            if prefix_cache_length <= 0:
+                raise ValueError("Prefix Cache requires at least one prefix token.")
+            request.prefix_cache_length = prefix_cache_length
+            request.legacy_cache_slot = self._legacy_cache_slot_counter
+            self._legacy_cache_slot_counter += 1
         self._enqueue_admitted_request(request)
         return request_id
 
@@ -376,7 +389,7 @@ class Scheduler:
             # Sum of per-batch single-forward latencies (measurement repeats are
             # already collapsed to a mean), i.e. the real prefill cost.
             self.prefill_infer_time += output["inference_time"]
-        if self.mode == "offline" and batch.is_prefill:
+        if self.mode == "offline" and batch.is_prefill and not batch.is_prefix_cache_build:
             self.prefill_infer_times.extend(output.get("prefill_infer_times", ()))
 
         self._step += 1
@@ -487,12 +500,16 @@ class Scheduler:
         # Strict FIFO: only consider the queue head. If the head request
         # cannot fit in the current prefill batch budget, stop scheduling
         # instead of skipping ahead to shorter requests behind it.
+        batch_stage = self.waiting_queue[0].prefix_cache_stage
         while self.waiting_queue:
             request = self.waiting_queue[0]
+            if selected and request.prefix_cache_stage != batch_stage:
+                break
             # Prompt length is enforced once at admission (add_request), so the
             # queue holds only within-cap requests here — no re-check needed.
 
-            next_total_prefill_tokens = total_prefill_tokens + request.prompt_tokens
+            start, end = request.get_prefill_range()
+            next_total_prefill_tokens = total_prefill_tokens + end - start
             if selected and next_total_prefill_tokens > max_prefill_tokens:
                 break
             if (
@@ -516,13 +533,21 @@ class Scheduler:
                 ) % cache_owner_group_size
 
             manager_keys = self._offline_cache_manager_keys(engine, request)
+            # Suffix reuses win_kv from Prefix
+            if batch_stage == BatchStage.SUFFIX and engine.kvcache_manager:
+                manager_keys = (
+                    set(engine.kvcache_manager.get_block_sizes())
+                    if manager_keys is None
+                    else set(manager_keys)
+                )
+                manager_keys.discard("win_kv")
 
             if (
                 engine.kvcache_manager
                 and not engine.kvcache_manager.allocate_slots(
                     request.request_id,
                     request.computed_len,
-                    request.input_ids.shape[-1],
+                    end - start,
                     lookahead_tokens=(
                         engine.draft_worker.prefill_lookahead_tokens
                         if engine.draft_worker is not None
@@ -550,8 +575,8 @@ class Scheduler:
         # Create batch
         batch = Batch(
             requests=selected,
-            is_prefill=True,
             request_offset=request_offset,
+            batch_stage=batch_stage,
         )
 
         return batch
@@ -637,7 +662,7 @@ class Scheduler:
                 continue
             selected.append(req)
         # Create batch
-        batch = Batch(requests=selected, is_prefill=False)
+        batch = Batch(requests=selected, batch_stage=BatchStage.DECODE)
 
         return batch
 
@@ -664,7 +689,7 @@ class Scheduler:
             )
         batch = Batch(
             requests=[dummy],
-            is_prefill=(phase == "prefill"),
+            batch_stage=(BatchStage.PREFILL if phase == "prefill" else BatchStage.DECODE),
             is_dummy=True,
         )
         return batch
@@ -692,6 +717,26 @@ class Scheduler:
 
         for request in batch.requests:
             if batch.is_prefill:
+                if batch.is_prefix_cache_build:
+                    request.computed_len = request.prefix_cache_length
+                    request.prefix_cache_stage = BatchStage.SUFFIX
+                    self.waiting_queue.append(request)
+                    logger.info(
+                        "Prefix Cache prefix ready: prefix_tokens_len=%s suffix_tokens_len=%s",
+                        request.prefix_cache_length,
+                        request.prompt_tokens - request.prefix_cache_length,
+                    )
+                    continue
+                if batch.batch_stage == BatchStage.SUFFIX and engine.kvcache_manager:
+                    window_size = engine.hf_config.sliding_window
+                    for manager in engine.kvcache_manager.single_type_managers:
+                        if manager.manager_key == "win_kv":
+                            manager.remap_blocks(
+                                request_id=request.request_id,
+                                source_start=request.prefix_cache_length - window_size,
+                                destination_start=request.prompt_tokens - window_size,
+                                num_tokens=window_size,
+                            )
                 # Prefill completion. `_on_prefill_complete` owns the
                 # running_requests transition: base default moves the request
                 # there for decode; PD prefill scheduler overrides to reroute
@@ -792,7 +837,10 @@ class Scheduler:
     # ── Per-step status logging. ──
     def _log_step(self, engine: ExecutionEngine, batch: Batch, output: dict) -> None:
         """Log inference time for the current step."""
-        stage = "prefill" if batch.is_prefill else "decode"
+        if batch.is_prefix_cache_build:
+            stage = "prefix"
+        else:
+            stage = batch.batch_stage.value
         fused_time = output.get("inference_time_fused")
         if fused_time is not None:
             logger.info(f"[Fused decode] Inference time ({stage}): {fused_time * 1000:.2f} ms")
@@ -840,6 +888,7 @@ class Scheduler:
         self.running_requests.clear()
         self.finished_requests.clear()
         self.prefilled_request_count = 0
+        self._legacy_cache_slot_counter = 0
         self.mm_encode_infer_time = 0.0
         self.prefill_infer_time = 0.0
         self.prefill_infer_times = []

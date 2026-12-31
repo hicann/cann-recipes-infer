@@ -49,7 +49,7 @@ from executor.utils import (
 from executor.utils.stream_utils import npu_stream_switch, record_event, wait_event, record_stream, create_stream, create_event
 from executor.core.config import InferenceConfig, CommManager, PlatformVersion
 from executor.core.kv_cache.cache_info import CacheEntry, LayerCacheInfo, ModelCacheInfo
-from executor.utils.forward_metadata import ForwardMetaData
+from executor.utils.forward_metadata import BatchStage, ForwardMetaData
 from module.linear import (
     ColumnParallelLinear,
     ReplicatedLinear,
@@ -1851,6 +1851,10 @@ class DeepseekV41Model(DeepseekV41PreTrainedModel):
             input_ids, is_prefill,
             prefix_input_ids=prefix_input_ids,
             ngram_shift_mask=ngram_shift_mask)
+        engram_metadata = attn_metadata.get("engram", {})
+        select_indices = engram_metadata.get("hash_select_indices")
+        if is_prefill and select_indices is not None:
+            hashes = hashes.index_select(1, select_indices)
         if is_prefill and self.cp_size > 1:
             hashes = select_cp_segments(hashes.squeeze(0), attn_metadata["cp_metadata"]).unsqueeze(0)
         return hashes
@@ -1994,6 +1998,8 @@ class DeepseekV41Model(DeepseekV41PreTrainedModel):
         resource_events = self.engram_resource_events if layer_idx == 0 else None
 
         kv_cache = self.kv_cache_by_layer[layer_idx]
+        if is_prefill and attn_metadata.get("batch_stage") == BatchStage.SUFFIX:
+            self._prepare_prefix_cache_for_layer(kv_cache, attn_metadata)
         kv_cache.shared_idx = self.shared_idx
         hidden_states, pre_mix = decoder_layer(
             hidden_states,
@@ -2048,6 +2054,23 @@ class DeepseekV41Model(DeepseekV41PreTrainedModel):
             engram_side_pending['stage'] = 'kv_ready'
 
         return hidden_states, pre_mix
+
+    @staticmethod
+    def _prepare_prefix_cache_for_layer(kv_cache, attn_metadata):
+        """Copy Prefix window rows into the shared Suffix full-KV scratch cache."""
+        transfer = attn_metadata.get("prefix_cache_transfer")
+        if transfer is None or transfer["src_indices"].numel() == 0:
+            return
+
+        torch_npu.npu_scatter_nd_update_(
+            attn_metadata["full_kv_cache"].view(torch.uint8).flatten(0, -2),
+            transfer["dst_indices"],
+            torch.index_select(
+                kv_cache.win_kv.view(torch.uint8).flatten(0, -2),
+                0,
+                transfer["src_indices"],
+            ),
+        )
 
     def gather_cp_tail(self, tensor, attn_metadata):
         """Gather the last window of every request to all ranks, padded to the window.
@@ -2235,6 +2258,7 @@ class DeepseekV41Model(DeepseekV41PreTrainedModel):
         engram_meta = attn_metadata.get("engram", {})
         prefix_input_ids = engram_meta.get("prefix_input_ids")
         ngram_shift_mask = engram_meta.get("shift_mask")
+        engram_input_ids = engram_meta.get("hash_input_ids", full_input_ids)
 
         # mhc init one-hot pre_mix
         hidden_states = hidden_states.unsqueeze(1).repeat(1, self.hc_mult, 1)
@@ -2252,12 +2276,12 @@ class DeepseekV41Model(DeepseekV41PreTrainedModel):
             prepared_attention_inputs = self.layers[0]._prepare_attention_inputs(
                 hidden_states, pre_mix)
         pending_engram, side_pending, engram_hashes = self._schedule_engram_multistream(
-            full_input_ids, is_prefill, exe_mode, attn_metadata,
+            engram_input_ids, is_prefill, exe_mode, attn_metadata,
             prefix_input_ids=prefix_input_ids,
             ngram_shift_mask=ngram_shift_mask)
         if engram_hashes is None and self.with_engram:
             engram_hashes = self.compute_engram_hashes(
-                full_input_ids, is_prefill, attn_metadata,
+                engram_input_ids, is_prefill, attn_metadata,
                 prefix_input_ids=prefix_input_ids,
                 ngram_shift_mask=ngram_shift_mask)
         late_wait_layer = self.engram_prefetch_layer

@@ -1080,10 +1080,10 @@ class DeepseekV41DSparkProposalModel(DeepseekV41ForCausalLM):
         prefill_positions = target_hidden_positions.to(
             device=main_hidden.device, dtype=torch.int32).reshape(main_hidden.shape[0], -1)
         main_hidden, prefill_positions = self._select_prefill_context_tail(main_hidden, prefill_positions)
-        block_tables = attn_metadata["block_table"]
-        attn_metadata["dspark_prefill_slot_mapping"] = self._slot_mapping_from_positions(
-            block_tables["win_kv"], prefill_positions, self.block_size,
+        framework_slots = self._select_prefill_framework_slots(
+            attn_metadata, prefill_positions,
         )
+        attn_metadata["dspark_prefill_slot_mapping"] = framework_slots
         prefill_attn_metadata = dict(attn_metadata)
         safe_prefill_positions = torch.where(
             prefill_positions >= 0, prefill_positions, torch.zeros_like(prefill_positions),
@@ -1103,6 +1103,25 @@ class DeepseekV41DSparkProposalModel(DeepseekV41ForCausalLM):
             attn_metadata, proposal_positions, draft_positions,
         )
         return prefill_context, proposal_hidden
+
+    @staticmethod
+    def _select_prefill_framework_slots(attn_metadata, prefill_positions):
+        """Select prompt-tail slots from the framework's final packed mapping."""
+        packed_slots = attn_metadata["slot_mapping"]["win_kv"]
+        row_lengths = attn_metadata["seq_used_q"].tolist()
+        start_pos = attn_metadata["start_pos"]
+        selected_rows = []
+        packed_offset = 0
+        for row, row_length in enumerate(row_lengths):
+            row_positions = prefill_positions[row].to(torch.long)
+            local_positions = row_positions - start_pos[row].to(torch.long)
+            row_slots = packed_slots[packed_offset:packed_offset + row_length]
+            safe_positions = local_positions.clamp(min=0, max=max(row_length - 1, 0))
+            selected_rows.append(row_slots.gather(0, safe_positions).masked_fill(
+                row_positions < 0, -1,
+            ))
+            packed_offset += row_length
+        return torch.stack(selected_rows, dim=0).to(torch.int32)
 
     def _select_prefill_context_tail(
         self,

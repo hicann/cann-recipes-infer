@@ -25,7 +25,7 @@ import torch
 
 from executor.core.config import InferenceConfig
 from executor.core.model_worker.model_worker import ModelWorker
-from executor.utils.forward_metadata import get_forward_metadata
+from executor.utils.forward_metadata import BatchStage, get_forward_metadata
 from .base_speculative_worker import BaseSpeculativeWorker
 from ..engine.sampler import Sampler, SpeculativeRejectionSampler, confident_prefix_lengths
 from ..forward_data_info import BaseSpeculativeInfo, Batch, DSparkInfo
@@ -295,7 +295,7 @@ class DSparkWorker(BaseSpeculativeWorker):
         """Warm DSpark proposal prefill using framework-managed PA cache."""
         batch_size = seq_lens.numel()
         warmup_batch = Batch(
-            is_prefill=True,
+            batch_stage=BatchStage.PREFILL,
             input_ids=input_ids,
             seq_lens=seq_lens,
         )
@@ -317,7 +317,7 @@ class DSparkWorker(BaseSpeculativeWorker):
         batch_size = input_ids.shape[0]
         spec_tokens = input_ids.new_zeros((batch_size, self.next_n))
         batch = Batch(
-            is_prefill=False,
+            batch_stage=BatchStage.DECODE,
             input_ids=input_ids,
         )
         batch.draft_info = DSparkInfo(
@@ -345,7 +345,7 @@ class DSparkWorker(BaseSpeculativeWorker):
         # with its matching hidden state and position metadata.
         main_next_tokens = torch.argmax(logits, dim=-1)
         warmup_batch = Batch(
-            is_prefill=False,
+            batch_stage=BatchStage.DECODE,
             input_ids=main_next_tokens[:, 0],
         )
         warmup_batch.draft_info = DSparkInfo(

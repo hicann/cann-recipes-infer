@@ -33,6 +33,9 @@ class MMEmbeddingStore:
             raise ValueError("MM encoder outputs must match requests")
         self._entries.update(zip(request_ids, embeddings))
 
+    def get_many(self, request_ids: Iterable[int]) -> list[Optional[torch.Tensor]]:
+        return [self._entries[request_id] for request_id in request_ids]
+
     def pop_many(self, request_ids: Iterable[int]) -> Optional[torch.Tensor]:
         embeddings = [self._entries.pop(request_id) for request_id in request_ids]
         embeddings = [embedding for embedding in embeddings if embedding is not None]

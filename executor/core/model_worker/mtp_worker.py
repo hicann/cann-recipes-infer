@@ -30,7 +30,7 @@ import torch
 from executor.core.config import InferenceConfig
 from executor.core.kv_cache.cache_utils import prepare_slot_mapping
 from executor.core.model_worker.model_worker import ModelWorker
-from executor.utils.forward_metadata import get_forward_metadata, set_forward_metadata
+from executor.utils.forward_metadata import BatchStage, get_forward_metadata, set_forward_metadata
 from .base_speculative_worker import BaseSpeculativeWorker
 from ..forward_data_info import Batch, MTPInfo
 
@@ -93,7 +93,7 @@ class MTPWorker(BaseSpeculativeWorker):
     def build_main_warmup_batch(self, input_ids: torch.Tensor) -> Batch:
         batch_size = input_ids.shape[0]
         batch = Batch(
-            is_prefill=False,
+            batch_stage=BatchStage.DECODE,
             input_ids=input_ids,
         )
         batch.mtp_infos = MTPInfo(

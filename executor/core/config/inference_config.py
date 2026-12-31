@@ -289,6 +289,20 @@ class ModelConfig:
                 "enable_dynamic_graph=True will be ignored."
             )
 
+        if self.custom_params.get("enable_prefix_cache", False):
+            if self.model_name != "deepseek_v4_1":
+                raise ValueError("enable_prefix_cache only supports model_name='deepseek_v4_1'.")
+            prefix_cache_hit_ratio = self.custom_params.get("prefix_cache_hit_ratio", 0.0)
+            if not 0.0 < prefix_cache_hit_ratio < 1.0:
+                raise ValueError("prefix_cache_hit_ratio must be in the open interval (0, 1)")
+            if any(
+                self.custom_params.get(name, False)
+                for name in ("enable_prefill_skip", "enable_afd", "enable_ced_prefill_tail")
+            ):
+                raise ValueError(
+                    "enable_prefix_cache conflicts with enable_prefill_skip, enable_afd, or enable_ced_prefill_tail."
+                )
+
 
 @dataclass
 class SpeculativeConfig:
@@ -672,6 +686,8 @@ class InferenceConfig:
                 raise ValueError("Fused DSpark decode requires eager or npugraph_ex.")
             if self.disagg_config.disaggregation_mode in ("PREFILL", "DECODE") or model.custom_params.get("enable_afd"):
                 raise ValueError("Fused DSpark decode does not support PD or attention/FFN disaggregation.")
+        if self.model_config.custom_params.get("enable_prefix_cache", False) and self.parallel_config.cp_size > 1:
+            raise ValueError("enable_prefix_cache does not support cp_size > 1.")
 
     @classmethod
     def from_dict(

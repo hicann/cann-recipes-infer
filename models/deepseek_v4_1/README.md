@@ -173,6 +173,8 @@ scheduler_config:
 | `unsafe_skip_npugraph_capture_validation` | bool | `false` | 跳过 `npugraph_ex` 抓图前的校验，仅支持 `exe_mode: npugraph_ex`。该选项可能隐藏抓图问题，仅用于明确了解风险的调试场景。 |
 | `enable_autofuse` | bool | `false` | 开启 DSpark AutoFuse，优化 Markov Head、草稿采样和置信度计算。合图解码时还覆盖草稿验证和输入准备。支持 `eager`、`npugraph_ex` 和 `ge_graph`，要求 `speculative_config.method: dspark`。`ge_graph` 使用非 fused decode。开启时同时设置环境变量 `export TORCHINDUCTOR_ASCENDC_AUTOTUNE_TOPN=10` 与 `export AUTOFUSE_FLAGS="--autofuse_enhance_precision_blacklist=Div"`，具体参考 [torchair 手册](https://gitcode.com/Ascend/torchair/blob/master/experimental/_inductor_npu_ext/docs/manuals.md#torchinductor_ascendc_autotune_topn)。 |
 | `enable_deepinfer_kernel` | bool | `False` | 启用 `mega_gate`，并在 DSpark 下启用 `fused_sample` 加速随机采样。DSpark 全贪心批次请保持关闭。 |
+| `enable_prefix_cache` | bool | `false` | 在离线推理中模拟前缀缓存命中。每条请求先在 `PREFIX` 阶段建立前缀 KV Cache，再在 `SUFFIX` 阶段复用缓存处理剩余 token。要求 `parallel_config.cp_size == 1`，且 `enable_prefill_skip`、`enable_afd` 和 `enable_ced_prefill_tail` 均关闭。 |
+| `prefix_cache_hit_ratio` | float | `0.0` | 每条请求用作缓存前缀的 prompt token 比例。启用 `enable_prefix_cache` 时必须显式设置，取值范围为 `(0, 1)`。前缀长度按 `int(prompt_tokens * prefix_cache_hit_ratio)` 向下取整。 |
 | `kernel_config` | dict | `{}` | 按算子类型选择 kernel 实现，具体取值见下表。 |
 
 `kernel_config` 支持的配置项如下：

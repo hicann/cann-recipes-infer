@@ -21,6 +21,7 @@ from torch import nn
 import torch.nn.functional as F
 import torch.distributed as dist
 from executor.core.config import InferenceConfig, PlatformVersion
+from executor.utils.forward_metadata import BatchStage
 from .mega_config import use_mega_compress_index_fusion
 from .common_modules import (PACKED_KV_STORAGE_DTYPE, PACKED_KV_COMPUTE_DTYPE, get_kv_cache_dim,
                              gather_cp_segments, has_cp_decode_requests)
@@ -45,36 +46,58 @@ def build_engram_hash_inputs(config, input_ids, is_prefill,
                              actual_seq_lengths_q, batch, padded_seq_lengths=None):
     """Build the hash inputs consumed by models.modules.engram.
 
-    Returns (prefix_input_ids, ngram_shift_mask); decode builds
+    Returns (prefix_input_ids, ngram_shift_mask, hash_input_ids,
+    hash_select_indices); decode builds
     prefix_input_ids [bsz, ngram_size-1] from the cached request
     histories, prefill builds ngram_shift_mask [total_tokens,
     ngram_size] (True = the token at that shift is usable) over the
-    full sequence, before CP splits it. Either output is None when
-    ngram_size <= 1 disables engram hashing entirely.
+    packed input before CP splits it. When a range needs history,
+    hash_select_indices keeps only its query rows after hashing.
 
     CP pads every request at its own tail, so padded_seq_lengths gives the row
     stride of each request while actual_seq_lengths_q gives its valid span.
     """
     prefix_input_ids = None
     ngram_shift_mask = None
+    hash_input_ids = input_ids
+    hash_select_indices = None
     prefix_len = max(0, int(config.engram_max_ngram_size) - 1)
     if prefix_len:
         if is_prefill:
+            hash_seq_lens = [int(seq_len) for seq_len in actual_seq_lengths_q.tolist()]
+            requests = getattr(batch, "requests", None) or []
+            ranges = [request.get_prefill_range() for request in requests]
+            if any(start > 0 for start, _ in ranges):
+                # Only the preceding N-1 tokens can contribute to a query's n-grams.
+                sequences = []
+                query_indices = []
+                offset = 0
+                for request, (start, end) in zip(requests, ranges):
+                    history_len = min(start, prefix_len)
+                    ids = request.input_ids[start - history_len:end].to(input_ids.device)
+                    sequences.append(ids)
+                    query_indices.append(torch.arange(
+                        offset + history_len, offset + ids.numel(), device=input_ids.device,
+                    ))
+                    offset += ids.numel()
+                hash_input_ids = torch.cat(sequences)
+                hash_select_indices = torch.cat(query_indices)
+                hash_seq_lens = [ids.numel() for ids in sequences]
+
             # Packed prefill tokens must not borrow history across a request
             # boundary or an image token.
-            total_tokens = input_ids.reshape(-1).numel()
+            total_tokens = hash_input_ids.reshape(-1).numel()
             ngram_shift_mask = torch.zeros(
                 total_tokens,
                 prefix_len + 1,
                 dtype=torch.bool,
                 device=input_ids.device,
             )
-            flat_ids = input_ids.reshape(-1)
+            flat_ids = hash_input_ids.reshape(-1)
             image_token_id = config.image_token_id
-            seq_lens = [int(seq_len) for seq_len in actual_seq_lengths_q.tolist()]
-            strides = padded_seq_lengths if padded_seq_lengths is not None else seq_lens
+            strides = padded_seq_lengths if padded_seq_lengths is not None else hash_seq_lens
             offset = 0
-            for seq_len, stride in zip(seq_lens, strides):
+            for seq_len, stride in zip(hash_seq_lens, strides):
                 local_pos = torch.arange(seq_len, device=input_ids.device)
                 order = torch.arange(prefix_len + 1, device=input_ids.device)
                 image_mask = flat_ids[offset:offset + seq_len] == image_token_id
@@ -102,7 +125,7 @@ def build_engram_hash_inputs(config, input_ids, is_prefill,
                     for ids in histories
                 ],
                 dtype=torch.long, device=input_ids.device)
-    return prefix_input_ids, ngram_shift_mask
+    return prefix_input_ids, ngram_shift_mask, hash_input_ids, hash_select_indices
 
 
 class AttnMetaData(nn.Module):
@@ -458,11 +481,15 @@ class AttnMetaData(nn.Module):
             kv_block_table,
         )
 
-    def build_prefill_full_kv_metadata(self, input_ids, actual_seq_lengths_q):
+    def build_prefill_full_kv_metadata(self, input_ids, actual_seq_lengths_q, starts=None):
         actual_seq_lengths_q = actual_seq_lengths_q.view(-1)
-        block_nums = (actual_seq_lengths_q + self.block_size - 1) // self.block_size
+        starts = starts.view(-1) if starts is not None else torch.zeros_like(actual_seq_lengths_q)
+        ends = starts + actual_seq_lengths_q
+        first_blocks = (starts - self.window_size + 1).clamp_min(0) // self.block_size
+        last_blocks = (ends - 1) // self.block_size + 1
+        block_nums = last_blocks - first_blocks
         full_block_num = int(block_nums.sum().item())
-        max_block_num_per_batch = int(block_nums.max().item()) if block_nums.numel() > 0 else 0
+        max_block_num_per_batch = int(last_blocks.max().item()) if last_blocks.numel() > 0 else 0
         bsz = actual_seq_lengths_q.shape[0]
 
         full_block_table = torch.zeros(
@@ -472,7 +499,8 @@ class AttnMetaData(nn.Module):
         )
         slot_mappings = []
         next_block_id = 1
-        for batch_idx, (seq_len, block_num) in enumerate(zip(actual_seq_lengths_q.tolist(), block_nums.tolist())):
+        for batch_idx, (start, end, first, block_num) in enumerate(zip(
+                starts.tolist(), ends.tolist(), first_blocks.tolist(), block_nums.tolist())):
             if block_num == 0:
                 continue
 
@@ -482,16 +510,18 @@ class AttnMetaData(nn.Module):
                 dtype=torch.int32,
                 device=input_ids.device,
             )
-            full_block_table[batch_idx, :block_num] = block_ids
+            full_block_table[batch_idx, first:first + block_num] = block_ids
 
             local_position_ids = torch.arange(
-                seq_len,
+                start, end,
                 dtype=torch.int64,
                 device=input_ids.device,
             )
             block_indices = local_position_ids // self.block_size
             position_offsets = local_position_ids % self.block_size
-            cur_slot_mapping = block_ids[block_indices].to(position_offsets.dtype) * self.block_size + position_offsets
+            cur_slot_mapping = (
+                block_ids[block_indices - first].to(position_offsets.dtype) * self.block_size + position_offsets
+            )
             slot_mappings.append(cur_slot_mapping.to(torch.int64))
             next_block_id += block_num
 
@@ -514,11 +544,112 @@ class AttnMetaData(nn.Module):
         )
         return full_kv_cache, full_block_table, full_slot_mapping
 
+    def build_prefix_cache_transfer_metadata(self, win_block_table, full_block_table, start_pos, input_ids):
+        """Build valid source and destination indices for Prefix-to-Suffix copying."""
+        source_indices = []
+        destination_indices = []
+        block_size = self.block_size
+        tail_size = self.window_size - 1
+
+        for row, prefix_len in enumerate(start_pos.view(-1).tolist()):
+            tail_start = max(0, prefix_len - tail_size)
+            if tail_start >= prefix_len:
+                continue
+
+            positions = torch.arange(
+                tail_start,
+                prefix_len,
+                dtype=torch.int32,
+                device=input_ids.device,
+            )
+            block_indices = positions.to(torch.long) // block_size
+            offsets = positions % block_size
+            source_blocks = win_block_table[row].gather(0, block_indices)
+            destination_blocks = full_block_table[row].gather(0, block_indices)
+            source_indices.append(source_blocks * block_size + offsets)
+            destination_indices.append(destination_blocks * block_size + offsets)
+
+        if source_indices:
+            source_indices = torch.cat(source_indices, dim=0)
+            destination_indices = torch.cat(destination_indices, dim=0)
+        else:
+            source_indices = torch.empty((0,), dtype=torch.int32, device=input_ids.device)
+            destination_indices = torch.empty((0,), dtype=torch.int32, device=input_ids.device)
+
+        return {
+            "src_indices": source_indices,
+            "dst_indices": destination_indices.reshape(-1, 1),
+        }
+
+    def build_suffix_win_reuse_mapping(
+        self,
+        win_block_table,
+        start_pos,
+        actual_seq_lengths_q,
+        cu_seq_lens_q,
+        input_ids,
+    ):
+        """Route the suffix final window into the prefix-owned physical pages."""
+        slots = torch.full(
+            (int(actual_seq_lengths_q.sum().item()),),
+            -1,
+            dtype=torch.long,
+            device=input_ids.device,
+        )
+        reuse_enabled = torch.zeros(slots.shape, dtype=torch.bool, device=input_ids.device)
+        block_size = self.block_size
+        window_size = self.window_size
+
+        for row, prefix_len in enumerate(start_pos.view(-1).tolist()):
+            query_len = int(actual_seq_lengths_q[row].item())
+            end_pos = prefix_len + query_len
+            if prefix_len < window_size:
+                continue
+            tail_len = min(window_size, end_pos)
+            tail_start = end_pos - tail_len
+            source_start = prefix_len - tail_len
+            source_first = source_start // block_size
+            destination_first = tail_start // block_size
+            destination_last = (end_pos - 1) // block_size
+            destination_block_num = destination_last - destination_first + 1
+            source_last = source_first + destination_block_num - 1
+            if source_last >= win_block_table.shape[1]:
+                raise ValueError(
+                    "Prefix block table is too short for suffix tail reuse: "
+                    f"source_last={source_last}, table_width={win_block_table.shape[1]}, row={row}"
+                )
+
+            positions = torch.arange(
+                tail_start, end_pos, dtype=torch.long, device=input_ids.device
+            )
+            destination_block_indices = positions // block_size
+            source_blocks = win_block_table[row, source_first:source_last + 1]
+            if bool((source_blocks <= 0).any().item()):
+                raise ValueError(
+                    "Prefix block table has an unallocated page needed by suffix tail reuse: "
+                    f"source=({source_first}, {source_last}), row={row}"
+                )
+            reuse_slots = (
+                source_blocks[destination_block_indices - destination_first] * block_size
+                + positions % block_size
+            )
+            packed_start = int(cu_seq_lens_q[row].item())
+            packed_end = int(cu_seq_lens_q[row + 1].item())
+            query_slots = torch.full(
+                (query_len,), -1, dtype=torch.long, device=input_ids.device
+            )
+            query_slots[tail_start - prefix_len:] = reuse_slots
+            slots[packed_start:packed_end] = query_slots
+            reuse_enabled[packed_start:packed_end] = True
+
+        return slots, reuse_enabled
+
     def build_attn_metadata(self, input_ids, position_ids, forward_metadata, batch):
         is_prefill = forward_metadata.is_prefill
 
         metadata_get = forward_metadata.get if hasattr(forward_metadata, "get") else \
             lambda key: getattr(forward_metadata, key)
+        batch_stage = metadata_get("batch_stage") if is_prefill else BatchStage.DECODE
 
         actual_seq_lengths_q = metadata_get("actual_seq_lengths_q")
         actual_seq_lengths_cu_q = metadata_get("actual_seq_lengths_cu_q")
@@ -532,8 +663,9 @@ class AttnMetaData(nn.Module):
             ]
 
         engram_prefix_ids, engram_shift_mask = None, None
+        engram_input_ids, engram_select_indices = input_ids, None
         if not self.is_dspark:
-            engram_prefix_ids, engram_shift_mask = build_engram_hash_inputs(
+            engram_prefix_ids, engram_shift_mask, engram_input_ids, engram_select_indices = build_engram_hash_inputs(
                 self.config, input_ids, is_prefill,
                 actual_seq_lengths_q, batch, padded_lens,
             )
@@ -558,12 +690,14 @@ class AttnMetaData(nn.Module):
             dim=0,
         )
 
+        full_kv_cache, full_block_table, full_slot_mapping = None, None, None
         if is_prefill:
-            start_pos = torch.zeros([bsz], device=input_ids.device, dtype=torch.int32)
+            if batch_stage == BatchStage.SUFFIX:
+                start_pos = (metadata_get("actual_seq_lengths_kv") - actual_seq_lengths_q).to(torch.int32)
+            else:
+                start_pos = torch.zeros([bsz], device=input_ids.device, dtype=torch.int32)
             full_kv_cache, full_block_table, full_slot_mapping = self.build_prefill_full_kv_metadata(
-                input_ids,
-                actual_seq_lengths_q,
-            )
+                input_ids, actual_seq_lengths_q, start_pos)
         else:
             start_pos = metadata_get("kv_len") - self.infer_config.model_config.next_n
 
@@ -575,6 +709,8 @@ class AttnMetaData(nn.Module):
                     device=input_ids.device,
                     dtype=torch.int32,
                 ),
+                "hash_input_ids": engram_input_ids,
+                "hash_select_indices": engram_select_indices,
             }
         else:
             engram_metadata = {}
@@ -628,9 +764,30 @@ class AttnMetaData(nn.Module):
         attn_metadata["attention_events"] = self.attention_events
 
         if is_prefill:
+            if not self.is_dspark:
+                attn_metadata["batch_stage"] = batch_stage
             attn_metadata["block_table"].update({"full_kv": full_block_table})
             attn_metadata["slot_mapping"].update({"full_kv": full_slot_mapping})
             attn_metadata["full_kv_cache"] = full_kv_cache
+            if batch_stage == BatchStage.SUFFIX:
+                attn_metadata["prefix_cache_transfer"] = self.build_prefix_cache_transfer_metadata(
+                    attn_metadata["block_table"]["win_kv"],
+                    full_block_table,
+                    start_pos,
+                    input_ids,
+                )
+                reuse_slots, reuse_enabled = self.build_suffix_win_reuse_mapping(
+                    attn_metadata["block_table"]["win_kv"],
+                    start_pos,
+                    actual_seq_lengths_q,
+                    cu_seq_lens_q,
+                    input_ids,
+                )
+                attn_metadata["suffix_win_reuse_slots"] = reuse_slots
+                original_win_slots = attn_metadata["slot_mapping"]["win_kv"]
+                attn_metadata["slot_mapping"]["win_kv"] = torch.where(
+                    reuse_enabled, reuse_slots, original_win_slots
+                )
             if not is_cp_prefill and self.use_mega_compressor and actual_seq_lengths_q.numel() in (2, 3):
                 offsets = cu_seq_lens_q.tolist()
                 attn_metadata["mega_compressor_prefill_splits"] = {

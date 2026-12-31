@@ -104,6 +104,8 @@ class OfflineInference:
         self.engine = create_model_offline_engine(self.infer_config)
         self._load_model()
         self._compute_parallel_ranks()
+        self.enable_prefix_cache = self.infer_config.model_config.custom_params.get("enable_prefix_cache", False)
+        self.prefix_cache_hit_ratio = self.infer_config.model_config.custom_params.get("prefix_cache_hit_ratio", 0.0)
 
         self.engine.comm_manager.init_cpu_groups(
             group_config=self.engine.cpu_group_config,
@@ -121,6 +123,8 @@ class OfflineInference:
                 if self.engine.enable_prefill_skip
                 else 0
             ),
+            enable_prefix_cache=self.enable_prefix_cache,
+            prefix_cache_hit_ratio=self.prefix_cache_hit_ratio,
         )
         if self.engine.enable_prefill_skip:
             logger.warning(

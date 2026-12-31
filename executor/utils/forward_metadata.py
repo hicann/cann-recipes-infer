@@ -14,8 +14,17 @@
 # limitations under the License.
 
 from dataclasses import dataclass, field, replace
+from enum import Enum
 from typing import Optional, Dict
 import torch
+
+
+class BatchStage(Enum):
+    """Execution stage shared by scheduler batches and forward metadata."""
+
+    PREFILL = "prefill"
+    SUFFIX = "suffix"
+    DECODE = "decode"
 
 
 @dataclass
@@ -125,6 +134,7 @@ class ForwardMetaData:
     parallel_comm_metadata: ParallelCommMetaData = field(
         default_factory=ParallelCommMetaData
     )
+    batch_stage: BatchStage = BatchStage.PREFILL
 
 _forward_metadata = ForwardMetaData()
 

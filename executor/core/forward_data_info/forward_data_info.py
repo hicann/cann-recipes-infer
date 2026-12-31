@@ -19,7 +19,7 @@ from dataclasses import dataclass, field, fields
 from typing import Any, List, Dict, Optional
 
 import torch
-from executor.utils.forward_metadata import get_forward_metadata, set_forward_metadata
+from executor.utils.forward_metadata import BatchStage, get_forward_metadata, set_forward_metadata
 
 
 def _tolist_or_none(tensor: Optional[torch.Tensor]) -> Optional[list]:
@@ -292,6 +292,18 @@ class Request:
     generator: torch.Generator = None
     mm_inputs: Optional[dict] = None
     mm_token_count: int = 0
+    prefix_cache_stage: BatchStage = BatchStage.PREFILL
+    prefix_cache_length: int = 0
+    # Stable row in the legacy KV cache. Prefix and suffix prefill passes for one request must reuse the same row.
+    legacy_cache_slot: int = -1
+
+    def get_prefill_range(self) -> tuple[int, int]:
+        """Return the absolute input-token range for the current prefill stage."""
+        if self.prefix_cache_stage == BatchStage.SUFFIX:
+            return self.prefix_cache_length, self.prompt_tokens
+        if self.prefix_cache_length > 0:
+            return 0, self.prefix_cache_length
+        return 0, self.prompt_tokens
 
     @property
     def bootstrap_addr(self) -> str:
@@ -356,7 +368,7 @@ class Batch:
 
     Attributes:
         requests: List of requests in this batch.
-        is_prefill: Whether this batch is in prefill phase.
+        batch_stage: Execution stage for this batch. ``is_prefill`` is derived from it.
         input_ids: Prefill token stream [total_tokens] or decode query tokens [total_query_tokens].
         position_ids: Position IDs built by the execution engine.
         seq_lens: Original sequence lengths for each request [batch_size].
@@ -366,7 +378,7 @@ class Batch:
         draft_info: Batched speculative state shared by all draft backends.
     """
     requests: List['Request'] = field(default_factory=list)
-    is_prefill: bool = True
+    batch_stage: Optional[BatchStage] = None
 
     # Tensors (populated during batch preparation)
     input_ids: Optional[torch.Tensor] = None
@@ -386,6 +398,23 @@ class Batch:
     # on ranks with no local work (online PD). Engine runs forward normally so
     # collectives complete, but scheduler skips state updates / output emit.
     is_dummy: bool = False
+
+    @property
+    def is_prefill(self) -> bool:
+        """Whether this batch uses the prefill execution path."""
+        return self.batch_stage in (BatchStage.PREFILL, BatchStage.SUFFIX)
+
+    @property
+    def is_prefix_cache_build(self) -> bool:
+        """Whether this prefill batch is building the cached prefix."""
+        return (
+            self.batch_stage == BatchStage.PREFILL
+            and bool(self.requests)
+            and all(
+                request.prefix_cache_length > request.computed_len
+                for request in self.requests
+            )
+        )
 
     @property
     def draft_info(self) -> Optional[BaseSpeculativeInfo]:
@@ -423,8 +452,9 @@ class Batch:
             actual_lens = []
             prefill_tokens = []
             for req in self.requests:
-                actual_lens.append(req.prompt_tokens)
-                prefill_tokens.append(req.input_ids[:req.prompt_tokens])
+                start, end = req.get_prefill_range()
+                actual_lens.append(end - start)
+                prefill_tokens.append(req.input_ids[start:end])
             self.seq_lens = torch.tensor(actual_lens, dtype=torch.long)
             self.total_tokens = int(sum(actual_lens))
             self.input_ids = torch.cat(prefill_tokens) if prefill_tokens else torch.tensor([], dtype=torch.long)
