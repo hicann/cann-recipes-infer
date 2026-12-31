@@ -24,6 +24,7 @@ import torch
 from executor.core.config import SchedulerConfig
 from executor.core.mm_processor import BaseMMProcessor
 from executor.utils import ceil_div
+from executor.utils.device_timing import device_suffix
 from executor.utils.forward_metadata import BatchStage
 from ..forward_data_info import Request, Batch, MMEncodeBatch, SamplingParams
 from ..engine import ExecutionEngine
@@ -99,6 +100,9 @@ class Scheduler:
         self.mm_encode_infer_time: float = 0.0
         self.prefill_infer_time: float = 0.0
         self.prefill_infer_times: list[float] = []
+        self.prefill_device_times = []
+        self.mm_device_times = []
+        self.prefill_batch_device_times = []
         self._step: int = 0
 
         # ID generators
@@ -334,6 +338,12 @@ class Scheduler:
         that dict directly. Returns True if a real (non-dummy) batch ran, False
         otherwise — offline uses this to break a has_work-but-no-batch stall.
         """
+        if self.config.zos_enabled and (
+            phase in ("mm_encode", "prefill")
+            or (phase is None and (self.waiting_queue or self.has_mm_pending()))
+        ):
+            self.flush_zos(engine)
+
         if phase == "mm_encode" or (
             phase is None
             and not self.waiting_queue
@@ -350,6 +360,7 @@ class Scheduler:
             self._process_mm_encode_output(mm_batch)
             if self.mode == "offline":
                 self.mm_encode_infer_time += output["inference_time"]
+                self.mm_device_times.append(output.get("device_time"))
             self._step += 1
             self._log_mm_encode_step(mm_batch, output)
             return True
@@ -374,12 +385,23 @@ class Scheduler:
         )
         output = engine.forward_batch(batch, prefill_rounds=prefill_rounds)
 
-        # Dummy batch is only there to keep collectives aligned; it has a
-        # fake request and no real state — skip state updates / output emit.
+        # A previous real batch may finish while this rank runs a dummy collective.
+        previous = output.get("zos_commit")
+        if previous is not None:
+            self._commit_zos(engine, previous)
+        if output.get("zos_staged"):
+            output = engine.complete_zos(output)
         if batch.is_dummy:
-            return False
+            return previous is not None
 
-        # Process outputs and update request states
+        if output.get("zos_pending"):
+            # Offline completion counts rounds, even when one round emits several
+            # tokens. Drain the last round before the next DP vote or KV release.
+            if any(req.decode_step_count + 1 >= self.config.max_new_tokens for req in batch.requests):
+                self.flush_zos(engine)
+            self._step += 1
+            return True
+
         self._process_batch_output(batch, engine)
         if (
             self.mode == "offline"
@@ -389,12 +411,30 @@ class Scheduler:
             # Sum of per-batch single-forward latencies (measurement repeats are
             # already collapsed to a mean), i.e. the real prefill cost.
             self.prefill_infer_time += output["inference_time"]
+            self.prefill_batch_device_times.append(output.get("device_time"))
         if self.mode == "offline" and batch.is_prefill and not batch.is_prefix_cache_build:
             self.prefill_infer_times.extend(output.get("prefill_infer_times", ()))
+            self.prefill_device_times.extend(output.get("prefill_device_times", ()))
 
         self._step += 1
         self._log_step(engine, batch, output)
         return True
+
+    def _commit_zos(self, engine: ExecutionEngine, result) -> None:
+        """Wait for the historical host copy, then apply the normal completion rules."""
+        engine.commit_zos_result(result)
+        self._process_batch_output(result.batch, engine)
+        key = "inference_time_fused" if engine.enable_fused_decode else "inference_time_main"
+        call = getattr(result, "target_call", None)
+        self._log_step(engine, result.batch, {
+            key: result.infer_time, "device_time": getattr(call, "device_seconds", None),
+            "submit_seconds": getattr(call, "submit_seconds", None),
+        })
+
+    def flush_zos(self, engine: ExecutionEngine) -> None:
+        """Finish the pending round when there is no next decode to overlap."""
+        if engine.has_zos_pending():
+            self._commit_zos(engine, engine.flush_zos())
 
     def _schedule_mm_encode_batch(
         self,
@@ -431,9 +471,10 @@ class Scheduler:
     @staticmethod
     def _log_mm_encode_step(mm_batch: MMEncodeBatch, output: dict) -> None:
         logger.info(
-            "[MM Encode] batch_reqs=%d infer=%.2fms",
+            "[MM Encode] batch_reqs=%d infer=%.2fms%s",
             len(mm_batch.requests),
             output["inference_time"] * 1000,
+            device_suffix(output.get("device_time")),
         )
 
     def _schedule_batch(
@@ -651,20 +692,35 @@ class Scheduler:
             lookahead = engine.next_n
         selected: List[Request] = []
         for req in running:
-            # Offline mode requires that all requests in the running list are used for inference.
-            manager_keys = self._offline_cache_manager_keys(engine, req)
-            if engine.kvcache_manager and not engine.kvcache_manager.allocate_slots(
-                req.request_id, computed_tokens=req.computed_len + 1,
-                num_new_tokens=1 + engine.next_n,
-                lookahead_tokens=lookahead,
-                manager_keys=manager_keys,
-            ):
+            if engine.kvcache_manager and not self._reserve_decode_slots(engine, req, lookahead):
                 continue
             selected.append(req)
         # Create batch
         batch = Batch(requests=selected, batch_stage=BatchStage.DECODE)
 
         return batch
+
+    def _reserve_decode_slots(self, engine: ExecutionEngine, request: Request, lookahead: int) -> bool:
+        manager_keys = self._offline_cache_manager_keys(engine, request)
+
+        def reserve(pending: int) -> bool:
+            # Pending tokens are an upper bound. Counting them as computed would
+            # evict sliding-window blocks before verification determines acceptance.
+            return engine.kvcache_manager.allocate_slots(
+                request.request_id, computed_tokens=request.computed_len + 1,
+                num_new_tokens=1 + engine.next_n + pending,
+                lookahead_tokens=lookahead,
+                manager_keys=manager_keys,
+            )
+
+        pending = engine.zos_inflight_tokens(request.request_id) if self.config.zos_enabled else 0
+        if reserve(pending):
+            return True
+        if not pending:
+            return False
+        # Under memory pressure, retry with the exact committed token count.
+        self.flush_zos(engine)
+        return reserve(0)
 
     @staticmethod
     def _build_dummy_batch(phase: str, engine) -> Batch:
@@ -841,33 +897,36 @@ class Scheduler:
             stage = "prefix"
         else:
             stage = batch.batch_stage.value
+
+        def log_one(label, elapsed, device):
+            submit = output.get("submit_seconds")
+            if submit is not None and device is not None:
+                logger.info("[%s] Inference time (%s): %.2f ms (device) | host submit: %.2f ms",
+                            label, stage, device * 1000, submit * 1000)
+            else:
+                logger.info("[%s] Inference time (%s): %.2f ms%s",
+                            label, stage, elapsed * 1000, device_suffix(device))
+
         fused_time = output.get("inference_time_fused")
         if fused_time is not None:
-            logger.info(f"[Fused decode] Inference time ({stage}): {fused_time * 1000:.2f} ms")
+            log_one("Fused decode", fused_time, output.get("device_time"))
             return
         main_times = output.get("inference_time_main", [])
         if not isinstance(main_times, (list, tuple)):
             main_times = [main_times]
-        for index, main_time in enumerate(main_times):
-            label = f"[Main {index}]" if batch.is_prefill else "[Main]"
-            logger.info(f"{label} Inference time ({stage}): {main_time * 1000:.2f} ms")
-        draft_times = output.get("inference_times_draft", [])
-        if engine.draft_worker is not None and engine.draft_worker.method == "mtp":
-            for index, draft_time in enumerate(draft_times):
-                logger.info(
-                    f"[MTP {index}] Inference time ({stage}): {draft_time * 1000:.2f} ms"
-                )
-        elif draft_times and engine.draft_worker is not None:
-            draft_type = engine.draft_worker.method.capitalize()
-            for index, draft_time in enumerate(draft_times):
-                label = (
-                    f"[{draft_type}{engine.next_n} {index}]"
-                    if batch.is_prefill
-                    else f"[{draft_type}{engine.next_n}]"
-                )
-                logger.info(
-                    f"{label} Inference time ({stage}): {draft_time * 1000:.2f} ms"
-                )
+        devices = output.get("device_times_main", [output.get("device_time")])
+        for index, elapsed in enumerate(main_times):
+            log_one(f"Main {index}" if batch.is_prefill else "Main", elapsed,
+                    devices[index] if index < len(devices) else None)
+        if engine.draft_worker is None:
+            return
+        method = engine.draft_worker.method
+        devices = output.get("device_times_draft", [])
+        for index, elapsed in enumerate(output.get("inference_times_draft", [])):
+            label = f"MTP {index}" if method == "mtp" else f"{method.capitalize()}{engine.next_n}"
+            if batch.is_prefill and method != "mtp":
+                label += f" {index}"
+            log_one(label, elapsed, devices[index] if index < len(devices) else None)
 
     def pop_finished_request(self, request_id: int) -> Optional[Request]:
         """Remove and return a finished request by ID.
@@ -892,6 +951,9 @@ class Scheduler:
         self.mm_encode_infer_time = 0.0
         self.prefill_infer_time = 0.0
         self.prefill_infer_times = []
+        self.prefill_device_times = []
+        self.mm_device_times = []
+        self.prefill_batch_device_times = []
         self._request_counter = 0
         self._batch_counter = 0
 

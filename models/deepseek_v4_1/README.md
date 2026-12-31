@@ -191,6 +191,7 @@ scheduler_config:
 | `enable_tilelang` | bool | `false` | `true` 时 `hc_post` / `gate_topk` / `engram` 在未显式配置单算子键的情况下选用 `tilelang` 实现；显式单算子键优先。 |
 | `mega_compressor` | — | 跟随 `low_latency_tp` | 压缩阶段融合算子，无独立开关，低时延 TP 路径（Ascend 950，`eager` / `npugraph_ex`）自动启用。 |
 | `mega_mhc` | `native` / `ascendc` | `ascendc` | 融合 HC pre/post 残差边界（含 Sinkhorn），优先于 `hc_pre` / `hc_post`；显式置 `native` 回退独立实现（依赖 `cann_ops_transformer.mega_mhc`）。仅作布尔开关，不参与算子注册绑定。 |
+| `attn_post` | `native` / `ascendc` | `native` | `native` 沿用原有输出投影路径。`ascendc` 启用 AttnPost，优先于 `attn_epilogue`，要求 DP、CP1 并关闭低时延 TP。启用层的 OProj TP 等于 `world_size`，无需修改 `o_proj_tp_size`。`world_size` 超过 8 时直接报错。开启 `mega_mla_continuous` 时，融合输出投影的复用层保留 TP1，主模型其余层使用 AttnPost。启用 AttnPost 时，DSpark 草稿层保留完整投影权重（TP1），沿用 `attn_epilogue` 配置。 |
 | `fused_ar_mhc` | `native` / `ascendc` | `native` | 仅在 `low_latency_tp: True` 时可开启。主模型 decode 使用 ops-transformer experimental 包的 AllReduceMhcNorm，可独立开启，与 `mega_mhc` 同开时优先。仅支持 T=6 或 8，其他 T 直接报错，需设为 `native` 关闭。Prefill 和 DSpark draft 仍按原配置执行。 |
 | `attn_prologue` / `attn_epilogue` | `native` / `ascendc` | `ascendc` | attention 投影 / o_proj 融合算子，要求本地 H64 与完整 o_proj；显式置 `native` 回退原 op 链。 |
 | 低时延融合 indexer（full index + reindex） | — | 跟随 `low_latency_tp` | 无独立开关，低时延 TP 路径（Ascend 950，`eager` / `npugraph_ex`）自动启用。 |
@@ -201,11 +202,27 @@ scheduler_config:
 
 将该开关设为 `False` 可保留 DSpark 并分别执行主模型和草稿模型。开启时，每步 Decode 日志中的 `[Fused decode]` 记录合计耗时；关闭时分别打印 `[Main]` 和 `[DsparkK]`（K 为草稿长度）。比较端到端性能时，请使用相同请求、采样参数和预热条件。
 
+### 离线 Decode 的 ZOS（可选）
+
+在现有 YAML 的 `scheduler_config` 下添加 `zos_enabled: True`，默认值为 `False`。普通 Decode 和 DSpark 合图解码均可使用。DSpark 沿用 `method: dspark`、`enable_drafter_fused_decode: True` 和原有草稿长度。启用 AutoFuse 时仍按上表配置环境变量。启动日志中的 `ZOS enabled for fused DSpark decode` 表示进入异步路径。
+
+ZOS 在设备上保留一轮结果。下一轮按请求 ID 取回种子 token、草稿、概率和接受长度，提交计算后再将上一轮结果写回请求。开启 `enable_autofuse` 时，Target、校验和输入准备、草稿主干、Markov Head 分段执行。整个 Decode 只标记一次图迭代，最后一段完成后才可消费结果。调度器在阶段切换和最后一轮结束时完成回写。
+
+- 支持离线 CP1，沿用原来的 TP、DP、EP 和算子配置。CP 多卡、在线、AFD、MTP 和非合图 DSpark 保留同步路径，显式请求 ZOS 时记录告警。
+- `attn_post` 仍要求 DP、CP1 且关闭 `low_latency_tp`。融合采样仍遵循下节的依赖及温度限制。ZOS 不修改这些开关。
+- 验证时先固定输入、权重、随机种子及采样参数，对照开关前后的输出 token、接受长度、草稿计数和 EOS。建议覆盖 TP8 单请求、DP 多请求、跨 KV 页和末轮空批次，再对比相同预热条件下的 `Decode wall time`。用 profiler 检查当前轮提交与上一轮 Host 回写是否重叠。
+
+### 日志计时
+
+同步路径在原有打屏后附加 `device`。一对 NPU Event 包围一次模型调用，记录当前流上的执行区间，单位为毫秒。普通 Decode 仅统计主模型，非合图投机解码分别统计主模型和各次草稿调用。合图解码覆盖完整的 `decode()`，包括 AutoFuse 分段间的等待。该区间可能包含流上的空闲时间。
+
+ZOS 在上一轮结果回写时读取 Event。逐步日志用 `(device)` 标出设备耗时，`host submit` 仅表示主机下发耗时。两者不能相加。多轮 Prefill 取均值，投机解码的设备平均时延与等效单 token 时延使用相同的有效轮次和接受长度。设备计时不可用时不显示设备数据。评估调度收益请对比 `Decode wall time`，它包含调度、结果回写和末轮等待。
+
 ### DSpark 融合采样（可选）
 
 随机采样时（例如 `temperature: 1.0`），DeepInfer 的 `fused_sample` 算子将温度缩放、概率归一化和随机选取 token 等操作融合执行，减少小算子调用和中间张量读写，可加速 DSpark 的草稿生成和主模型验证。
 
-该开关同时启用 `mega_gate`，请先按本文说明安装 DeepGEMM，并设置 `force_eplb: False`。Prefill 和 Decode 分离部署时，两端需使用相同的采样配置。
+该开关同时启用 `mega_gate`，请先按本文说明安装 DeepGEMM。Prefill 和 Decode 分离部署时，两端需使用相同的采样配置。
 
 启用后，草稿生成和主模型验证均使用 DeepInfer。混合批次中的贪心请求使用 Top-1。全贪心批次、固定贪心草稿或缺少必要输入时会报错，不会自动切换到原生采样。
 

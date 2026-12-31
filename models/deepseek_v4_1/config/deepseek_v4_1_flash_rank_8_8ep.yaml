@@ -17,6 +17,7 @@ model_config:
       engram: ascendc
       attn_mode: mega_mla_continuous  # mega_mla (fused MLA), mega_mla_continuous (Gather FA + fused MLA), unset (native attention chain).
       mega_mhc: ascendc
+      attn_post: native  # ascendc overrides attn_epilogue for DP with OProj TP = world_size (max 8)
       megamoe: ascendc  # ascendc (both), native (off), prefill_ascendc, decode_ascendc, deepgemm (Prefill; native EP Decode).
     enable_multi_streams: True
     # Only applies to npugraph_ex; leave unset or False for eager/ge_graph.
@@ -58,3 +59,4 @@ scheduler_config:
   max_new_tokens: 256
   max_prefill_tokens: 8192
   batch_size: 96
+  zos_enabled: True

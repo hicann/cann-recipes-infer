@@ -2693,6 +2693,10 @@ class DeepseekV3ForCausalLM(DeepseekV3PreTrainedModel):
                     self.generate_metadata(attn_metadata, li_metadata_kwargs,\
                                             is_prefill, "lightning_indexer_quant", is_li=True)
 
+    # Decode metadata uses token shapes and positions, independently of sampled values.
+    # Revisit this flag if preprocessing starts reading input_ids values.
+    zos_can_prepare_decode_metadata_before_sample = True
+
     def preprocess_model_inputs(self, model_inputs: Dict, is_prefill=False, is_mtp=False, **kwargs):
         # Attach V4 plans before attention/cache metadata; update inputs in
         # place so Engine and MTP reuse padded positions and ForwardMetaData.

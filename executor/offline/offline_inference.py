@@ -17,10 +17,12 @@
 
 from typing import List, Optional, Sequence, Tuple, Union
 import logging
+import time
 
 import torch
 
 from executor.core.config import InferenceConfig
+from executor.utils.device_timing import sum_device_times
 from executor.core.forward_data_info import GenerationOutput, Request, SamplingParams
 from executor.core.scheduler import Scheduler
 from executor.core.support_models import (
@@ -228,22 +230,62 @@ class OfflineInference:
         prompt_map: dict[int, List[dict]],
     ) -> tuple[List[GenerationOutput], Optional[dict], List[float]]:
         """Run the shared P->D loop and collect its completed requests."""
-        # Run scheduling loop until all requests complete
+        decode_seconds = 0.0
+        decode_steps = 0
+        prev_decode_start = None
+        interval_seconds = 0.0
+        interval_count = 0
+        phase_group = self._zos_phase_group()
+        previous_phase = None
+        local_stalled = False
         while True:
-            phase = self._negotiate_phase()
+            start = time.perf_counter()
+            if phase_group is None:
+                phase = self._negotiate_phase()
+            else:
+                phase = self._negotiate_zos_phase(phase_group, previous_phase, local_stalled)
             if phase is None:
+                if phase_group is not None and previous_phase == "decode":
+                    # The terminal vote also checks the last decode for a stall.
+                    decode_seconds += time.perf_counter() - start
                 break
             local_has_work = self._has_phase_work(phase)
             # Every rank executes the negotiated phase; ranks without local
             # work run a dummy batch so model collectives remain aligned.
             did_run = self.scheduler.run_step(self.engine, phase=phase)
-            if self._sync_phase_stall(phase, local_has_work and not did_run):
+            local_stalled = local_has_work and not did_run
+            previous_phase = phase
+            stalled = phase_group is None and self._sync_phase_stall(phase, local_stalled)
+            if phase == "decode":
+                decode_seconds += time.perf_counter() - start
+                decode_steps += 1
+            if self.engine.zos_enabled:
+                # Only consecutive decode starts measure the pipeline cadence.
+                if phase == "decode" and did_run:
+                    if prev_decode_start is not None and start > prev_decode_start:
+                        interval = start - prev_decode_start
+                        interval_seconds += interval
+                        interval_count += 1
+                        logger.info("[ZOS] Decode step interval: %.2f ms | cur_sps: %.3f",
+                                    interval * 1000, 1 / interval)
+                    prev_decode_start = start
+                else:
+                    prev_decode_start = None
+            if stalled:
                 break
+
+        if self.engine.zos_enabled:
+            # A resource stall can terminate the loop before the usual final round.
+            start = time.perf_counter()
+            self.scheduler.flush_zos(self.engine)
+            self.engine.zos.finish_dummy()
+            decode_seconds += time.perf_counter() - start
 
         parallel_config = self.infer_config.parallel_config
         enable_cp = parallel_config.cp_size > 1
         # Collect results (only for original requests, not padded ones)
         results = []
+        delivered_tokens = 0
         # Store backend-neutral speculative decoding statistics.
         speculative_stats = {
             "spec_num_accepted_tokens": [],
@@ -252,6 +294,13 @@ class OfflineInference:
             "valid_output_len": [],
             "decode_execution_time": [],
             "full_decode_execution_time": [],
+            "decode_device_time": [],
+            "full_decode_device_time": [],
+            "device_decode_steps": [],
+            "zos_enabled": self.engine.zos_enabled,
+            "prefill_device_times": self.scheduler.prefill_device_times,
+            "mm_device_time": sum_device_times(self.scheduler.mm_device_times),
+            "prefill_device_time": sum_device_times(self.scheduler.prefill_batch_device_times),
             "decode_output_tokens": [],
             "timed_spec_num_forward_ct": [],
             "timed_spec_num_accepted_tokens": [],
@@ -275,6 +324,7 @@ class OfflineInference:
                 finished_request = self.scheduler.finished_requests.get(request_id)
                 if finished_request is not None:
                     batch_infer_time = finished_request.infer_time
+                    speculative_stats["device_decode_steps"] = finished_request.device_infer_time[1:]
                     if batch_infer_time and use_mm_batch_infer_time:
                         batch_infer_time = [
                             self.scheduler.mm_encode_infer_time,
@@ -298,9 +348,11 @@ class OfflineInference:
 
             if not use_mm_batch_infer_time:
                 batch_infer_time = request.infer_time
+                speculative_stats["device_decode_steps"] = request.device_infer_time[1:]
 
             # Decode only the valid output segment truncated by max output length or EOS.
             valid_output_id_list = self.get_valid_output(request)
+            delivered_tokens += max(len(valid_output_id_list) - 1, 0)  # Prefill emits the first token.
             output_text = self.engine.tokenizer.decode(
                 torch.tensor(valid_output_id_list), skip_special_tokens=True)
             if request.draft_info:
@@ -311,6 +363,10 @@ class OfflineInference:
                     sum(request_decode_times)
                 )
                 speculative_stats["decode_execution_time"].append(sum(request.timed_infer_time))
+                speculative_stats["decode_device_time"].append(sum_device_times(request.timed_device_infer_time))
+                speculative_stats["full_decode_device_time"].append(
+                    sum_device_times(request.device_infer_time[1:request.spec_num_forward_ct + 1])
+                )
                 speculative_stats["timed_spec_num_forward_ct"].append(request.timed_spec_num_forward_ct)
                 speculative_stats["timed_spec_num_accepted_tokens"].append(
                     request.timed_spec_num_accepted_tokens
@@ -333,6 +389,16 @@ class OfflineInference:
                 finish_reason=request.finish_reason,
             ))
 
+        if interval_count:
+            logger.info("[ZOS] Average decode step interval: %.2f ms | avg_sps: %.3f",
+                        interval_seconds * 1000 / interval_count, interval_count / interval_seconds)
+        if decode_steps:
+            wall_ms = decode_seconds * 1000
+            logger.info("Decode wall time %.2f ms over %d steps (%.2f ms/step)",
+                        wall_ms, decode_steps, wall_ms / decode_steps)
+            if delivered_tokens:
+                logger.info("Batch wall time per delivered decode token: %.2f ms (%d tokens)",
+                            wall_ms / delivered_tokens, delivered_tokens)
         return results, speculative_stats, batch_infer_time
 
     def generate_batch(
@@ -369,6 +435,37 @@ class OfflineInference:
         ]
         prompt_map = dict(zip(request_ids, request_prompts))
         return self._execute_batch(request_ids, prompt_map)
+
+    def _zos_phase_group(self):
+        """Use a single vote only when one existing CPU group covers every rank."""
+        if (not self.engine.zos_enabled or self.cp_size != 1 or self.world_size <= 1
+                or self.engine.cpu_group_config is not None):
+            return None
+        if self.tp_size == self.world_size:
+            return self.engine.comm_manager.get_group("tp_cpu_group")
+        if self.dp_size == self.world_size:
+            return self.engine.comm_manager.get_group("dp_leader_group")
+        return None
+
+    def _negotiate_zos_phase(self, group, previous_phase: str | None, local_stalled: bool) -> str | None:
+        """Combine the previous step's stall check and next phase before any new forward."""
+        # Only leaders choose work. A failed scheduler on any TP peer must still
+        # stop the whole group, even if the leader just finished its last request.
+        leader = self.is_phase_leader
+        vote = torch.tensor([
+            local_stalled,
+            leader and self.scheduler.has_mm_pending(),
+            leader and self.scheduler.has_prefill_ready(),
+            leader and bool(self.scheduler.running_requests),
+        ], dtype=torch.int32, device="cpu")
+        torch.distributed.all_reduce(vote, op=torch.distributed.ReduceOp.MAX, group=group)
+        stalled, mm, prefill, decode = vote.tolist()
+        if stalled:
+            if leader:
+                logger.warning("Offline %s phase stalled with local work pending; stopping the scheduling loop.",
+                               previous_phase)
+            return None
+        return self._decide_phase([(mm, prefill, decode)])
 
     def _negotiate_phase(self) -> Optional[str]:
         """Choose one phase for all DP/TP ranks in this offline step."""

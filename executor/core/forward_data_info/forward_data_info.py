@@ -19,7 +19,7 @@ from dataclasses import dataclass, field, fields
 from typing import Any, List, Dict, Optional
 
 import torch
-from executor.utils.forward_metadata import BatchStage, get_forward_metadata, set_forward_metadata
+from executor.utils.forward_metadata import BatchStage, ForwardMetaData, get_forward_metadata, set_forward_metadata
 
 
 def _tolist_or_none(tensor: Optional[torch.Tensor]) -> Optional[list]:
@@ -292,6 +292,9 @@ class Request:
     generator: torch.Generator = None
     mm_inputs: Optional[dict] = None
     mm_token_count: int = 0
+    # Aligned with infer_time and timed_infer_time, including unavailable samples.
+    device_infer_time: List[Optional[float]] = field(default_factory=list)
+    timed_device_infer_time: List[Optional[float]] = field(default_factory=list)
     prefix_cache_stage: BatchStage = BatchStage.PREFILL
     prefix_cache_length: int = 0
     # Stable row in the legacy KV cache. Prefix and suffix prefill passes for one request must reuse the same row.
@@ -483,10 +486,16 @@ class Batch:
         logprobs_tensors: Optional[LogprobsTensors] = None,
         eos_token_ids: Optional[set[int]] = None,
         count_for_timing: bool = False,
+        *,
+        forward_metadata: Optional[ForwardMetaData] = None,
+        host_accepted_num: Optional[torch.Tensor] = None,
+        device_time: Optional[float] = None,
     ) -> Dict[int, List[int]]:
         """Split batch outputs by index and update each request in-place."""
         next_tokens_by_request: Dict[int, List[int]] = {}
-        forward_metadata = get_forward_metadata()
+        # Deferred writeback belongs to an older batch than the active forward.
+        if forward_metadata is None:
+            forward_metadata = get_forward_metadata()
         total_lens = forward_metadata.kv_len
 
         request_indices = list(range(len(self.requests)))
@@ -508,7 +517,10 @@ class Batch:
                 f"kv_len batch size {total_lens.shape[0]} does not match request count {len(request_indices)}"
             )
 
-        accepted_counts = _tolist_or_none(getattr(self.draft_info, "accepted_num", None))
+        # Keep the persistent draft state on device, including its acceptance count.
+        accepted_counts = _tolist_or_none(
+            host_accepted_num if host_accepted_num is not None else getattr(self.draft_info, "accepted_num", None)
+        )
         computed_lens = _tolist_or_none(
             self.draft_info.progress_base(total_lens, is_prefill) if self.draft_info else total_lens
         )
@@ -564,8 +576,10 @@ class Batch:
 
             if infer_time is not None:
                 request.infer_time.append(infer_time)
+                request.device_infer_time.append(device_time)
                 if count_for_timing and request.valid_output_len is None:
                     request.timed_infer_time.append(infer_time)
+                    request.timed_device_infer_time.append(device_time)
                     if is_speculative_decode and accepted_count is not None:
                         past_eos = 0
                         if request.eos_output_len is not None and not request.sampling_params.ignore_eos:

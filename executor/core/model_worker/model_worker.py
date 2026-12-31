@@ -25,6 +25,7 @@ for a single model (either main model or MTP model), including:
 
 import logging
 import time
+from dataclasses import dataclass
 from functools import wraps
 from typing import Dict, Optional, Tuple
 
@@ -37,11 +38,69 @@ from executor.core.config import InferenceConfig, CommManager
 from executor.core.tokenizer_registry import get_tokenizer
 from executor.core.kv_cache.cache_info import OffloadWorkspaceMemoryInfo
 from executor.utils.forward_metadata import get_forward_metadata
+from executor.utils.verification_graph import DecodeGraphInputs
 from executor.model_loader.default_loader import DefaultModelLoader
 from executor.model_loader.dummy_loader import DummyModelLoader
 from module.quantization import (QUANTIZATION_METHODS, get_quant_config)
 
 logger = logging.getLogger(__name__)
+
+
+@dataclass
+class AsyncModelCall:
+    """A model call submitted without waiting for device completion."""
+
+    output: object
+    completion_event: object
+    submitted_at: float
+    start_event: object = None
+    waited: bool = False
+    elapsed: float = 0.0
+    submit_seconds: float = 0.0
+    device_seconds: Optional[float] = None
+
+    def wait(self, assume_complete: bool = False):
+        if not self.waited:
+            if not assume_complete:
+                synchronize = getattr(self.completion_event, "synchronize", None)
+                if callable(synchronize):
+                    synchronize()
+                else:
+                    # Fallback for backends without a per-call completion event.
+                    torch.npu.synchronize()
+            self.device_seconds = _elapsed_seconds(self.start_event, self.completion_event)
+            self.elapsed = (self.device_seconds if self.device_seconds is not None
+                            else time.perf_counter() - self.submitted_at)
+            self.waited = True
+        return self.output, self.elapsed
+
+    def synchronize(self):
+        self.wait()
+
+
+def _elapsed_seconds(start, end):
+    """Read a completed NPU event pair. Missing timing support is not zero latency."""
+    if start is None or end is None or not hasattr(start, "elapsed_time"):
+        return None
+    try:
+        return float(start.elapsed_time(end)) / 1000.0
+    except (RuntimeError, TypeError, NotImplementedError):
+        return None
+
+
+def _record_timing_event(event=None):
+    if event is not None:
+        event.record()
+        return event
+    event_cls = getattr(torch.npu, "Event", None)
+    if event_cls is None:
+        return None
+    try:
+        event = event_cls(enable_timing=True)
+    except TypeError:
+        event = event_cls()
+    event.record()
+    return event
 
 
 def main_decode(self, **kwargs):
@@ -59,11 +118,20 @@ def _measure_model_execution(before_execute):
         def wrapped(self, *args, **kwargs):
             before_execute(self)
             torch.npu.synchronize()
-            start_time = time.time()
+            # Synchronous calls can reuse their pair after the existing fence.
+            # Each in-flight ZOS call instead owns its events until host commit.
+            start_time = time.perf_counter()
             with torch.no_grad():
+                start, end = self._event_pair
+                start = _record_timing_event(start)
                 output = execute(self, *args, **kwargs)
+                end = _record_timing_event(end)
+                self._event_pair = (start, end)
             torch.npu.synchronize()
-            return output, time.time() - start_time
+            elapsed = time.perf_counter() - start_time
+            if self.device_times is not None:
+                self.device_times.append(_elapsed_seconds(start, end))
+            return output, elapsed
         return wrapped
     return decorate
 
@@ -141,6 +209,9 @@ class ModelWorker:
         self.device = device
         self.model = None
         self.model_compiled: Optional[torch.nn.Module] = None
+        self._zos_graph_inputs = DecodeGraphInputs()
+        self._event_pair = (None, None)
+        self.device_times = None
         self.kv_cache: Optional[torch.Tensor] = None
         self.hf_config = None
         self.comm_manager = None
@@ -384,25 +455,15 @@ class ModelWorker:
             raise RuntimeError("dist.barrier requires an initialized default process group.")
         dist.barrier()
 
+    @_measure_model_execution(_barrier_before_timing)
     def encode_multimodal(self, mm_inputs):
         """Execute the model's multimodal encoder as an independent stage."""
-        self._barrier_before_timing()
-        torch.npu.synchronize()
-        start_time = time.time()
-
-        if any(item is not None for item in mm_inputs):
-            encode_multimodal = getattr(self.model, "encode_multimodal", None)
-            if not callable(encode_multimodal):
-                raise TypeError(
-                    f"{self.model.__class__.__name__} does not implement encode_multimodal"
-                )
-            with torch.no_grad():
-                output = encode_multimodal(mm_inputs)
-        else:
-            output = [None] * len(mm_inputs)
-
-        torch.npu.synchronize()
-        return output, time.time() - start_time
+        if not any(item is not None for item in mm_inputs):
+            return [None] * len(mm_inputs)
+        encode_multimodal = getattr(self.model, "encode_multimodal", None)
+        if not callable(encode_multimodal):
+            raise TypeError(f"{self.model.__class__.__name__} does not implement encode_multimodal")
+        return encode_multimodal(mm_inputs)
 
     @property
     def is_mtp(self) -> bool:
@@ -450,12 +511,50 @@ class ModelWorker:
             )
         return model_inputs
 
-    def inference(self, model_inputs: Dict, is_prefill: bool, is_mtp: bool = False) -> Tuple[torch.Tensor, float]:
-        """Execute model inference and log timing information."""
-        model_inputs = self.prepare_model_inputs(model_inputs, is_prefill, is_mtp)
+    def execute_model_call_async(self, model_call, *args, **kwargs) -> AsyncModelCall:
+        """Record completion after the full callable without blocking the host."""
+        submitted_at = time.perf_counter()
+        with torch.no_grad():
+            start = _record_timing_event()
+            output = model_call(*args, **kwargs)
+            end = _record_timing_event()
+        return AsyncModelCall(output, end, submitted_at, start_event=start,
+                              submit_seconds=time.perf_counter() - submitted_at)
+
+    def preprocess_zos_graph_inputs(self, model_inputs: Dict, *, is_mtp: bool = False) -> Dict:
+        """Consume host-side request history before staging decode inputs."""
+        prepared = self.prepare_model_inputs(model_inputs, is_prefill=False, is_mtp=is_mtp)
+        prepared.pop("batch", None)
+        metadata = prepared["forward_metadata"]
+        metadata.zos_active = False
+        metadata.decode_history = None
+        return prepared
+
+    def stage_zos_graph_inputs(self, model_inputs: Dict, *, warmup: bool = False) -> Dict:
+        """Refresh captured buffers only after the previous call released them."""
+        return self._zos_graph_inputs.stage(model_inputs, warmup=warmup)
+
+    def inference(
+        self,
+        model_inputs: Dict,
+        is_prefill: bool,
+        is_mtp: bool = False,
+        *,
+        async_call: bool = False,
+        zos_warmup: bool = False,
+        preprocessed: bool = False,
+    ) -> Tuple[torch.Tensor, float] | AsyncModelCall:
+        """Submit an inference call using the standard or staged decode inputs."""
+        decode_graph = not is_prefill and self.exe_mode in ("ge_graph", "npugraph_ex")
+        if not preprocessed:
+            if decode_graph and (async_call or zos_warmup):
+                model_inputs = self.preprocess_zos_graph_inputs(model_inputs, is_mtp=is_mtp)
+                model_inputs = self.stage_zos_graph_inputs(model_inputs, warmup=zos_warmup)
+            else:
+                model_inputs = self.prepare_model_inputs(model_inputs, is_prefill, is_mtp)
 
         def model_call():
-            if self.exe_mode in ["ge_graph", "npugraph_ex"] and not is_prefill:
+            if decode_graph:
                 # Use compiled model for decode phase
                 compiled_model = self.model_compiled
                 forward_metadata = model_inputs.get("forward_metadata")
@@ -471,13 +570,9 @@ class ModelWorker:
             # Use eager execution for prefill or non-graph mode
             return self.model(**model_inputs)
 
-        output, inference_time = self.execute_model_call(model_call)
-
-        # Per-step timing log moved to Scheduler._log_step (the scheduler has
-        # the queue/kv-usage context that makes a single combined log line
-        # more useful than separate per-worker prints).
-
-        return output, inference_time
+        if async_call:
+            return self.execute_model_call_async(model_call)
+        return self.execute_model_call(model_call)
 
     def compile_model(
         self,

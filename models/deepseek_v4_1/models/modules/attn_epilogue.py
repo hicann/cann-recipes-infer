@@ -2,7 +2,11 @@
 # Licensed under the Apache License, Version 2.0.
 """Fused attention epilogue backend adapter for DeepSeek-V4.1."""
 
+import atexit
+from functools import lru_cache
+
 import torch
+import torch.distributed as dist
 import torch_npu
 
 # Ascend ACL tensor format codes used by torch_npu.get_npu_format / npu_format_cast.
@@ -48,3 +52,69 @@ class AttnEpilogueBackend:
         # The DSL epilogue takes RoPE sine before cosine.
         return self._attn_epilogue(
             output.to(torch.bfloat16).contiguous(), self.woa, self.wob, self.sa, self.sb, sin, cos)
+
+
+class _AttnPostContext:
+    """Target layers share one Jetty workspace on the existing OProj group."""
+
+    def __init__(self, group):
+        self.group = group
+        self.workspace = None
+
+    @classmethod
+    @lru_cache(maxsize=1)
+    def for_group(cls, group):
+        return cls(group)
+
+    def get_workspace(self, config):
+        if self.workspace is None:
+            from cann_ops_transformer_experimental.ops.attention.attention_output_projection_mxfp8 import (
+                initialize, shutdown,
+            )
+
+            self.workspace = initialize(group=self.group, config=config)
+
+            def close():
+                if dist.is_initialized():
+                    shutdown(self.workspace[0])
+
+            atexit.register(close)
+        return self.workspace
+
+
+class AttnPostBackend:
+    """Full DP attention heads in, locally owned token rows out (ops-transformer #19984)."""
+
+    def __init__(self, attention):
+        from cann_ops_transformer_experimental.ops.attention.attention_output_projection_mxfp8 import (
+            attention_output_projection_mxfp8, pack_weights,
+        )
+
+        if attention.mm_quant_mode != "w8a8mxfloat8":
+            raise ValueError("AttnPost requires MXFP8 weights")
+        self.rope_key = "win" if attention.attention_type == "win" else "comp"
+        self.project = attention_output_projection_mxfp8
+        group = attention.comm_manager.get_group("oproj_tp_group")
+        self.workspace = _AttnPostContext.for_group(group).get_workspace(attention.config)
+        self.weights = pack_weights(*self._weight(attention.wo_a), *self._weight(attention.wo_b))
+
+    @staticmethod
+    def _weight(linear):
+        # Loader already produced [G,K,N] / [K,N] with paired E8M0 scales.
+        weight = linear.weight.detach()
+        if torch_npu.get_npu_format(weight) == ACL_FORMAT_FRACTAL_NZ:
+            weight = torch_npu.npu_format_cast(weight, ACL_FORMAT_ND)
+        return weight.contiguous(), linear.weight_scale.detach().contiguous().view(torch.uint8)
+
+    def run(self, output, metadata, *, rope=None):
+        # Reuse the forward cosine and inverse sine across target layers.
+        if rope is None:
+            cache = metadata["projection_rope"]
+            cos, _ = cache[self.rope_key]
+            key = self.rope_key + "_neg_sin"
+            if key not in cache:
+                cache[key] = metadata["cos_sin"][key].reshape_as(cos).float().contiguous()
+            neg_sin = cache[key]
+        else:
+            cos, neg_sin = rope
+        return self.project(output.to(torch.bfloat16).contiguous(), cos, neg_sin, self.weights, self.workspace)

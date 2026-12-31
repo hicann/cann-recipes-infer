@@ -22,6 +22,7 @@ from executor.offline.offline_inference import OfflineInference
 from executor.utils.data_utils import generate_default_prompt, load_longbench_dataset, build_dataset_input, \
     load_infinitebench_dataset, load_mmmu_dataset, export_mmmu_results
 from executor.utils.common_utils import process_infer_time
+from executor.utils.device_timing import device_suffix, sum_device_times
 from executor.utils.logging_config import setup_logging
 from executor.core.forward_data_info import SamplingParams
 from executor.core.support_models import get_model_prompt_dp_rank
@@ -91,16 +92,27 @@ def log_results(results, speculative_stats, infer_time, model_name, speculative_
     for i, res in enumerate(results):
         logger.info("Request %s: outputs: %s\n", i, res.output_text)
 
+    stats = speculative_stats or {}
+    zos = stats.get("zos_enabled", False)
+    device_steps = stats.get("device_decode_steps", [])
     if prefill_infer_times:
+        prefill_devices = stats.get("prefill_device_times", [])
+        total = sum_device_times(prefill_devices)
+        average = None
+        if total is not None and len(prefill_devices) == len(prefill_infer_times):
+            average = total / len(prefill_devices)
         logger.info(
-            "%s prefill average inference time cost is %.2f ms",
+            "%s prefill average inference time cost is %.2f ms%s",
             model_name,
             sum(prefill_infer_times) / len(prefill_infer_times) * 1000,
+            device_suffix(average),
         )
 
     if enable_mm_encode and infer_time:
-        logger.info("%s encode total inference time cost is %.2f ms", model_name, infer_time[0] * 1000)
-        logger.info("%s prefill total inference time cost is %.2f ms", model_name, infer_time[1] * 1000)
+        logger.info("%s encode total inference time cost is %.2f ms%s", model_name, infer_time[0] * 1000,
+                    device_suffix(stats.get("mm_device_time")))
+        logger.info("%s prefill total inference time cost is %.2f ms%s", model_name, infer_time[1] * 1000,
+                    device_suffix(stats.get("prefill_device_time")))
     decode_infer_time = infer_time[2:] if enable_mm_encode else infer_time[1:]
     # Calculate and log total draft acceptance rate if speculative inference is enabled
     if next_n > 0:
@@ -153,16 +165,21 @@ def log_results(results, speculative_stats, infer_time, model_name, speculative_
                 )
             timed_accept_length = avg_accept_length
         avg_equivalent_time = avg_decode_time / timed_accept_length
+        device_samples = stats.get("decode_device_time" if use_timed_stats else "full_decode_device_time", [])
+        rounds = timed_spec_num_forward_ct if use_timed_stats else spec_num_forward_ct
+        device_total = sum_device_times(device_samples) if device_samples else None
+        device_avg = device_total / rounds if device_total is not None and rounds else None
+        device_equivalent = device_avg / timed_accept_length if device_avg is not None else None
 
         logger.info(f"Finished inference, the number of valid output tokens is {valid_output_len}, "
                     f"total number of draft tokens is {total_spec_tokens}, "
                     f"total accepted number is {total_accept_tokens}")
         logger.info(
             f"{model_name} main and {draft_label} model average inference time cost "
-            f"is {avg_decode_time*1000:.2f} ms")
+            f"is {avg_decode_time*1000:.2f} ms{device_suffix(device_avg, zos=zos)}")
         logger.info(
             f"{model_name} model average equivalent latency of {draft_label}{next_n}"
-            f" is {avg_equivalent_time*1000:.2f} ms")
+            f" is {avg_equivalent_time*1000:.2f} ms{device_suffix(device_equivalent, zos=zos)}")
         logger.info("The speculation accept length: %.4f", avg_accept_length)
         logger.info("The speculation accept rate: %.4f", avg_accept_rate)
         decode_output_counts = speculative_stats.get(
@@ -172,15 +189,21 @@ def log_results(results, speculative_stats, infer_time, model_name, speculative_
             total_decode_outputs = sum(decode_output_counts)
             if total_decode_outputs > 0:
                 logger.info(
-                    "Decode model execution time per delivered token (excluding scheduling): %.2f ms",
+                    "Decode model execution time per delivered token (excluding scheduling): %.2f ms%s",
                     total_decode_time / total_decode_outputs * 1000,
+                    device_suffix(device_total / total_decode_outputs if device_total is not None else None,
+                                  zos=zos),
                 )
     else:
         avg_decode_time = process_infer_time(decode_infer_time, len(decode_infer_time))
+        device_avg = None
+        if device_steps and len(device_steps) == len(decode_infer_time) and None not in device_steps:
+            device_avg = process_infer_time(device_steps, len(device_steps))
         logger.info(
-            "%s decode average inference time cost is %.2f ms",
+            "%s decode average inference time cost is %.2f ms%s",
             model_name,
             avg_decode_time * 1000,
+            device_suffix(device_avg, zos=zos),
         )
 
 

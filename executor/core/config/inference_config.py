@@ -574,8 +574,11 @@ class SchedulerConfig:
     max_mm_encode_tokens: int = 0
     prefill_timing_rounds: int = 3
     rand_prompt_rate: float = 0.0
+    zos_enabled: bool = False  # Overlap offline decode with the previous host update.
 
     def __post_init__(self):
+        if not isinstance(self.zos_enabled, bool):
+            raise ValueError("scheduler_config.zos_enabled must be a boolean")
         self.rand_prompt_rate = float(self.rand_prompt_rate)
         if not 0 <= self.rand_prompt_rate <= 1:
             raise ValueError("rand_prompt_rate must be in [0, 1]")
@@ -595,6 +598,7 @@ class SchedulerConfig:
             ),
             cp_mini_batch=scheduler_config_dict.get("cp_mini_batch", -1),
             prefill_timing_rounds=max(1, scheduler_config_dict.get("prefill_timing_rounds", 3)),
+            zos_enabled=scheduler_config_dict.get("zos_enabled", False),
             rand_prompt_rate=scheduler_config_dict.get(
                 "rand_prompt_rate", 0.0
             ),
@@ -671,6 +675,8 @@ class InferenceConfig:
         else:
             self.speculative_config.validate()
         self.model_config.next_n = self.speculative_config.num_speculative_tokens
+        if self.scheduler_config.zos_enabled and self.model_config.model_name != "deepseek_v4_1":
+            raise ValueError(f"ZOS only supports deepseek_v4_1, got {self.model_config.model_name}.")
         if self.model_config.custom_params.get("enable_autofuse", False):
             model = self.model_config
             if model.model_name != "deepseek_v4_1" or not self.speculative_config.uses_method("dspark"):

@@ -13,9 +13,11 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+from collections.abc import Callable
 from dataclasses import dataclass, field, replace
 from enum import Enum
-from typing import Optional, Dict
+from typing import Dict, Optional
+
 import torch
 
 
@@ -113,6 +115,19 @@ class ParallelCommMetaData:
 
 
 @dataclass
+class DecodeHistory:
+    """Device inputs for requests whose latest decode has not reached the host yet."""
+
+    row_pairs: list[tuple[int, int]]
+    rows: Optional[torch.Tensor] = None
+    previous_rows: Optional[torch.Tensor] = None
+    accepted_num: Optional[torch.Tensor] = None
+    input_ids: Optional[torch.Tensor] = None
+    prefix_ids: Optional[torch.Tensor] = None
+    upload: Callable[[torch.Tensor, torch.device], torch.Tensor] | None = None
+
+
+@dataclass
 class ForwardMetaData:
     """Metadata passed during model forward pass"""
     is_prefill: bool = False
@@ -134,6 +149,9 @@ class ForwardMetaData:
     parallel_comm_metadata: ParallelCommMetaData = field(
         default_factory=ParallelCommMetaData
     )
+    zos_active: bool = False
+    decode_history: Optional[DecodeHistory] = None
+
     batch_stage: BatchStage = BatchStage.PREFILL
 
 _forward_metadata = ForwardMetaData()

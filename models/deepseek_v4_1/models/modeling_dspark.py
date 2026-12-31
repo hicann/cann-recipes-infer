@@ -613,11 +613,20 @@ class DeepseekV41DSparkProposalLayer(DeepseekV41DecoderLayer):
                 distributions.append(probs)
             tokens.append(token)
 
-        output_ids = torch.stack(tokens, dim=1)
+        # Feedback consumes only the draft IDs. Stacking without the seed
+        # keeps [B, K] contiguous for packing when B > 1.
+        compact_ids = sampling_context.params.get("zos_greedy") or sampling_context.params.get("zos_defer_stack")
+        output_ids = torch.stack(tokens[1:] if compact_ids else tokens, dim=1)
         confidence = self.confidence_head(confidence_hidden, torch.stack(markov_embeds, dim=1))
-        if all_greedy:
+        if sampling_context.params.get("zos_greedy", False):
+            # For two greedy models the selected IDs fully describe the proposal.
+            draft_probs = None
+        elif all_greedy:
             draft_probs = torch.zeros_like(logits)
             draft_probs.scatter_(-1, output_ids[:, 1:, None], 1.0)
+        elif sampling_context.params.get("zos_defer_stack", False):
+            # The worker stacks these outputs into independently owned storage.
+            draft_probs = tuple(distributions)
         else:
             draft_probs = torch.stack(distributions, dim=1)
         return output_ids.to(input_ids.dtype), confidence, draft_probs
@@ -1374,6 +1383,8 @@ class DeepseekV41DSparkProposalModel(DeepseekV41ForCausalLM):
             seed_input_ids,
             DSparkSamplingContext(sampling_params, sample_noise, self.deepinfer_sampler),
         )
+        if sampling_params.get("zos_greedy") or sampling_params.get("zos_defer_stack"):
+            return output_ids, confidence, draft_probs
         return output_ids[:, 1:], confidence, draft_probs
 
     @torch.compile(options={"npu_backend": "ascendc", "triton.cudagraphs": True})

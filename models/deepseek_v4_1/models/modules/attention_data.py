@@ -28,12 +28,12 @@ from .common_modules import (PACKED_KV_STORAGE_DTYPE, PACKED_KV_COMPUTE_DTYPE, g
 from .indexer import MXFP4_VALUES_PER_BYTE, MXFP4_SCALE_GROUP_SIZE
 
 
-def _engram_decode_prefix_row(ids, prefix_len, image_token_id, engram_pad_id):
+def _engram_decode_prefix_row(ids, prefix_len, image_token_id, engram_pad_id, *, include_last=False):
     # all_token_ids includes the current query token t; Engram needs the
     # tokens immediately before it. n-grams must not span image tokens: an
     # image token and everything farther away is padded out, and a short
     # history is left-padded with engram_pad_id.
-    tail = ids[:-1][-prefix_len:]
+    tail = ids[-prefix_len:] if include_last else ids[-prefix_len - 1:-1]
     row, blocked = [], False
     for tid in reversed(tail):
         blocked = blocked or tid == image_token_id
@@ -42,8 +42,55 @@ def _engram_decode_prefix_row(ids, prefix_len, image_token_id, engram_pad_id):
     return [engram_pad_id] * (prefix_len - len(tail)) + row
 
 
+def _decode_history_prefix(config, batch, history, bsz, prefix_len, device):
+    """Advance the prefix only through the previous query's committed input tokens."""
+    pad = config.engram_pad_id
+    image = config.image_token_id
+    requests = getattr(batch, "requests", None)
+    if not requests or getattr(batch, "is_dummy", False):
+        return torch.full((bsz, prefix_len), pad, dtype=torch.long, device=device)
+
+    previous = history.prefix_ids
+    if previous is None or len(history.row_pairs) < len(requests):
+        # The host is one step behind for ordinary continuing rows. For fresh
+        # rows the current seed is already present, just like synchronous decode.
+        continuing = {row for row, _ in history.row_pairs}
+        values = [
+            _engram_decode_prefix_row(req.get_all_token_ids(), prefix_len, image, pad,
+                                      include_last=row in continuing)
+            if previous is None or row not in continuing else [pad] * prefix_len
+            for row, req in enumerate(requests)
+        ]
+        values.extend([[pad] * prefix_len] * (bsz - len(values)))
+        host = torch.tensor(values, dtype=torch.long, device="cpu")
+        upload = getattr(history, "upload", None)
+        prefix = upload(host, device) if upload else host.to(device, non_blocking=True)
+        if previous is None:
+            return prefix
+    elif history.rows is not None:
+        prefix = previous.new_full((bsz, prefix_len), pad)
+
+    # Fused DSpark commits the seed and accepted drafts, excluding the
+    # replacement/bonus token, which is the seed for the next round.
+    inputs = history.input_ids
+    if history.previous_rows is not None:
+        previous = previous.index_select(0, history.previous_rows)
+        inputs = inputs.index_select(0, history.previous_rows)
+    offsets = torch.arange(1, prefix_len + 1, device=device).unsqueeze(0)
+    indices = history.accepted_num.reshape(-1, 1) + offsets
+    tail = torch.cat((previous, inputs), dim=1).gather(1, indices)
+    if image is not None:
+        last_image = torch.where(tail == image, offsets, 0).amax(dim=1, keepdim=True)
+        tail = tail.masked_fill(offsets <= last_image, pad)
+    if history.rows is None:
+        # The continuing requests still occupy the same leading rows.
+        missing = bsz - tail.shape[0]
+        return F.pad(tail, (0, 0, 0, missing), value=pad) if missing else tail
+    return prefix.index_copy_(0, history.rows, tail)
+
+
 def build_engram_hash_inputs(config, input_ids, is_prefill,
-                             actual_seq_lengths_q, batch, padded_seq_lengths=None):
+                             actual_seq_lengths_q, batch, padded_seq_lengths=None, decode_history=None):
     """Build the hash inputs consumed by models.modules.engram.
 
     Returns (prefix_input_ids, ngram_shift_mask, hash_input_ids,
@@ -109,6 +156,10 @@ def build_engram_hash_inputs(config, input_ids, is_prefill,
                     distance_from_blocker[:, None] > order[None, :]
                 )
                 offset += stride
+        elif decode_history is not None:
+            prefix_input_ids = _decode_history_prefix(
+                config, batch, decode_history, actual_seq_lengths_q.shape[0], prefix_len, input_ids.device
+            )
         else:
             bsz = actual_seq_lengths_q.shape[0]
             requests = getattr(batch, "requests", None) if batch is not None else None
@@ -463,6 +514,57 @@ class AttnMetaData(nn.Module):
             slot_mapping.view(-1).to(torch.int32), position_ids.shape[0], self.slot_mapping_pad_value
             )
 
+    def _decode_slots(self, positions, table, block_size, rows, valid, *, dtype=torch.long):
+        """Mask padding before indexing so it cannot alias the final cache page."""
+        if rows is None:
+            # A uniform C2A batch reserves one extra slot per row at the TND tail.
+            bsz = table.shape[0]
+            positions = positions[:-bsz].view(bsz, -1)
+        pages = positions // block_size
+        in_bounds = (pages >= 0) & (pages < table.shape[1])
+        pages = pages.clamp(0, table.shape[1] - 1)
+        if rows is None:
+            page_ids = table.gather(1, pages.long())
+        else:
+            in_bounds = in_bounds & valid
+            page_ids = table[rows, pages]
+        slots = page_ids.to(dtype) * block_size + positions % block_size
+        slots = torch.where(in_bounds & (page_ids > 0), slots, self.slot_mapping_pad_value)
+        if rows is None:
+            return F.pad(slots.flatten(), (0, bsz), value=self.slot_mapping_pad_value)
+        return slots
+
+    def _prepare_zos_cmp_metadata(self, metadata):
+        """Pack C2A rows at fixed decode capacity without reading the row count on the host."""
+        starts = metadata["start_pos"]
+        total_q = metadata["position_ids"].numel()
+        bsz = starts.numel()
+        width = total_q // bsz
+        first = starts // 2
+        if width % 2 == 0:
+            # Each fixed-width decode row (including padding) produces width / 2
+            # compressed positions regardless of its start parity. No row map is needed.
+            offsets = torch.arange(width // 2, device=starts.device, dtype=starts.dtype)
+            positions = (first[:, None] + offsets).flatten()
+            positions = F.pad(positions, (0, bsz), value=self.position_ids_pad_value)
+            row_map = (None, None)
+        else:
+            capacity = min(total_q, total_q // 2 + bsz)
+            counts = (starts + metadata["seq_used_q"]) // 2 - first
+            ends = counts.cumsum(0)
+            flat = torch.arange(capacity, device=starts.device)
+            rows = torch.bucketize(flat, ends, right=True)
+            valid = rows < bsz
+            rows = rows.clamp_max(bsz - 1)
+            positions = (flat - (ends - counts)[rows] + first[rows]).int()
+            positions = positions.masked_fill(~valid, self.position_ids_pad_value)
+            row_map = (rows, valid)
+        metadata["position_ids_c"] = {"2": positions * 2}
+        metadata["slot_mapping"]["c2a_cmp_kv"] = self._decode_slots(
+            positions, metadata["block_table"]["c2a_cmp_kv"], self.block_size, *row_map, dtype=torch.int32
+        )
+        return row_map
+
     def get_cmp_metadata(self, attn_metadata, is_prefill):
         attn_metadata['position_ids_c'] = {}
         # 1. position_ids
@@ -651,6 +753,7 @@ class AttnMetaData(nn.Module):
             lambda key: getattr(forward_metadata, key)
         batch_stage = metadata_get("batch_stage") if is_prefill else BatchStage.DECODE
 
+        zos_decode = not is_prefill and getattr(forward_metadata, "zos_active", False)
         actual_seq_lengths_q = metadata_get("actual_seq_lengths_q")
         actual_seq_lengths_cu_q = metadata_get("actual_seq_lengths_cu_q")
         bsz = actual_seq_lengths_q.shape[0]
@@ -668,6 +771,7 @@ class AttnMetaData(nn.Module):
             engram_prefix_ids, engram_shift_mask, engram_input_ids, engram_select_indices = build_engram_hash_inputs(
                 self.config, input_ids, is_prefill,
                 actual_seq_lengths_q, batch, padded_lens,
+                decode_history=metadata_get("decode_history") if zos_decode else None,
             )
 
         if is_cp_prefill:
@@ -700,6 +804,9 @@ class AttnMetaData(nn.Module):
                 input_ids, actual_seq_lengths_q, start_pos)
         else:
             start_pos = metadata_get("kv_len") - self.infer_config.model_config.next_n
+            if zos_decode:
+                # Padded rows have kv_len=0 and must not produce negative RoPE indices.
+                start_pos = start_pos.clamp_min(0)
 
         if not self.is_dspark:
             engram_metadata = {
@@ -755,9 +862,16 @@ class AttnMetaData(nn.Module):
             attn_metadata["win_topk_ids"] = win_topk_ids
             attn_metadata["win_sparse_indices"] = win_topk_ids.unsqueeze(1).int()
             attn_metadata["win_topk_length"] = (win_topk_ids >= 0).sum(dim=-1, dtype=torch.int32).unsqueeze(1)
-        attn_metadata["max_seqlen_q"] = int(actual_seq_lengths_q.max().item())
+        # Offline ZOS packs a fixed query width per row, including padding.
+        attn_metadata["max_seqlen_q"] = (
+            position_ids.numel() // bsz if zos_decode else int(actual_seq_lengths_q.max().item())
+        )
+        c2_rows = None
         if not self.is_dspark:
-            self.get_cmp_metadata(attn_metadata, is_prefill)
+            if zos_decode:
+                c2_rows = self._prepare_zos_cmp_metadata(attn_metadata)
+            else:
+                self.get_cmp_metadata(attn_metadata, is_prefill)
         attn_metadata["shared_expert_stream"] = self.shared_expert_stream
         attn_metadata["metadata_stream"] = self.metadata_stream
         attn_metadata["moe_events"] = self.moe_events
@@ -813,7 +927,7 @@ class AttnMetaData(nn.Module):
 
         if not self.is_dspark:
             attn_metadata["indexer_slot_mapping"] = self._prepare_indexer_slot_mapping(
-                attn_metadata, input_ids.device
+                attn_metadata, input_ids.device, c2_rows
             )
         attn_metadata["cache_slot_mapping"] = self._prepare_cache_slot_mapping(attn_metadata)
         if not is_cp_prefill:
@@ -985,7 +1099,7 @@ class AttnMetaData(nn.Module):
         tail["kernel_metadata"] = {}
         return tail
 
-    def _prepare_indexer_slot_mapping(self, attn_metadata, device):
+    def _prepare_indexer_slot_mapping(self, attn_metadata, device, c2_rows=None):
         """Build flattened int64 cache-write slots for Indexer cache updates."""
         indexer_slots = {
             key: slots.view(-1).to(device=device, dtype=torch.int64)
@@ -1029,6 +1143,13 @@ class AttnMetaData(nn.Module):
                 )
                 continue
 
+            combined_block_size = (
+                self.block_size * ratio
+            ) // int(getattr(self.config, "candidate_block_size", 8))
+            if c2_rows is not None and ratio == 2:
+                indexer_slots[key] = self._decode_slots(position_ids_cmp, block_table, combined_block_size, *c2_rows)
+                continue
+
             start_pos = attn_metadata["start_pos"] // ratio
             end_pos = (attn_metadata["start_pos"] + attn_metadata["seq_used_q"]) // ratio
             compressed_len = (end_pos - start_pos).to(torch.int32)
@@ -1040,9 +1161,6 @@ class AttnMetaData(nn.Module):
                 ),
                 compressed_len,
             )
-            combined_block_size = (
-                self.block_size * ratio
-            ) // int(getattr(self.config, "candidate_block_size", 8))
             block_indices = valid_positions // combined_block_size
             block_offsets = valid_positions % combined_block_size
             block_ids = block_table[row_indices, block_indices]

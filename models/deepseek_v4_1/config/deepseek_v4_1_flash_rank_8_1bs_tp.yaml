@@ -67,3 +67,4 @@ scheduler_config:
   max_new_tokens: 256
   max_prefill_tokens: 8192
   batch_size: 1
+  zos_enabled: True

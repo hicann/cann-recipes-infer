@@ -24,6 +24,8 @@ from executor.core.engine.sampler import Sampler, SpeculativeRejectionSampler, c
 
 
 class DeepseekV41FusedDSparkDecode(nn.Module):
+    supports_zos_feedback = True
+
     def __init__(self, main_model, draft_model, *, rejection_sampler: SpeculativeRejectionSampler, device):
         super().__init__()
         self.main_model = main_model
@@ -158,6 +160,12 @@ class DeepseekV41FusedDSparkDecode(nn.Module):
     def _verify(self, target_logits, verify_inputs, sampling_params):
         """Verify the previous proposal using request-local noise drawn outside."""
         verify_logits = target_logits[:self.batch_size, :self.next_n + 1]
+        if sampling_params.get("zos_greedy", False):
+            return self._rejection_sampler.verify_greedy(
+                target_logits=verify_logits, fallback_tokens=self._fallback_tokens,
+                draft_tokens=verify_inputs["draft_tokens"], proposal_lens=verify_inputs["proposal_lens"],
+                eos_token_ids=verify_inputs["eos_token_ids"], observes_eos=verify_inputs["observes_eos"],
+            )
         deepinfer_sampler = self.draft_model.deepinfer_sampler
         if deepinfer_sampler is not None:
             return deepinfer_sampler.sample_logits(

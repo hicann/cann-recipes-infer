@@ -19,13 +19,14 @@
 """DSpark speculative draft-model worker."""
 
 import hashlib
+from dataclasses import dataclass
 from typing import Dict, Optional, Tuple
 
 import torch
 
 from executor.core.config import InferenceConfig
 from executor.core.model_worker.model_worker import ModelWorker
-from executor.utils.forward_metadata import BatchStage, get_forward_metadata
+from executor.utils.forward_metadata import BatchStage, DecodeHistory, get_forward_metadata, set_forward_metadata
 from .base_speculative_worker import BaseSpeculativeWorker
 from ..engine.sampler import Sampler, SpeculativeRejectionSampler, confident_prefix_lengths
 from ..forward_data_info import BaseSpeculativeInfo, Batch, DSparkInfo
@@ -35,6 +36,25 @@ TOKEN_DTYPE = torch.int64
 PROB_DTYPE = torch.float32
 TOKEN_SIZE = torch.empty((), dtype=TOKEN_DTYPE).element_size()
 PROB_SIZE = torch.empty((), dtype=PROB_DTYPE).element_size()
+
+
+@dataclass
+class DSparkFeedback:
+    """Owned proposal and eager input storage that survive the next graph replay."""
+
+    state: DSparkInfo
+    next_tokens: torch.Tensor
+    host_payload: torch.Tensor
+    starts: torch.Tensor
+    input_ids: torch.Tensor
+    prefix_ids: Optional[torch.Tensor]
+    # The active rows in state.draft_probs are a view of this allocation.
+    padded_probs: torch.Tensor | None = None
+
+    def unpack_host(self, payload):
+        batch_size = self.next_tokens.shape[0]
+        tokens, accepted, verified = payload.split((self.next_tokens.numel(), batch_size, batch_size))
+        return tokens.view_as(self.next_tokens), accepted, verified
 
 
 class DSparkMetadata:
@@ -188,6 +208,7 @@ class DSparkWorker(BaseSpeculativeWorker):
                     f"cp{parallel.cp_size}_rank{parallel.global_rank}_b{self.fused_model.batch_size}_n{self.next_n}_"
                     f"markovtp{self.infer_config.speculative_config.markov_lmhead_tp_size}"
                     f"{'_afsplit' if self.fused_model.enable_markov_head_autofuse else ''}"
+                    f"{'_zos_v2' if model_inputs['forward_metadata'].zos_active else ''}"
                     f"_temp{self.infer_config.data_config.temperature}_draft{self.draft_temperature}"
                     f"_conf{self.confidence_threshold}{self._sampling_cache_suffix}"
                 ),
@@ -205,7 +226,7 @@ class DSparkWorker(BaseSpeculativeWorker):
                 )
         self.fused_decode(batch, model_inputs, main_worker, eos_token_ids)
 
-    def _prepare_fused_inputs(self, batch: Batch, model_inputs: Dict, eos_token_ids):
+    def _prepare_fused_inputs(self, batch: Batch, model_inputs: Dict, eos_token_ids, *, zos=False, previous=None):
         """Build fixed-capacity decode inputs and draw per-request noise outside the graph."""
         state = batch.draft_info
         batch_size, draft_len = state.spec_tokens.shape
@@ -227,20 +248,38 @@ class DSparkWorker(BaseSpeculativeWorker):
                 buffer[batch_size:].fill_(value)
             return buffer
 
+        sampling_params = self._sampling_tensors(batch, capacity, vocab_size)
+        draft_greedy = (sampling_params["all_greedy"] if self.draft_temperature is None
+                        else self.fused_model.fixed_draft_greedy)
+        compact = zos and getattr(self.fused_model, "supports_zos_feedback", False)
+        greedy = compact and self.fused_sampler is None and sampling_params["all_greedy"] and draft_greedy
+        if compact:
+            sampling_params["zos_greedy"] = greedy
+            sampling_params["zos_defer_stack"] = not draft_greedy
+
         if batch.is_dummy:
-            draft_probs = pad("dummy_probs", None)
+            draft_probs = None if greedy else pad("dummy_probs", None)
             proposal_lens = state.spec_tokens.new_zeros(batch_size)
         else:
-            if state.draft_probs is None:
+            if not greedy and state.draft_probs is None:
                 raise ValueError("Fused verification requires the previous draft probabilities.")
-            draft_probs = pad("draft_probs", state.draft_probs)
+            if greedy:
+                draft_probs = None
+            elif zos and previous is not None and state is previous.state and previous.padded_probs is not None:
+                # Same partial batch. The active rows are already in graph order
+                # and the unused rows are private to this feedback allocation.
+                draft_probs = previous.padded_probs
+                draft_probs[batch_size:].zero_()
+            else:
+                draft_probs = pad("draft_probs", state.draft_probs)
             proposal_lens = self._get_proposal_lens(state, batch_size, draft_len, self.device)
-        sampling_params = self._sampling_tensors(batch, capacity, vocab_size)
         verify_inputs = {
             "draft_tokens": pad("draft_tokens", state.spec_tokens),
             "draft_probs": draft_probs,
             "proposal_lens": pad("proposal_lens", proposal_lens),
-            "observes_eos": self.speculative_rejection_sampler.observes_eos_mask(batch, capacity, self.device),
+            "observes_eos": self.speculative_rejection_sampler.observes_eos_mask(
+                batch, capacity, self.device, sampler=self.sampler,
+            ),
             "eos_token_ids": tuple(sorted(eos_token_ids)),
         }
         if self.fused_sampler is None:
@@ -251,29 +290,46 @@ class DSparkWorker(BaseSpeculativeWorker):
             # Advance request RNGs even when greedy verification can skip the broadcasts.
             if not sampling_params["all_greedy"]:
                 self._broadcast_sampling_noise(accept_draw, replacement_noise)
-            verify_inputs["draws"] = (
-                pad("accept_draw", accept_draw, 1), pad("replacement_noise", replacement_noise, 1),
-            )
-        draft_greedy = (sampling_params["all_greedy"] if self.draft_temperature is None
-                        else self.fused_model.fixed_draft_greedy)
+            if not greedy:
+                verify_inputs["draws"] = (
+                    pad("accept_draw", accept_draw, 1), pad("replacement_noise", replacement_noise, 1),
+                )
         noise = self._proposal_sample_noise(batch, batch_size, vocab_size, draft_greedy)
         draft_inputs = {
             "attn_metadata": self.model.prepare_fused_dspark_metadata(model_inputs["forward_metadata"]),
             "sample_noise": None if noise is None else pad("sample_noise", noise, 1),
             "cur_topk_list": self.fused_model.decode_topk_list,
         }
-        active_requests = self.fused_model.request_rows < (0 if batch.is_dummy else batch_size)
+        active = 0 if batch.is_dummy else batch_size
+        if zos and active in (0, capacity):
+            key = "inactive_mask" if batch.is_dummy else "active_mask"
+            if key not in self._fused_buffers:
+                self._fused_buffers[key] = self.fused_model.request_rows < active
+            active_requests = self._fused_buffers[key]
+        else:
+            active_requests = self.fused_model.request_rows < active
         return model_inputs, verify_inputs, sampling_params, draft_inputs, active_requests
+
+    def _prepare_decode_call(self, batch, model_inputs, main_worker, eos_token_ids, *, previous=None):
+        prepared = main_worker.prepare_model_inputs(model_inputs, is_prefill=False)
+        # Model preprocessing consumes request-specific history outside the graph.
+        metadata = prepared["forward_metadata"]
+        zos = metadata.zos_active
+        if zos:
+            metadata.decode_history = None
+            metadata.zos_active = False
+        return self._prepare_fused_inputs(batch, prepared, eos_token_ids, zos=zos, previous=previous)
 
     def fused_decode(self, batch: Batch, model_inputs: Dict, main_worker: ModelWorker,
                      eos_token_ids, count_for_timing=False):
         """Execute the combined target/verification/proposal entry, then commit request state."""
-        model_inputs = main_worker.prepare_model_inputs(model_inputs, is_prefill=False)
-        inputs = self._prepare_fused_inputs(batch, model_inputs, eos_token_ids)
-        output, infer_time = main_worker.execute_model_call(self.fused_model.decode, *inputs)
+        inputs = self._prepare_decode_call(batch, model_inputs, main_worker, eos_token_ids)
+        # ZOS warmup must use the same output contract as subsequent replays.
+        decode = self._decode_for_feedback if inputs[2].get("zos_defer_stack") else self.fused_model.decode
+        output, infer_time = main_worker.execute_model_call(decode, *inputs)
         actual_batch = batch.draft_info.spec_tokens.shape[0]
         if actual_batch < self.fused_model.batch_size:
-            output = {name: tensor[:actual_batch] for name, tensor in output.items()}
+            output = {name: tensor[:actual_batch] if tensor is not None else None for name, tensor in output.items()}
 
         state = batch.draft_info
         state.accepted_num = output["accepted_num"]
@@ -284,6 +340,149 @@ class DSparkWorker(BaseSpeculativeWorker):
         state.proposal_lens = output["next_proposal_lens"]
         logprobs = self.sampler.gather_logprobs_for_tokens(batch, output["target_logits"], output["next_tokens"])
         return output["next_tokens"], output["target_logits"], logprobs, infer_time
+
+    def _stack_zos_proposals(self, batch, previous, row_pairs):
+        """Combine continuing and newly admitted requests without stale acceptance counts."""
+        active = dict(row_pairs)
+        states = [previous.state.select(active[i]) if i in active else req.draft_info
+                  for i, req in enumerate(batch.requests)]
+        # A previously all-greedy row can join a mixed batch after a phase change.
+        # Only then does generic rejection sampling need its dense one-hot distribution.
+        can_compact = (
+            self.fused_sampler is None and getattr(self.fused_model, "supports_zos_feedback", False)
+            and (self.draft_temperature is None or self.fused_model.fixed_draft_greedy)
+        )
+        compact_rows = [
+            can_compact and self.sampler.is_greedy_temperature(req.sampling_params.temperature)
+            for req in batch.requests
+        ]
+        greedy = all(compact_rows)
+        proposals = []
+        for compact, state in zip(compact_rows, states):
+            probs = None if greedy else state.draft_probs
+            if not greedy and probs is None:
+                if not compact:
+                    raise ValueError("Missing draft distribution for non-greedy verification.")
+                ids = state.spec_tokens
+                probs = ids.new_zeros((ids.numel(), self.model.config.vocab_size), dtype=PROB_DTYPE)
+                probs.scatter_(1, ids[:, None], 1.0)
+            proposals.append(DSparkInfo(
+                spec_tokens=state.spec_tokens, draft_probs=probs, proposal_lens=state.proposal_lens,
+            ))
+        return DSparkInfo.stack(proposals)
+
+    def prepare_zos_decode(self, batch, previous, row_pairs, to_device):
+        """Feed device acceptance directly into the next fixed-width verification."""
+        size = len(batch.requests)
+        history = DecodeHistory(row_pairs=row_pairs)
+        if batch.is_dummy:
+            if "idle" not in self._fused_buffers:
+                self._fused_buffers["idle"] = torch.zeros((1, self.next_n + 1), dtype=TOKEN_DTYPE, device=self.device)
+                self._fused_buffers["idle_kv"] = torch.ones(1, dtype=TOKEN_DTYPE, device=self.device)
+            idle = self._fused_buffers["idle"]
+            batch.draft_info = DSparkInfo(spec_tokens=idle[:, 1:])
+            batch.input_ids = idle[:, 0]
+            # The scheduler's dummy request has one computed token.
+            set_forward_metadata(kv_len=self._fused_buffers["idle_kv"])
+            return batch.input_ids, history
+
+        identity = (previous is not None and len(row_pairs) == size == previous.next_tokens.shape[0]
+                    and all(row == old for row, old in row_pairs))
+        if row_pairs:
+            if identity:
+                accepted = previous.state.accepted_num
+                next_tokens, starts = previous.next_tokens, previous.starts
+            else:
+                history.rows, history.previous_rows = to_device(
+                    torch.tensor(row_pairs, dtype=TOKEN_DTYPE).T.contiguous()
+                )
+                accepted = previous.state.accepted_num.index_select(0, history.previous_rows)
+                next_tokens = previous.next_tokens.index_select(0, history.previous_rows)
+                starts = previous.starts.index_select(0, history.previous_rows)
+            history.accepted_num = accepted
+            history.input_ids, history.prefix_ids = previous.input_ids, previous.prefix_ids
+            seeds = next_tokens.gather(1, accepted[:, None]).squeeze(1)
+            # The verification builder consumes the position before the next seed.
+            kv_len = starts + accepted
+
+        if len(row_pairs) == size:
+            batch.draft_info = previous.state if identity else previous.state.select_rows(history.previous_rows)
+        else:
+            batch.draft_info = self._stack_zos_proposals(batch, previous, row_pairs)
+            initial = [[req.computed_len for req in batch.requests],
+                       [req.get_last_token_id() for req in batch.requests]]
+            positions, tokens = to_device(torch.tensor(initial, dtype=TOKEN_DTYPE))
+            if row_pairs:
+                positions.index_copy_(0, history.rows, kv_len)
+                tokens.index_copy_(0, history.rows, seeds)
+            kv_len, seeds = positions, tokens
+        batch.input_ids = seeds
+        set_forward_metadata(kv_len=kv_len)
+        return seeds, history
+
+    def _decode_for_feedback(self, *inputs):
+        """Materialize step distributions once, outside replay-owned storage."""
+        output = self.fused_model.decode(*inputs)
+        probs = output["draft_probs"]
+        if isinstance(probs, tuple):
+            # The graph returns K columns. This replaces its original stack and
+            # gives the next verification independent storage without a clone.
+            return {**output, "draft_probs": torch.stack(probs, dim=1)}
+        if probs is not None:
+            # A backend returning a dense graph output still needs a snapshot.
+            return {**output, "draft_probs": probs.clone()}
+        return output
+
+    def fused_decode_async(
+        self, batch: Batch, model_inputs: Dict, main_worker: ModelWorker, eos_token_ids,
+        *, previous: DSparkFeedback | None = None,
+    ):
+        """Submit the same decode entry as synchronous execution, including split AutoFuse."""
+        inputs = self._prepare_decode_call(batch, model_inputs, main_worker, eos_token_ids, previous=previous)
+        model_inputs = inputs[0]
+        decode = self.fused_model.decode if batch.is_dummy else self._decode_for_feedback
+        call = main_worker.execute_model_call_async(decode, *inputs)
+        if batch.is_dummy:
+            return call, None, None
+
+        size = len(batch.requests)
+        output = call.output
+        tokens = output["next_tokens"][:size]
+        logprobs = self.sampler.gather_logprobs_for_tokens(batch, output["target_logits"][:size], tokens)
+        # Snapshot small graph outputs in one contiguous allocation. Only the
+        # first three fields need to cross to the host.
+        spec = output["spec_tokens"][:size]
+        packed = torch.cat((
+            tokens.reshape(-1), output["accepted_num"][:size], output["verified_proposal_lens"][:size],
+            spec.reshape(-1), output["next_proposal_lens"][:size],
+        ))
+        host_size = tokens.numel() + 2 * size
+        payload, spec_ids, lens = packed.split((host_size, spec.numel(), size))
+        next_tokens, accepted, _ = payload.split((tokens.numel(), size, size))
+        probs = output["draft_probs"]
+        state = DSparkInfo(
+            accepted_num=accepted, spec_tokens=spec_ids.view_as(spec), proposal_lens=lens,
+            draft_probs=probs[:size] if probs is not None else None,
+        )
+        get_prefix = getattr(main_worker.model, "decode_prefix_ids", None)
+        prefix = get_prefix(model_inputs) if get_prefix else None
+        width = self.next_n + 1
+        # These are fresh eager inputs, not captured outputs or graph staging buffers.
+        feedback = DSparkFeedback(
+            state, next_tokens.view_as(tokens), payload,
+            model_inputs["position_ids"].reshape(-1, width)[:size, 0],
+            model_inputs["input_ids"].reshape(-1, width)[:size],
+            prefix[:size] if prefix is not None else None,
+            padded_probs=probs if probs is not None and size < probs.shape[0] else None,
+        )
+        return call, feedback, logprobs
+
+    def commit_zos_decode(self, result):
+        """Count verified tokens before replacing this batch's proposal."""
+        self._update_verification_metrics(
+            result.batch, result.host_accepted_num, result.host_verified_lens, result.count_for_timing,
+        )
+        result.batch.draft_info = result.draft.state
 
     def warm_up_prefill(
         self,

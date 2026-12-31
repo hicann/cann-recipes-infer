@@ -79,7 +79,9 @@ from .modules.fused_runtime import (
 from .modules.compressor import write_compressed_kv
 from .modules.indexer import FusedIndexer
 from .modules.registry import OpKernel, auto_import_modules
-from .modules.mega_config import use_mega_mla, use_mega_mla_continuous, use_tp8_reuse
+from .modules.mega_config import (
+    oproj_group_size, use_attn_post, use_mega_mla, use_mega_mla_continuous, use_tp8_reuse,
+)
 from .modules.mega_gate import _mega_gate_gemm
 from .modeling_deepseek_vision import DeepseekV41VisionModel
 from .modules.op_impls.mhc import make_identity_pre_mix, hc_pre_mix
@@ -257,9 +259,6 @@ class Attention(nn.Module):
             self.infer_config.model_config.custom_params.get("low_latency_tp", False)
         )
         self.attn_dp_size = self.infer_config.parallel_config.attn_dp_size
-        self.oproj_tp_size = self.infer_config.parallel_config.o_proj_tp_size
-        if self.oproj_tp_size > config.o_groups:
-            raise ValueError(f"{self.oproj_tp_size=} should not be greater than {config.o_groups =}")
         self.moe_tp_size = self.infer_config.parallel_config.moe_tp_size
         self.moe_ep_size = self.infer_config.parallel_config.moe_ep_size
         self.world_size = self.infer_config.parallel_config.world_size
@@ -274,6 +273,21 @@ class Attention(nn.Module):
         self.is_kv_source = layer_idx in config.kv_source_layers
         self.is_index_source = layer_idx in config.index_source_layers
         self.is_index_source_kv_share = self.is_index_source and not self.is_kv_source
+        self.oproj_tp_size = oproj_group_size(infer_config)
+        self.use_attn_post = use_attn_post(infer_config)
+        is_mla_reuse_layer = (
+            use_mega_mla_continuous(infer_config)
+            and layer_idx < config.num_hidden_layers
+            and self.compress_ratio > 0
+            and not self.is_index_source
+        )
+        # Continuous MLA reuse and DSpark both need full WoA/WoB. Keep the
+        # target's inter-rank AttnPost workspace out of the draft execution.
+        if self.use_attn_post and (is_mla_reuse_layer or kwargs.get("is_dspark", False)):
+            self.use_attn_post = False
+            self.oproj_tp_size = 1
+        if self.oproj_tp_size > config.o_groups:
+            raise ValueError(f"{self.oproj_tp_size=} should not be greater than {config.o_groups=}")
         self.use_mega_mla = use_mega_mla(infer_config)
         self.tp8_reuse_enabled = use_tp8_reuse(infer_config)
         self.use_mega_mla_decode = (
@@ -1397,7 +1411,7 @@ class DeepseekV41Model(DeepseekV41PreTrainedModel):
         self.attn_tp_size = self.infer_config.parallel_config.attn_tp_size
         self.cp_size = self.infer_config.parallel_config.cp_size
         self.moe_ep_size = self.infer_config.parallel_config.moe_ep_size
-        self.oproj_tp_size = self.infer_config.parallel_config.o_proj_tp_size
+        self.oproj_tp_size = oproj_group_size(self.infer_config)
         self.padding_idx = config.pad_token_id
         self.vocab_size = config.vocab_size
         self.vocab_size_per_rank = self.vocab_size // self.embed_tp_size
@@ -2351,7 +2365,14 @@ class DeepseekV41Model(DeepseekV41PreTrainedModel):
 
 class DeepseekV41ForCausalLM(DeepseekV41PreTrainedModel):
     _tied_weights_keys = ["lm_head.weight"]
+    # Decode metadata depends on token shape and positions, not on input_ids values.
+    zos_can_prepare_decode_metadata_before_sample = True
     megamoe_ep_group_name = "megamoe_ep_group"
+
+    @staticmethod
+    def decode_prefix_ids(model_inputs):
+        """Return the history that precedes the current target input."""
+        return model_inputs["attn_metadata"].get("engram", {}).get("prefix_input_ids")
 
     def set_auxiliary_hidden_layers(self, layer_ids) -> None:
         """Enable generic intermediate hidden-state collection for a consumer."""
@@ -2928,6 +2949,9 @@ class DeepseekV41ForCausalLM(DeepseekV41PreTrainedModel):
         if use_mega_mla_continuous(self.infer_config) and not self.is_dspark:
             from .modules.mega_mla_continuous import initialize_mega_mla_continuous
             initialize_mega_mla_continuous(self)
+        if use_attn_post(self.infer_config):
+            namespace = getattr(self, "graph_cache_namespace", "dsv41")
+            self.graph_cache_namespace = f"{namespace}_attn_post_tp{self.oproj_tp_size}_target_only"
         if self.source_split_heads:
             namespace = getattr(self, "graph_cache_namespace", "dsv41")
             self.graph_cache_namespace = f"{namespace}_qhead_h{self.source_split_heads}"
@@ -2974,7 +2998,7 @@ class DeepseekV41ForCausalLM(DeepseekV41PreTrainedModel):
         self.embed_tp_size = self.infer_config.parallel_config.embed_tp_size
         self.attn_dp_size = self.infer_config.parallel_config.attn_dp_size
         self.attn_tp_size = self.infer_config.parallel_config.attn_tp_size
-        self.oproj_tp_size = self.infer_config.parallel_config.o_proj_tp_size
+        self.oproj_tp_size = oproj_group_size(self.infer_config)
         self.cp_size = self.infer_config.parallel_config.cp_size
         self.moe_ep_size = self.infer_config.parallel_config.moe_ep_size
         self.moe_tp_size = self.infer_config.parallel_config.moe_tp_size
@@ -3683,7 +3707,7 @@ class DeepseekV41ForCausalLM(DeepseekV41PreTrainedModel):
         self.model.use_attn_prologue = use_prologue
         self.model.projection_rope_keys = ()
         use_epilogue = epilogue == "ascendc"
-        if not use_prologue and not use_epilogue:
+        if not (use_prologue or use_epilogue or use_attn_post(self.infer_config)):
             return
         if use_prologue:
             from .modules.attn_prologue import AttnPrologueBackend
@@ -3697,8 +3721,7 @@ class DeepseekV41ForCausalLM(DeepseekV41PreTrainedModel):
             query_len = (self.config.dspark_block_size if self.is_dspark
                          else 1 + self.infer_config.speculative_config.num_speculative_tokens)
             prologue_tokens = tuple(batch * query_len for batch in sorted(prologue_batches))
-        if use_epilogue:
-            from .modules.attn_epilogue import AttnEpilogueBackend
+        from .modules.attn_epilogue import AttnEpilogueBackend, AttnPostBackend
         role = "draft" if self.is_dspark else "target"
         projection_keys = set()
 
@@ -3715,8 +3738,6 @@ class DeepseekV41ForCausalLM(DeepseekV41PreTrainedModel):
                     and (not attention.li_on_mla_card or not attention.is_mla_rank)
                 )
             )
-            # Fused epilogue requires full local o_proj (low_latency_tp or oproj_tp_size == 1).
-            supports_fused_epilogue = attention.low_latency_tp or attention.oproj_tp_size == 1
             if use_prologue and indexer_layer:
                 backend = AttnPrologueBackend(attention, role)
                 for tokens in prologue_tokens:
@@ -3725,8 +3746,13 @@ class DeepseekV41ForCausalLM(DeepseekV41PreTrainedModel):
                         backend.staging_buffers(tokens, attention.wq_a.weight.device)
                 attention.attn_prologue_backend = backend
                 projection_keys.add(attention.attn_prologue_backend.rope_key)
-            if use_epilogue and supports_fused_epilogue and attention.is_mla_rank:
+            if not attention.is_mla_rank:
+                continue
+            if attention.use_attn_post:
+                attention.attn_epilogue_backend = AttnPostBackend(attention)
+            elif use_epilogue and (attention.low_latency_tp or attention.oproj_tp_size == 1):
                 attention.attn_epilogue_backend = AttnEpilogueBackend(attention)
+            if attention.attn_epilogue_backend is not None:
                 projection_keys.add(attention.attn_epilogue_backend.rope_key)
         self.model.projection_rope_keys = tuple(sorted(projection_keys))
         register_decode_backend(self, f"prologue_{prologue}_epilogue_{epilogue}")

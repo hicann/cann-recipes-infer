@@ -17,6 +17,7 @@
 
 import logging
 import os
+from itertools import accumulate
 from typing import Any, Dict, Optional, Set
 
 import torch
@@ -24,7 +25,9 @@ import torch_npu
 
 from executor.core.config import InferenceConfig, PlatformVersion
 from executor.utils import get_default_group
-from executor.utils.forward_metadata import BatchStage, PrefillCPMetaData, set_forward_metadata, get_forward_metadata
+from executor.utils.forward_metadata import (
+    BatchStage, DecodeHistory, PrefillCPMetaData, set_forward_metadata, get_forward_metadata,
+)
 from executor.utils.profiler_context import ProfilerManager, ProfilerPhase
 from executor.core.model_worker import DSparkWorker, ModelWorker, MTPWorker
 from executor.core.mm_processor_registry import get_mm_processor
@@ -34,6 +37,7 @@ from executor.core.kv_cache.cache_utils import allocate_cache_tensors, calculate
 from ..forward_data_info import Batch, MMEncodeBatch, Request
 from .mm_embedding_store import MMEmbeddingStore
 from .sampler import Sampler
+from .zos_pipeline import ZosPipeline
 
 torch.npu.config.allow_internal_format = True
 logger = logging.getLogger(__name__)
@@ -130,6 +134,20 @@ class ExecutionEngine:
                 self.infer_config,
                 self.device,
             )
+
+        self.zos = None
+        if infer_config.scheduler_config.zos_enabled:
+            if ZosPipeline.supported(self):
+                self.zos = ZosPipeline(self)
+                sampler = self.draft_worker.sampler if self.draft_worker else self.sampler
+                sampler.cache_parameters = True
+                sampler.parameter_upload = self.zos.transfer.upload
+                logger.info("ZOS enabled for %s decode, mode=%s, AutoFuse=%s",
+                            "fused DSpark" if self.draft_worker else "ordinary", self.exe_mode,
+                            self.enable_af_step_mark)
+            else:
+                logger.warning("ZOS requires offline CP1 without AFD and either ordinary or fused DSpark decode. "
+                               "Using synchronous execution.")
 
         # Profiling configuration
         self.enable_profiler = self.infer_config.model_config.enable_profiler
@@ -369,11 +387,21 @@ class ExecutionEngine:
         seq_lens: torch.Tensor = None,
         batch: Batch = None,
         request_offset: int = 0,
+        *,
+        host_positions: Optional[list[int]] = None,
+        host_to_device=None,
+        table_cache=None,
+        decode_history: Optional[DecodeHistory] = None,
     ):
         """Build model inputs and set forward metadata."""
-        attention_mask = ~torch.tril(torch.ones((2048, 2048), dtype=torch.bool, device=self.device))
+        attention_mask = getattr(self, "_attention_mask", None) if decode_history is not None else None
+        if attention_mask is None:
+            attention_mask = ~torch.tril(torch.ones((2048, 2048), dtype=torch.bool, device=self.device))
+            if decode_history is not None:
+                self._attention_mask = attention_mask
         prompt_tokens = int(seq_lens.sum().item()) if is_prefill and seq_lens is not None else 0
         cp_metadata = None
+        layout = None
 
         if is_prefill:
             batch_stage = batch.batch_stage if batch is not None else BatchStage.PREFILL
@@ -436,12 +464,20 @@ class ExecutionEngine:
                 batch_size = kv_len.shape[0]
             else:
                 input_ids = self._pad_batch(input_ids)
-                kv_len = self._pad_batch(get_forward_metadata().kv_len.to(self.device) + 1)
+                if host_positions is None:
+                    kv_len = self._pad_batch(get_forward_metadata().kv_len.to(self.device) + 1)
+                else:
+                    kv_len = host_to_device(torch.tensor(host_positions, dtype=torch.long))
                 position_ids = kv_len.clone()
                 batch_size, seq_len = input_ids.shape[0], 1
             actual_seq_lengths_kv = kv_len + 1
-            actual_seq_lengths_q = torch.full((batch_size,), seq_len, dtype=torch.long, device=self.device)
-            actual_seq_lengths_cu_q = actual_seq_lengths_q.cumsum(0)
+            if decode_history is not None and worker is not None:
+                layout = self.zos.query_layout(batch_size, seq_len)
+                actual_seq_lengths_q = layout.lengths
+                actual_seq_lengths_cu_q = layout.cumulative
+            else:
+                actual_seq_lengths_q = torch.full((batch_size,), seq_len, dtype=torch.long, device=self.device)
+                actual_seq_lengths_cu_q = actual_seq_lengths_q.cumsum(0)
             actual_seq_lengths_cu_kv = actual_seq_lengths_kv.cumsum(0)
             actual_seq_lengths_cu_list_kv = None
             actual_seq_lengths_cu_list_q = None
@@ -449,22 +485,32 @@ class ExecutionEngine:
             actual_seq_lengths_list_q = None
             # npugraph_ex special handling
             if self.exe_mode == "npugraph_ex":
-                actual_seq_lengths_cu_list_kv = actual_seq_lengths_cu_kv.detach().cpu().numpy().tolist()
-                actual_seq_lengths_cu_list_q = actual_seq_lengths_cu_q.detach().cpu().numpy().tolist()
-                actual_seq_lengths_list_kv = actual_seq_lengths_kv.detach().cpu().numpy().tolist()
-                actual_seq_lengths_list_q = actual_seq_lengths_q.detach().cpu().numpy().tolist()
+                if decode_history is not None:
+                    # Device-dependent speculative KV lengths stay on device.
+                    actual_seq_lengths_list_q = [seq_len] * batch_size
+                    actual_seq_lengths_cu_list_q = list(accumulate(actual_seq_lengths_list_q))
+                    if host_positions is not None:
+                        actual_seq_lengths_list_kv = [pos + 1 for pos in host_positions]
+                        actual_seq_lengths_cu_list_kv = list(accumulate(actual_seq_lengths_list_kv))
+                else:
+                    actual_seq_lengths_cu_list_kv = actual_seq_lengths_cu_kv.detach().cpu().numpy().tolist()
+                    actual_seq_lengths_cu_list_q = actual_seq_lengths_cu_q.detach().cpu().numpy().tolist()
+                    actual_seq_lengths_list_kv = actual_seq_lengths_kv.detach().cpu().numpy().tolist()
+                    actual_seq_lengths_list_q = actual_seq_lengths_q.detach().cpu().numpy().tolist()
         if self.kvcache_manager:
             # Get block_table and slot_mapping
             batch_size = actual_seq_lengths_cu_q.shape[0]
             block_table_max_lens = self.kvcache_manager.get_block_table_max_lens(self.max_total_len)
             block_tables = prepare_block_tables(batch.requests if batch else None, self.kvcache_manager,
                                                 block_table_max_lens, device=self.device, batch_size=batch_size,
-                                                is_prefill=is_prefill)
+                                                is_prefill=is_prefill, host_to_device=host_to_device,
+                                                table_cache=table_cache, layout=layout)
             slot_mapping = prepare_slot_mapping(
                 position_ids,
                 actual_seq_lengths_cu_q,
                 self.kvcache_manager,
                 block_tables,
+                layout=layout,
             )
         else:
             block_tables = None
@@ -494,6 +540,8 @@ class ExecutionEngine:
             block_table=block_tables,
             slot_mapping=slot_mapping,
             cp_metadata=cp_metadata,
+            zos_active=decode_history is not None,
+            decode_history=decode_history,
             batch_stage=batch_stage if is_prefill else BatchStage.DECODE,
         )
         model_inputs = {
@@ -914,7 +962,8 @@ class ExecutionEngine:
                     if self.infer_config.model_config.enable_cache_compile
                     else None
                 )
-                self.main_worker.compile_model(decode_q_len=compile_q_len)
+                namespace = f"decode_q_len_{compile_q_len}_zos" if self.zos and compile_q_len else None
+                self.main_worker.compile_model(decode_q_len=compile_q_len, cache_namespace=namespace)
 
             warmup_batch = (
                 worker.build_main_warmup_batch(dummy_input_ids)
@@ -925,13 +974,20 @@ class ExecutionEngine:
                 dummy_input_ids,
                 is_prefill=False,
                 batch=warmup_batch,
+                decode_history=DecodeHistory([]) if self.zos is not None else None,
+                host_positions=([seq_len] * decode_batch_size if self.zos is not None and worker is None else None),
+                host_to_device=(lambda tensor: tensor.to(self.device)) if self.zos is not None else None,
             )
 
             if self.enable_fused_decode:
                 logger.info("Warm-up [%s]: executing fused decode...", worker.method)
                 worker.warm_up_fused_decode(warmup_batch, model_inputs, self.main_worker, self.eos_token_ids)
             else:
-                output, _ = self.main_worker.inference(model_inputs, is_prefill=False)
+                output, _ = self.main_worker.inference(
+                    model_inputs,
+                    is_prefill=False,
+                    zos_warmup=self.zos is not None and worker is None,
+                )
                 if worker:
                     logger.info("Warm-up [draft]: executing draft model decode step...")
                     worker.warm_up_decode(model_inputs, output)
@@ -943,6 +999,7 @@ class ExecutionEngine:
         """Encode one multimodal batch and store per-request visual embeddings."""
         if profile:
             self.profiler.set_status(ProfilerPhase.MM_ENCODE)
+        self.main_worker.device_times = []
         outputs, inference_time = self.main_worker.encode_multimodal(
             [request.mm_inputs for request in batch.requests]
         )
@@ -953,7 +1010,10 @@ class ExecutionEngine:
             )
         if profile:
             self.profiler.step()
-        return {"inference_time": inference_time}
+        # One MM batch corresponds to a single timed encoder call.
+        device_times = self.main_worker.device_times
+        device_time = device_times[0] if device_times and len(device_times) == 1 else None
+        return {"inference_time": inference_time, "device_time": device_time}
 
     def forward_batch(self, batch: Batch, prefill_rounds: int = 1) -> Dict[str, Any]:
         """Execute forward pass for a batch of requests.
@@ -976,6 +1036,11 @@ class ExecutionEngine:
                 - "inference_time_main": Per-round target times for unfused steps.
                 - "inference_time_fused": Combined target, verification and proposal time for fused decode.
         """
+        if not batch.is_prefill and self.zos is not None:
+            return self.zos.submit(batch)
+        self.main_worker.device_times = []
+        if self.draft_worker is not None:
+            self.draft_worker.model_worker.device_times = []
         batch.build_tensors_from_requests()
 
         if not batch.is_prefix_cache_build:
@@ -1065,14 +1130,8 @@ class ExecutionEngine:
         # Sampling uses rank-local RNG state even when TP logits are equal.
         # Synchronize the complete sampling result before draft inference so all
         # ranks use the same token, acceptance decision and reported logprobs.
-        if self.infer_config.parallel_config.attn_tp_size > 1 and next_tokens is not None:
-            attn_tp_group = self.comm_manager.get_group("attn_tp_group")
-            attn_tp_rank = self.comm_manager.get_rank("attn_tp_group")
-            attn_tp_src = self.global_rank - attn_tp_rank
-            torch.distributed.broadcast(next_tokens, src=attn_tp_src, group=attn_tp_group)
-            if worker:
-                torch.distributed.broadcast(accepted_num, src=attn_tp_src, group=attn_tp_group)
-            self._broadcast_logprobs(logprobs_tensors, attn_tp_src, attn_tp_group)
+        if next_tokens is not None:
+            self._broadcast_sampling_result(next_tokens, logprobs_tensors, accepted_num if worker else None)
 
         if worker and not batch.is_prefix_cache_build:
             draft_next_tokens = self._prepare_draft_next_tokens(
@@ -1103,11 +1162,29 @@ class ExecutionEngine:
                                   round_infer_times, infer_times_draft, count_for_timing,
                                   inference_time_main=main_infer_times)
 
+    def _broadcast_sampling_result(self, next_tokens, logprobs, accepted_num=None):
+        if self.infer_config.parallel_config.attn_tp_size > 1:
+            group = self.comm_manager.get_group("attn_tp_group")
+            src = self.global_rank - self.comm_manager.get_rank("attn_tp_group")
+            torch.distributed.broadcast(next_tokens, src=src, group=group)
+            if accepted_num is not None:
+                torch.distributed.broadcast(accepted_num, src=src, group=group)
+            self._broadcast_logprobs(logprobs, src, group)
+
     @staticmethod
     def _broadcast_logprobs(logprobs, src, group):
         if logprobs is not None:
             for tensor in (logprobs.logprob_token_ids, logprobs.logprobs_tensors, logprobs.selected_token_ranks):
                 torch.distributed.broadcast(tensor, src=src, group=group)
+
+    @staticmethod
+    def _device_round_times(main, draft, is_prefill):
+        """Use the same repeat and draft-step grouping as the host wall measurements."""
+        if not main or None in main or None in draft:
+            return []
+        if is_prefill and draft:
+            return [m + d for m, d in zip(main, draft)] if len(main) == len(draft) else []
+        return [m + sum(draft) for m in main]
 
     def _finish_batch(self, batch, next_tokens, selected_logits, logprobs_tensors,
                       round_infer_times, infer_times_draft, count_for_timing, *,
@@ -1128,6 +1205,10 @@ class ExecutionEngine:
         infer_time_per_forward = (
             sum(round_infer_times) / len(round_infer_times) if round_infer_times else 0.0
         )
+        main_device = self.main_worker.device_times
+        draft_device = self.draft_worker.model_worker.device_times if self.draft_worker else []
+        device_rounds = self._device_round_times(main_device, draft_device, batch.is_prefill)
+        device_time = sum(device_rounds) / len(device_rounds) if device_rounds else None
         next_tokens_by_request = {}
         if not batch.is_prefix_cache_build:
             next_tokens_by_request = batch.update_requests_from_batch(
@@ -1137,8 +1218,12 @@ class ExecutionEngine:
                 logprobs_tensors,
                 eos_token_ids=self.eos_token_ids,
                 count_for_timing=count_for_timing,
+                device_time=device_time,
             )
         result = {
+            "device_time": device_time,
+            "device_times_main": main_device,
+            "device_times_draft": draft_device,
             "next_tokens": next_tokens_by_request,
             "logits": selected_logits,
             "inference_time": infer_time_per_forward,
@@ -1151,8 +1236,28 @@ class ExecutionEngine:
             result["inference_time_fused"] = inference_time_fused
         if batch.is_prefill and not batch.is_dummy:
             result["prefill_infer_times"] = round_infer_times
+            result["prefill_device_times"] = device_rounds or [None] * len(round_infer_times)
         return result
 
     def on_prefill_cache_allocation_failure(self, request, scheduled_tokens):
         """Standard offline batches may stop admission when the cache is full."""
         return None
+
+    @property
+    def zos_enabled(self):
+        return self.zos is not None
+
+    def has_zos_pending(self):
+        return self.zos is not None and self.zos.state.pending is not None
+
+    def zos_inflight_tokens(self, request_id):
+        return self.zos.inflight_tokens(request_id) if self.zos is not None else 0
+
+    def flush_zos(self):
+        return self.zos.state.flush()
+
+    def commit_zos_result(self, result):
+        self.zos.commit(result)
+
+    def complete_zos(self, staged_output):
+        return self.zos.complete(staged_output)

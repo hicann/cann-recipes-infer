@@ -45,6 +45,22 @@ class Sampler:
             device: The device to use for tensor operations.
         """
         self.device = device
+        self.cache_parameters = False
+        self.parameter_upload = None
+        self._parameters = {}
+
+    def _parameter(self, name, values, dtype):
+        """Reuse only immutable sampling controls. Random draws remain per request."""
+        if not self.cache_parameters:
+            return torch.tensor(values, dtype=dtype, device=self.device)
+        key = (name, dtype, tuple(values))
+        if key not in self._parameters:
+            if len(self._parameters) >= 32:
+                self._parameters.pop(next(iter(self._parameters)))
+            host = torch.tensor(values, dtype=dtype, device="cpu")
+            self._parameters[key] = (self.parameter_upload(host, self.device) if self.parameter_upload
+                                     else host.to(self.device))
+        return self._parameters[key]
 
     @staticmethod
     def gather_logprobs(
@@ -130,21 +146,16 @@ class Sampler:
             top_logprobs.extend([0] * pad_count)
             logprobs.extend([False] * pad_count)
 
-        temperature = torch.tensor(temperatures, dtype=torch.float32, device=self.device)
-        if len(valid_top_p_ids) == 0:
-            top_p = None
-        else:
-            top_p = torch.tensor(top_ps, dtype=torch.float32, device=self.device)
-        if len(valid_top_k_ids) == 0:
-            top_k = None
-        else:
-            top_k = torch.tensor(top_ks, dtype=torch.int64, device=self.device)
-        top_logprobs_tensor = torch.tensor(top_logprobs, dtype=torch.int64, device=self.device)
-        max_num_logprobs = top_logprobs_tensor.max().item()
-        logprobs_tensor = torch.tensor(logprobs, dtype=torch.bool, device=self.device)
-        logprobs_flag = torch.any(logprobs_tensor).item()
-        all_greedy = torch.all(temperature < _GREEDY_TEMPERATURE_THRESHOLD).item()
-        all_random = torch.all(temperature >= _GREEDY_TEMPERATURE_THRESHOLD).item()
+        temperature = self._parameter("temperature", temperatures, torch.float32)
+        top_p = self._parameter("top_p", top_ps, torch.float32) if valid_top_p_ids else None
+        top_k = self._parameter("top_k", top_ks, torch.int64) if valid_top_k_ids else None
+        # Request fields are already on the host. Do not synchronize queued
+        # decode work to reduce the same metadata on device.
+        greedy = [self.is_greedy_temperature(t) for t in temperatures]
+        max_num_logprobs = max(top_logprobs, default=0)
+        logprobs_flag = any(logprobs)
+        all_greedy = all(greedy)
+        all_random = not any(greedy)
 
         return SamplingMetadata(
             temperature=temperature,
@@ -201,15 +212,15 @@ class Sampler:
         all_greedy = all(greedy)
         all_random = not all_greedy and not any(greedy)
         params = {
-            "temperature": torch.tensor(temperatures, dtype=torch.float32, device=self.device),
-            "top_p": torch.tensor(top_ps, dtype=torch.float32, device=self.device),
-            "top_k": torch.tensor(top_ks, dtype=torch.int64, device=self.device),
+            "temperature": self._parameter("temperature", temperatures, torch.float32),
+            "top_p": self._parameter("top_p", top_ps, torch.float32),
+            "top_k": self._parameter("top_k", top_ks, torch.int64),
             "filter_enabled": filter_enabled,
             "all_greedy": all_greedy,
             "all_random": all_random,
         }
         if not (all_greedy or all_random):
-            params["greedy_mask"] = torch.tensor(greedy, dtype=torch.bool, device=self.device)
+            params["greedy_mask"] = self._parameter("greedy_mask", greedy, torch.bool)
         return params
 
     @staticmethod
@@ -483,11 +494,11 @@ class SpeculativeRejectionSampler:
         return weights / torch.where(use_residual, mass, 1.0)
 
     @staticmethod
-    def observes_eos_mask(batch, batch_size, device):
-        if not batch.requests:
-            return torch.ones((batch_size, 1), dtype=torch.bool, device=device)
+    def observes_eos_mask(batch, batch_size, device, *, sampler=None):
         flags = [not req.sampling_params.ignore_eos for req in batch.requests[:batch_size]]
-        flags.extend([False] * (batch_size - len(flags)))
+        flags.extend([not batch.requests] * (batch_size - len(flags)))
+        if sampler is not None:
+            return sampler._parameter("observes_eos", flags, torch.bool).unsqueeze(1)
         return torch.tensor(flags, dtype=torch.bool, device=device).unsqueeze(1)
 
     @staticmethod
@@ -528,6 +539,22 @@ class SpeculativeRejectionSampler:
             proposal_lens,
         )
         return accepted_num, proposal_lens
+
+    def verify_greedy(
+        self, *, target_logits, draft_tokens, proposal_lens, fallback_tokens, eos_token_ids, observes_eos,
+    ):
+        """Verify point-mass distributions without constructing [B, K, V] one-hot tensors."""
+        target_ids = target_logits.argmax(dim=-1)
+        columns = torch.arange(target_ids.shape[1], device=target_ids.device)
+        matches = target_ids[:, :-1] == draft_tokens
+        accepted = torch.where(matches, proposal_lens[:, None], columns[:-1]).amin(dim=1)
+        accepted, lengths = self._truncate_accepted_at_eos(
+            None, draft_tokens, accepted, proposal_lens, eos_token_ids, observes_eos,
+        )
+        # Accepted draft tokens are identical to the corresponding target IDs.
+        # The boundary is either the first mismatch or the bonus position.
+        tokens = torch.where(columns <= accepted[:, None], target_ids, fallback_tokens)
+        return RejectionSamplingResult(accepted, tokens, lengths)
 
     @staticmethod
     def _validate_inputs(

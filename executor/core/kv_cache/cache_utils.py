@@ -16,7 +16,7 @@
 """Utilities for paged-attention cache sizing."""
 
 import logging
-from typing import Callable, Dict, List, Sequence, Tuple, Union
+from typing import Callable, Dict, List, Optional, Sequence, Tuple
 
 import torch
 import torch.distributed as dist
@@ -474,6 +474,84 @@ def _prepare_mamba_block_tables(
     return block_table_tensor
 
 
+class DecodeQueryLayout:
+    """Read-only query metadata for a fixed-width, padded decode graph."""
+
+    def __init__(self, batch_size, width, device, excluded_keys=()):
+        self.shape = (batch_size, width)
+        self.excluded_keys = excluded_keys
+        self.lengths = torch.full((batch_size,), width, dtype=torch.long, device=device)
+        self.cumulative = self.lengths.cumsum(0)
+        self.rows = torch.arange(batch_size, device=device).repeat_interleave(width)
+        self.offsets = torch.arange(width, device=device).repeat(batch_size)
+
+
+def _append_decode_column(rows, previous_rows, table, null_id, upload):
+    """Handle one new page per growing row when they share a column."""
+    if len(rows) != len(previous_rows):
+        return None
+
+    column = None
+    snapshot = previous_rows.copy()
+    for i, (row, old) in enumerate(zip(rows, previous_rows)):
+        if row == old:
+            continue
+        if len(row) != len(old) + 1 or (column is not None and column != len(old)):
+            return None
+        column = len(old)
+        # Validate the entire prefix: SWA can also retire a page on append.
+        snapshot[i] = old + [row[-1]]
+        if snapshot[i] != row:
+            return None
+
+    if column is None:
+        return previous_rows, table
+
+    # Keep the upload shape fixed even for partially populated batches.
+    values = [row[column] if len(row) > column else null_id for row in rows]
+    values.extend([0] * (table.size(0) - len(rows)))
+    patch = upload(torch.tensor(values, dtype=torch.int32, device="cpu").view(-1, 1))
+    # The previous decode may still be reading table on another stream.
+    updated = table.clone()
+    updated[:, column:column + 1].copy_(patch)
+    return snapshot, updated
+
+
+def _stage_decode_table(manager, requests, batch_size, width, upload, cache):
+    """Keep the graph shape fixed without converting unused columns from Python."""
+    key = manager.manager_key
+    null_id = manager.block_pool.get_null_block()
+    rows = [manager.req_to_blocks.get(req.request_id, []) for req in requests or ()]
+    signature = (batch_size, width, null_id)
+    used = max(map(len, rows), default=0)
+    if used > width:
+        index = next(i for i, row in enumerate(rows) if len(row) > width)
+        raise ValueError(
+            f"block table for manager_key={key}, request_id={requests[index].request_id} exceeds max_block_num: "
+            f"blocks={len(rows[index])}, max_block_num={width}"
+        )
+    if cache is not None and key in cache:
+        previous_shape, previous_rows, table = cache[key]
+        if signature == previous_shape:
+            result = _append_decode_column(rows, previous_rows, table, null_id, upload)
+            if result is not None:
+                snapshot, updated = result
+                cache[key] = (signature, snapshot, updated)
+                return updated
+
+    host = torch.zeros((batch_size, width), dtype=torch.int32, device="cpu")
+    if null_id and used < width:
+        host[:len(rows), used:].fill_(null_id)
+    if used:
+        values = [list(row) + [null_id] * (used - len(row)) for row in rows]
+        host[:len(rows), :used] = torch.tensor(values, dtype=torch.int32, device="cpu")
+    table = upload(host)
+    if cache is not None:
+        # These inputs are read-only. Never patch a device table still in flight.
+        cache[key] = (signature, [list(row) for row in rows], table)
+    return table
+
+
 def prepare_block_tables(
     requests: Sequence,
     kv_cache_manager: KVCacheManager,
@@ -481,26 +559,39 @@ def prepare_block_tables(
     device: torch.device,
     batch_size: int = 0,
     is_prefill: bool = False,
+    *,
+    host_to_device: Optional[Callable[[torch.Tensor], torch.Tensor]] = None,
+    table_cache: dict | None = None,
+    layout: DecodeQueryLayout | None = None,
 ) -> Dict[str, torch.Tensor]:
-    """Prepare block tables for all requests across all KV cache types."""
+    """Build padded tables locally before an optional asynchronous H2D transfer."""
     block_tables_by_key: Dict[str, torch.Tensor] = {}
 
     for manager in kv_cache_manager.single_type_managers:
         manager_key = manager.manager_key
+        if layout is not None and manager_key in layout.excluded_keys:
+            continue
         if manager.attn_type == "Mamba":
             block_tables_by_key[manager_key] = _prepare_mamba_block_tables(
                 requests=requests,
                 mamba_manager=manager,
-                device=device,
+                device=torch.device("cpu") if host_to_device else device,
                 batch_size=batch_size,
                 is_prefill=is_prefill,
             )
+            if host_to_device is not None:
+                block_tables_by_key[manager_key] = host_to_device(block_tables_by_key[manager_key])
             continue
-        null_block_id = manager.block_pool.get_null_block()
         cur_max_block_num = max_block_num.get(manager_key) if isinstance(max_block_num, dict) else max_block_num
         if cur_max_block_num is None:
             raise ValueError(f"max_block_num is required for manager_key={manager_key}")
 
+        if host_to_device is not None:
+            block_tables_by_key[manager_key] = _stage_decode_table(
+                manager, requests, batch_size, cur_max_block_num, host_to_device, table_cache,
+            )
+            continue
+        null_block_id = manager.block_pool.get_null_block()
         block_table_tensor = torch.zeros([batch_size, cur_max_block_num], dtype=torch.int32, device=device)
         if requests is not None:
             block_table_list: List[List[int]] = []
@@ -534,27 +625,32 @@ def prepare_slot_mapping(
     actual_seq_lengths_cu_q: torch.Tensor,
     kv_cache_manager: KVCacheManager,
     block_tables: Dict[str, torch.Tensor],
+    *,
+    layout: DecodeQueryLayout | None = None,
 ) -> Dict[str, torch.Tensor]:
     """Compute slot mapping for each cache type from position_ids and block_tables."""
     slot_mapping_by_key: Dict[str, torch.Tensor] = {}
 
-    # Everything stays on device: no host sync per step. `output_size` is passed
-    # so repeat_interleave does not reduce the repeat counts to infer the length.
-    cu_q = actual_seq_lengths_cu_q
-    row_starts = torch.cat([cu_q.new_zeros(1), cu_q[:-1]])
-    q_lens = cu_q - row_starts
-    num_tokens = position_ids.numel()
-    rows = torch.repeat_interleave(
-        torch.arange(q_lens.shape[0], device=position_ids.device),
-        q_lens,
-        output_size=num_tokens,
-    )
+    if layout is not None:
+        rows = layout.rows
+    else:
+        # Everything stays on device: no host sync per step. `output_size` is passed
+        # so repeat_interleave does not reduce the repeat counts to infer the length.
+        cu_q = actual_seq_lengths_cu_q
+        row_starts = torch.cat([cu_q.new_zeros(1), cu_q[:-1]])
+        q_lens = cu_q - row_starts
+        num_tokens = position_ids.numel()
+        rows = torch.repeat_interleave(
+            torch.arange(q_lens.shape[0], device=position_ids.device),
+            q_lens,
+            output_size=num_tokens,
+        )
 
     for manager in kv_cache_manager.single_type_managers:
         manager_key = manager.manager_key
         # Mamba state is addressed by block_table directly (one state block per
         # request), so it has no per-token slot mapping and emits no entry here.
-        if manager.attn_type == "Mamba":
+        if manager.attn_type == "Mamba" or (layout is not None and manager_key in layout.excluded_keys):
             continue
         block_table = block_tables.get(manager_key)
         if block_table is None:
@@ -572,11 +668,13 @@ def prepare_slot_mapping(
             slot_mapping = block_ids * cur_block_size + position_ids % cur_block_size
             # Only the current tail of each request survives; older writes would
             # collide after wrapping.
-            within_request = torch.arange(num_tokens, device=position_ids.device) - row_starts[rows]
-            slot_mapping = slot_mapping.masked_fill(
-                (within_request < q_lens[rows] - cur_block_size) | (block_ids == null_block), -1
-            )
-            slot_mapping_by_key[manager_key] = slot_mapping
+            invalid = block_ids == null_block
+            if layout is None:
+                within_request = torch.arange(num_tokens, device=position_ids.device) - row_starts[rows]
+                invalid = invalid | (within_request < q_lens[rows] - cur_block_size)
+            elif layout.shape[1] > cur_block_size:
+                invalid = invalid | (layout.offsets < layout.shape[1] - cur_block_size)
+            slot_mapping_by_key[manager_key] = slot_mapping.masked_fill(invalid, -1)
             continue
 
         block_indices = position_ids // cur_block_size
