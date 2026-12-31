@@ -32,9 +32,9 @@ DeepSeek-V4.1的Attention路径由压缩、索引、稀疏注意力和输出投�
 
 1. **Compressor** 将历史 KV 压缩到低维表示，并按压缩比写入压缩Cache；
 2. **Indexer/LI** 根据压缩表示计算索引权重，选择Sparse Attention所需的Top-K位置；
-3. **MLA Prolog** 计算当前 Token 的 Q、QR和压缩KV，同时完成归一化、RoPE及量化相关后处理；
+3. **MLA Prolog** 计算当前 Token 的 Query 与滑窗 KV，完成归一化、RoPE及量化相关后处理；压缩 KV 由 Compressor 路径生成；
 4. **SFA（Sparse Flash Attention）** 使用 Q、压缩KV和Top-K索引完成稀疏注意力；
-5. **O Projection** 将注意力结果投影回隐藏维度，并把结果交给后续MoE。
+5. **O Projection** 将本地注意力结果投影回隐藏维度，再经 TP 规约及 mHC/Norm 进入后续 MoE；规约可独立执行，也可与 mHC/Norm 融合。
 
 Indexer的输出决定SFA的访存范围，Compressor的输出KV则作为后续Attention阶段的输入。部署设计需要基于数据依赖识别 Compressor、Indexer和MLA Prolog之间的并行窗口；同时在多`stream`并发的片段要注意错开不同流上算子消耗的资源，减少并行争抢带来的劣化。
 
@@ -70,17 +70,22 @@ DeepSeek-V4.1 Flash的[DSpark方案](./deepseek_v4.1_flash_cann_tech_report.md#d
 
 在支持本地`head`输入的 Mega-MLA 路径上，Q-A投影生成各`head`共用的低秩表示。从Q-B开始，对Query Head做Tp并行切分，各`rank`只计算本地`head`的投影和注意力，避免重复计算完整Query。Indexer与压缩KV不参与Tp切分，依然进行全量计算。
 
-Tp切分的范围覆盖Q-B, SFA, O-projection。其中O-A切分在Batch轴，O-B切分在累加轴。在O-proj计算结束后，各`rank`通过一次`all_reduce`汇合局部结果。
+TP切分的范围覆盖Q-B、SFA和O-projection。O-A按注意力头对应的分组维度切分，该维度是分组矩阵乘的 batch 维，不是请求 Batch；O-B沿累加维切分。局部输出通过独立 AllReduce，或由 AllReduceMhcNorm 融合规约后进入下一子层。
 
 **Prolog异构分卡部署**
 
-在全局TP的基础上，`mega_mla_continuous` 路径在Decode阶段将8张卡两两配对。Full Index和ReIndex层中，奇数卡执行MLA Prolog，将Q和窗口KV发送给配对的偶数卡。偶数卡并行执行Indexer，得到Top-K索引后在本卡完成Gather FA和输出投影。
+在全局 TP8 的基础上，`mega_mla_continuous` 路径在 Decode 阶段将8张卡按 `(0,1)`、`(2,3)`、`(4,5)`、`(6,7)` 配对。Full/ReIndex 源层内部按4个 MLA rank 切分 Q-B、Gather FA 和输出投影，每个卡对处理16个 Query Heads。奇数卡执行 MLA Prolog，将本卡对的 Q 和 packed window KV rows 发送给偶数卡；偶数卡执行 Compressor/Indexer、Gather FA 和输出投影。Indexer 与压缩 KV 不做该 TP4 切分。
 
 <p align="center">
-  <img src="./figures/attention_deployment_strategy.png" width="100%" alt="源层异构分卡与Reuse层Q Head TP切分">
+  <img src="./figures/attention_deployment_current.png" width="100%" alt="源层 TP4、Reuse TP8 与两种规约配置下的连续 KV 传输时序">
 </p>
 
-如上图所示，源层完成Attention AllReduce后，偶数卡通过独立通信流将连续KV和有效长度发送给配对的奇数卡，通信可与mHC和MoE计算重叠。后续Reuse层按Q Head做TP8切分，每卡计算8个头，同组内仅首个Reuse层等待通信完成。
+连续 KV 和有效长度由偶数卡通过独立卡对通信流发给奇数卡，时序取决于 `kernel_config.fused_ar_mhc`：
+
+- `native`：源层执行独立 Attention AllReduce，再发起连续 KV 传输；传输可与后续 mHC/MoE 重叠。
+- `ascendc`：先发起连续 KV 传输，再由 AllReduceMhcNorm 融合 Attention 规约及 mHC/Norm，无前置独立 Attention AllReduce。末层及相邻 Engram 等边界保留对应的常规处理。
+
+后续 Reuse 层在全部8卡上按 Query Head 做 TP8 切分，每卡计算8个头。同一 `(KV source, Top-K source)` 组在当前 Decode step 内只传输一次，首个 Reuse 消费前等待通信完成；KV 源或 Top-K 源改变后重新导出和同步，不跨 step 复用旧导出。通信可重叠的程度以实际 Profiling 为准。
 
 Prefill及回退到普通Attention时，Reuse层仍使用分页KV，各卡计算完整的64个头，再取本卡的8个头做输出投影。
 
@@ -109,30 +114,31 @@ GBS=1 场景下，每个专家接收的Token数较少，本实践使能了稀疏
 | 模块名称 | Tp Size | 作用 |
 | --- | ---: | --- |
 | `world_size` | `8` | 全局参与计算的Rank数 |
-| `attn_tp_size` | `8`或者`4` | 共享层按全TP域并行，异构源层在4个`mla_rank`间并行 |
-| `o_proj_tp_size` | `8`或者`4` | 共享层按全TP域并行，异构源层在4个`mla_rank`间并行 |
+| `attn_tp_size` | `8` | YAML 全局 TP；源层内部使用4个 MLA rank，Reuse 使用全部8卡 |
+| `o_proj_tp_size` | `8` | YAML 全局 TP；源层输出投影内部按4份切分 |
 | `moe_tp_size` | `8` | MOE模块的Tp并行度 |
 
 
 仓库中的统一配置入口为 [`low_latency_tp 8 卡 YAML 配置`](../../../models/deepseek_v4_1/config/deepseek_v4_1_flash_rank_8_1bs_tp.yaml)。
+
+源层内部 TP4 无需修改 YAML 的全局 TP8 配置。连续 KV 路径要求 `cp_size=1`、`block_size=128` 和受支持的量化、归一化及 Query 行数。示例启用 `fused_ar_mhc: ascendc`，仅支持主模型 Decode 的 T=6/8（T 为输入 Token 行数，单请求 DSpark7 对应 T=8）；其他 T 报错，需设为 `native`。Prefill 和 Draft 不走该融合。
 
 ## 算子优化
 
 
 ### Attention 融合算子
 
-Attention的融合边界由层类型和跨卡依赖决定。如下图所示，Full Index层更新压缩KV和Top-K索引，ReIndex层复用压缩KV并更新索引。Gather FA按索引收集连续KV，供后续Reuse层直接复用。
-
-![源层Gather FA与Reuse层Mega MLA Continuous的融合边界](./figures/megakernel_deployment.png)
+Full 层更新压缩 KV 和 Top-K，ReIndex 层复用压缩 KV 并刷新 Top-K；两者均由 Gather FA 导出连续 KV，供后续 Reuse 使用。三类流水图见[技术报告的融合范围](deepseek_v4.1_flash_cann_tech_report.md#融合范围)。
 
 | 算子 | 融合范围与输出 |
 | --- | --- |
 | MegaMLA | 包括MLA Prolog与SFA计算；适用在共享层，压缩KV和索引由对应源层提供，直接做为Mega算子的输入。 |
 | Mega MLA Continuous | 在Reuse层复用Gather FA输出的连续KV和有效长度，融合MLA Prolog、稀疏注意力和输出投影。 |
-| MegaCompress | 融合KV、Gate投影、压缩组Pooling和RMSNorm，更新历史状态，并将压缩表示经 RoPE、量化后写入压缩 KV Cache。 |
-| MegaFullIndex | L20层融合Indexer的Q、逐头权重和K投影、向量后处理及索引打分。更新Index K Cache，输出当前层的 Top-512 和后续层复用的候选块。 |
+| MegaCompress | 2倍压缩源层融合 KV/Gate 投影、Pooling 和 RMSNorm，并更新压缩状态；1倍压缩仅做 KV 投影和 Norm。RoPE、量化和 Cache 写回在调用层执行，Indexer K 使用 Norm 后、RoPE 前的 latent。 |
+| MegaFullIndex | L20层融合低秩 Query 后续投影、逐头权重、K 投影及索引打分；Q-A、Norm 和 MXFP8 输入准备在算子外。更新 Index K Cache，输出 Top-512、候选块与候选长度。 |
 | MegaReIndex | L24、L28、L32、L36复用L20的Index K和候选掩码，融合本层Query与权重的计算、候选打分、逐头归约和Top-K选择，刷新本层的注意力索引。 |
 | Attention Epilog | 接收SFA输出的本地`head`分片，融合逆RoPE与WoA、WoB计算。 |
+| AllReduceMhcNorm | 主模型 Decode 在受支持边界上融合 TP 输出规约及 mHC/Norm，接收尚未规约的局部输出。 |
 
 ### MoE 融合算子
 
@@ -189,17 +195,16 @@ CCU展开AllReduce将重复的通信任务描述下沉到设备侧，由一次�
 
 同时开启合图解码（`speculative_config.enable_drafter_fused_decode`）时，AutoFuse 还会优化拒绝采样和下一轮草稿输入准备。
 
-### 多流与控核
+### 多流与资源调度
 
 多流通过事件依赖将无直接数据依赖的MLA、Indexer、Compressor和共享专家阶段调度到独立Stream，并在SFA、O-Projection或MoE汇合前建立同步关系。多流收益取决于计算和核资源是否形成有效重叠；如果并发分支同时占满 Cube/Vector 核，执行时间线仍可能串行或产生拖尾。
 
 配置关系如下：
 
 - `model_config.custom_params.enable_multi_streams: True` 启用多流编排；
-- `model_config.custom_params.enable_limit_core: True` 限制并发区域的核预算；
-- `model_config.custom_params.cmpr_aic_num` 按压缩比指定 Compressor 的 AIC 预算。
+- 连续 KV 同步使用独立卡对通信流，在首个 Reuse 消费前通过事件同步。
 
-当前实现要求 `cmpr_aic_num` 的预算为正数、小于设备总AIC数，并满足规定的配置粒度。示例值 `{4: 16, 128: 16}` 表示压缩比到 AIC 预算的映射；硬件、压缩路径或核资源配置变化后，需要重新执行 Profiling 并调整预算。
+当前 V4.1 未接入 `enable_limit_core` 和 `cmpr_aic_num`；多流收益应以实际 Profiling 为准。
 
 
 ## Benchmark
@@ -210,6 +215,8 @@ CCU展开AllReduce将重复的通信任务描述下沉到设备侧，由一次�
 | Ascend 950 | 8 | 4 | 8192 | W4A4 | DSpark7 | 5.7 | **2.06** |
 
 >注：性能数据基于DSpark7采集，平均步长5.7，用户可按照数据集实际接受率自行折算benchmark性能。
+
+以上为原有测试数据，本次未重新实测。GBS=4 配合 DSpark7 时 T=32，应设置 `fused_ar_mhc: native`，并在相同环境下重新验证。
 
 ## Future Plan
 

@@ -147,31 +147,33 @@ KV Cache 按三种精度持久化存储：压缩 KV（FP4，4 源层）、index 
 
 - **MLAProlog**：融合 Query、KV 投影与滑窗 KV Cache 写入；
 - **IndexerProlog + LightningIndexer**：融合 indexer 的 Q/K 投影、量化与候选检索；
-- **Compressor 与 KV Cache 写回**：融合压缩计算与量化写回；
+- **MegaCompressor 与压缩 KV 写回**：2 倍压缩源层融合 KV/Gate 投影、Pooling 与 RMSNorm，并更新压缩状态；随后在调用层执行 RoPE、量化与 Cache 写回。1 倍压缩源层仅做 KV 投影与 Norm，不执行 Gate/Pooling；
 - **Mixed Quant Sparse Flash MLA**（`mixed_quant_sparse_flash_mla`）：融合 SWA 与压缩稀疏两路 KV 的混合注意力；
+- **Gather FA**（`mixed_quant_sparse_flash_mla_v2`）：在连续 KV 路径的 Full/Reindex 源层计算 Attention，同时输出按当前 Top-K 收集的连续压缩 KV 与有效长度，供后续 Reuse 层使用；
 - **Mega MLA Continuous**（`mega_mla_continuous`）：复用 `mixed_quant_sparse_flash_mla_v2` 输出的连续压缩 KV，融合 Decode Reuse 层的 MLA 前处理、Attention 与输出投影；
 - **Mega-mHC**：融合相邻子层之间的 mHC Post、Pre 与 RMSNorm；
 
-根据 CSA2 的三种层（Full / Reindex / Reuse），Attention 的计算流程分为三种，融合算子的组合也相应不同。三种层均保留各自的 SWA 计算（MLAProlog + 滑窗 Cache），计算流程图如下：
+以下展示 8 卡低时延连续 Decode 路径（`low_latency_tp=True`、`attn_mode=mega_mla_continuous`、CP=1）。各层独立计算 Query 并更新本层滑窗 KV；Full/Reindex 导出连续压缩 KV，供后续 Reuse 使用。Prefill 和普通 Attention 路径仍使用分页 KV。
 
-- **Full 层**：走完整链路——MLAProlog（Q/KV 投影 + 滑窗 Cache 写入）→ Compressor（压缩 KV）+ IndexerProlog/LightningIndexer（indexer K 与候选检索）→ `mixed_quant_sparse_flash_mla`；
-
-<p align="center">
-  <img src="figures/fusion_kernel_full.jpg" width="60%" alt="fusion_kernel_full">
-</p>
-
-- **Reindex 层**：复用前层的压缩 KV 与 indexer K，只重跑 IndexerProlog/LightningIndexer（用自己的 Q 重打分）+ `mixed_quant_sparse_flash_mla`；
+- **Full 层**：L2/L8/L14 使用 2 倍压缩，L20 使用 1 倍压缩及 MegaFullIndex，更新压缩 KV、Indexer K 和 Top-K。奇数卡执行 MLAProlog，向配对偶数卡发送16个头的 Query 和滑窗 KV；偶数卡完成压缩、索引、Gather FA 和输出投影，并导出连续压缩 KV 与有效长度。
 
 <p align="center">
-  <img src="figures/fusion_kernel_reindex.jpg" width="60%" alt="fusion_kernel_reindex">
+  <img src="figures/attention_full_continuous.png" width="100%" alt="Full 源层的压缩、索引、Gather FA 与连续 KV 导出">
 </p>
 
-- **Reuse 层**：复用前层的压缩 KV 与最近的 Top-K 索引，保留本层的 Query 投影、滑窗 KV Cache 更新、`mixed_quant_sparse_flash_mla` 与输出投影。
+- **Reindex 层**：L24/L28/L32/L36 复用 L20 的压缩 KV、Indexer K 和候选块，由 MegaReIndex 更新 Top-K，再执行 Gather FA 并导出新的连续 KV。不执行新的 Compressor 或 K 投影，也不能沿用旧 Top-K 对应的导出。
 
 <p align="center">
-  <img src="figures/fusion_kernel_reuse.jpg" width="60%" alt="fusion_kernel_reuse">
+  <img src="figures/attention_reindex_continuous.png" width="100%" alt="Reindex 复用 Indexer K 和候选块、刷新 Top-K 并重新 Gather">
 </p>
 
+- **Reuse 层**：30 个 Reuse 层在全部8卡上执行 Mega MLA Continuous，每卡计算8个头，融合本层 MLAProlog、滑窗 KV 更新、Attention、逆 RoPE 和输出投影。同源组在当前 Decode step 内只同步一次连续 KV；首个 Reuse 消费前等待完成，其余层本地复用。
+
+<p align="center">
+  <img src="figures/attention_reuse_continuous.png" width="100%" alt="Reuse 层在全部 8 卡融合执行 Prolog、Attention 和输出投影">
+</p>
+
+输出投影后的 TP 规约可独立执行或与 mHC/Norm 融合；分卡布局、连续 KV 传输时序和配置约束见[低时延部署策略](deepseek_v4.1_low_latency_tp_guide.md#attention-部署策略)。
 
 ### MegaMoE 融合算子
 

@@ -667,13 +667,8 @@ class Attention(nn.Module):
     def select_local_attn_heads(self, output):
         if not self.low_latency_tp:
             return output
-        if output.shape[1] == self.num_heads_per_rank:
+        if self.split_q_heads:
             return output.contiguous()
-        if output.shape[1] != self.n_heads:
-            raise ValueError(
-                f"Expected {self.num_heads_per_rank} or {self.n_heads} attention heads, "
-                f"got {output.shape[1]} at layer {self.layer_idx}"
-            )
         start = self.attn_tp_rank * self.num_heads_per_rank
         return output[:, start:start + self.num_heads_per_rank].contiguous()
 
@@ -2900,9 +2895,7 @@ class DeepseekV41ForCausalLM(DeepseekV41PreTrainedModel):
         self._initialize_attention_projections()
 
         # Fixed inference weights: gather once, before warm-up and graph capture.
-        split_any = False
         for module in self.modules():
-            split_any = split_any or getattr(module, "split_q_heads", False)
             needs_full_attn_sink = (
                 isinstance(module, Attention)
                 and module.use_separate_mla
@@ -2935,7 +2928,7 @@ class DeepseekV41ForCausalLM(DeepseekV41PreTrainedModel):
         if use_mega_mla_continuous(self.infer_config) and not self.is_dspark:
             from .modules.mega_mla_continuous import initialize_mega_mla_continuous
             initialize_mega_mla_continuous(self)
-        if split_any:
+        if self.source_split_heads:
             namespace = getattr(self, "graph_cache_namespace", "dsv41")
             self.graph_cache_namespace = f"{namespace}_qhead_h{self.source_split_heads}"
         if not self.is_dspark:
@@ -3174,6 +3167,7 @@ class DeepseekV41ForCausalLM(DeepseekV41PreTrainedModel):
 
     def generate_kernel_metadata(self, attn_metadata):
         enable_metadata_multi_streams = self.enable_multi_streams
+        use_continuous = attn_metadata.get("use_mega_mla_continuous", False)
         metadata_stream = attn_metadata.get("metadata_stream")
         metadata_event = attn_metadata.get("metadata_event", self.metadata_event)
         main_stream = torch.npu.current_stream() if enable_metadata_multi_streams else None
@@ -3192,11 +3186,13 @@ class DeepseekV41ForCausalLM(DeepseekV41PreTrainedModel):
                 win_topk_length = cur_metadata["win_topk_length"]
                 ratios = ((0, 2, 1) if attn_metadata["is_prefill"] else
                           getattr(self, "decode_sparse_metadata_ratios", (0, 2, 1)))
+                if use_continuous and self.mega_mla_continuous_layers:
+                    ratios = (0,)
                 for ratio in ratios:
                     attention_type = "win" if ratio == 0 else f"c{ratio}a"
                     cmp_topk_length = cur_metadata["cmp_topk_length_by_ratio"][str(ratio)]
                     head_variants = [(False, self.config.num_attention_heads)]
-                    if ratio > 0 and self.source_split_heads:
+                    if ratio > 0 and self.source_split_heads and not use_continuous:
                         head_variants.append((True, self.source_split_heads))
 
                     for is_local_q, num_heads_q in head_variants:
