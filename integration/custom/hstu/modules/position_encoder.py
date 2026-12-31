@@ -30,8 +30,6 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-#!/usr/bin/env python3
-
 # pyre-strict
 from math import sqrt
 from typing import Optional
@@ -77,26 +75,26 @@ def torch_add_position_embeddings(
 ) -> torch.Tensor:
     if jagged.dim() != 2 or dense.dim() != 2:
         raise ValueError(f"jagged and dense must be 2D. got jagged={jagged.dim()}D, dense={dense.dim()}D")
-    
+
     jagged = jagged.contiguous()
     dense = dense.contiguous()
     device = jagged.device
-    
+
     if jagged_offsets.device != device or high_inds.device != device or dense.device != device:
         raise ValueError("All tensors must be on the same device")
     offsets = _ensure_1d_long(jagged_offsets, "jagged_offsets")
     high_inds = _ensure_1d_long(high_inds, "high_inds")
-    
+
     if ind_offsets is not None:
         if ind_offsets.device != device:
             raise ValueError("ind_offsets must be on the same device as jagged")
         ind_offsets = _ensure_1d_long(ind_offsets, "ind_offsets")
-    
+
     total_tokens, dim = jagged.shape
     num_positions, dense_dim = dense.shape
     if dense_dim != dim:
         raise ValueError(f"dense.shape[1] must match jagged.shape[1]. got {dense_dim} vs {dim}")
-    
+
     batch_size = high_inds.numel()
     if offsets.numel() != batch_size + 1:
         raise ValueError(f"jagged_offsets must have length B+1. got {offsets.numel()} vs {batch_size+1}")
@@ -105,7 +103,7 @@ def torch_add_position_embeddings(
         raise ValueError(f"sum{lengths} must equal L. got {lengths.sum().item()} vs {total_tokens}")
     if total_tokens == 0:
         return jagged.clone()
-    
+
     # Map each token row -> its batch id (shape: total_tokens,)
     batch_ids = torch.repeat_interleave(torch.arange(batch_size, device=device, dtype=torch.long), lengths)
     row_ids = torch.arange(total_tokens, device=device, dtype=torch.long)
@@ -113,12 +111,12 @@ def torch_add_position_embeddings(
     rel_pos = row_ids - offsets[batch_ids]
     # Per-token max allowed position index (clamped to be non-negative)
     max_ind_row = high_inds[batch_ids].clamp_min(0)
-    
+
     if ind_offsets is None:
         pos_idx = rel_pos
     else:
         pos_idx = rel_pos + ind_offsets[batch_ids]
-    
+
     # Clamp to [0, max_pos] first, then to the embedding table range [0, num_positions-1]
     pos_idx = torch.minimum(pos_idx, max_ind_row).clamp_min(0)
     pos_idx = pos_idx.clamp_max(num_positions - 1)
@@ -165,7 +163,7 @@ def torch_add_timestamp_positional_embeddings(
         for t in (seq_offsets, pos_embeddings, ts_embeddings, timestamps, seq_lengths)
     ):
         raise ValueError("All tensors must be on the same device")
-    
+
     offsets = _ensure_1d_long(seq_offsets, "seq_offsets")
     seq_lengths = _ensure_1d_long(seq_lengths, "seq_lengths")
 
@@ -173,7 +171,7 @@ def torch_add_timestamp_positional_embeddings(
         if num_targets.device != device:
             raise ValueError("num_targets must be on the same device")
         num_targets = _ensure_1d_long(num_targets, "num_targets")
-    
+
     total_tokens, dim = seq_embeddings.shape
     batch_size = seq_lengths.numel()
 
@@ -183,7 +181,7 @@ def torch_add_timestamp_positional_embeddings(
         raise ValueError(f"timestamp must have length L. got {timestamps.numel()} vs {total_tokens}")
     if pos_embeddings.shape[1] != dim or ts_embeddings.shape[1] != dim:
         raise ValueError("pos_embeddings/ts_embeddings last dim must match seq_embeddings")
-    
+
     lengths_from_offsets = offsets[1:] - offsets[:-1]
 
     if lengths_from_offsets.sum().item() != total_tokens:
@@ -206,7 +204,7 @@ def torch_add_timestamp_positional_embeddings(
         high_ind_per_batch = seq_len_pre_batch - (targets_per_batch * 2 if interleave_targets else targets_per_batch)
     else:
         high_ind_per_batch = seq_len_pre_batch
-    
+
     high_ind_per_batch = high_ind_per_batch.clamp_min(0)
     high_ind = high_ind_per_batch[batch_ids]
 
@@ -236,7 +234,7 @@ def torch_add_timestamp_positional_embeddings(
         dt = torch.log(dt)
     else:
         dt = torch.sqrt(dt)
-    
+
     dt = dt * float(time_bucket_scale)
     ts_ind = dt.to(dtype=torch.long)
     ts_ind = ts_ind.clamp_min(0).clamp_max(int(num_time_buckets))

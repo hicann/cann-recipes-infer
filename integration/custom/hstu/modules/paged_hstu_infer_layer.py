@@ -37,7 +37,7 @@ def build_pos_tables(max_pos: int, page_size: int, device, dtype=torch.long):
     pos2page = (pos // page_size).to(dtype=dtype).to(device, non_blocking=False)
     pos2entry = (pos % page_size).to(dtype=dtype).to(device, non_blocking=False)
     return pos2page, pos2entry
-    
+
 
 @torch.no_grad()
 def append_kvcache(
@@ -60,12 +60,12 @@ def append_kvcache(
     device = paged_k_cache.device
     if paged_v_cache.device != device:
         raise AssertionError("paged_k_cache and paged_v_cache must be on the same device")
-    
+
     _, page_size, _, _ = paged_k_cache.shape
     nnz_true = min(int(nnz), batch_indices.numel(), positions.numel())
     if nnz_true <= 0:
         return
-    
+
     def _as_device_long(x: torch.Tensor) -> torch.Tensor:
         # Long + same device is required for indexing ops below.
         if x.device != device:
@@ -84,15 +84,15 @@ def append_kvcache(
     seqlen_offsets = _as_device_long(seqlen_offsets)
     kv_indices = _as_device_long(kv_indices)
     kv_indptr = _as_device_long(kv_indptr)
-    
+
     # Compute token indices in (append_key/append_value) to read from
     row_idx = torch.arange(nnz_true, device=device, dtype=torch.long)
     token_idx = row_idx + seqlen_offsets.index_select(0, batch)
-    
+
     # get page + entry index inside page for each token position
     page_iter = pos2page.index_select(0, pos)
     entry_idx = pos2entry.index_select(0, pos)
-    
+
     # Map (batch, page_iter) -> page_id via CSR-like indptr/indices
     base_ptr = kv_indptr.index_select(0, batch)
     page_ptr = base_ptr + page_iter
@@ -158,7 +158,7 @@ class PagedHSTUInferLayer(torch.nn.Module):
             else torch.float32
         )
         device = torch.device(f"npu:{torch.npu.current_device()}")
-        
+
         self.pos2page, self.pos2entry = build_pos_tables(
             self._max_seqlen,
             self.page_size,
@@ -178,7 +178,7 @@ class PagedHSTUInferLayer(torch.nn.Module):
         for param in self._linear_uvqk.parameters():
             param.requires_grad = False
             param.copy_(torch.empty_like(param).uniform_(-0.5, 0.5))
-        
+
         with torch.no_grad():
             self._linear_uvqk.bias = torch.nn.Parameter(
                 torch.empty_like(self._linear_uvqk.bias, dtype=torch.float32),
